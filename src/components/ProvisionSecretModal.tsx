@@ -15,7 +15,13 @@ import {
   buildLiveMikrotikPlanOptions,
   resolvePkrTariffForProfile,
 } from '../lib/mikrotikProfileSync';
-import { lookupPackageTariffPrice } from '../lib/packageTariffs';
+import {
+  formatPackagePlanOptionLabel,
+  getCachedPackageTariffs,
+  loadPackageTariffsFromSupabase,
+  lookupPackageTariffPrice,
+  resolveMatchedMonthlyFeeForPackage,
+} from '../lib/packageTariffs';
 import { supabase, SupabasePortalUser, SupabaseResellerTariff } from '../services/supabaseClient';
 import { createAgentCommission } from '../services/erpInventoryService';
 import { addCalendarMonthsYmd, extractYmdString } from '../lib/anniversaryBilling';
@@ -109,14 +115,38 @@ export const ProvisionSecretModal: React.FC<ProvisionSecretModalProps> = ({ isOp
     return [];
   }, [liveMkProfiles, dynamicPppProfiles, contextProfiles, storedProfiles]);
 
+  const [freshTariffMap, setFreshTariffMap] = useState<Record<string, number>>(() =>
+    getCachedPackageTariffs()
+  );
+
+  useEffect(() => {
+    if (!isOpen) return;
+    let active = true;
+    loadPackageTariffsFromSupabase()
+      .then((tariffs) => {
+        if (active && tariffs && Object.keys(tariffs).length > 0) {
+          setFreshTariffMap(tariffs);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [isOpen]);
+
+  const effectiveTariffMap = useMemo(
+    () => ({ ...freshTariffMap, ...(profilePriceMap || {}) }),
+    [freshTariffMap, profilePriceMap]
+  );
+
   const planOptions = useMemo(
     () =>
       buildLiveMikrotikPlanOptions({
         mikrotikProfiles: rawMikrotikProfileList,
-        profilePriceMap,
+        profilePriceMap: effectiveTariffMap,
         packages,
       }),
-    [rawMikrotikProfileList, profilePriceMap, packages]
+    [rawMikrotikProfileList, effectiveTariffMap, packages]
   );
 
   const defaultProfileName = planOptions[0]?.profileName || '4 MB - Local';
@@ -130,7 +160,11 @@ export const ProvisionSecretModal: React.FC<ProvisionSecretModalProps> = ({ isOp
   const [pppoePassword, setPppoePassword] = useState('fiber1234');
   const [packageId, setPackageId] = useState(defaultProfileName);
   const [monthlyFee, setMonthlyFee] = useState<number>(() =>
-    lookupPackageTariffPrice(defaultProfileName, profilePriceMap).pricePkr
+    resolveMatchedMonthlyFeeForPackage({
+      profileName: defaultProfileName,
+      tariffMap: effectiveTariffMap,
+      matchedOptionPrice: planOptions[0]?.pricePkr,
+    }).pricePkr
   );
   const [assignedAgentId, setAssignedAgentId] = useState('');
   const [ponPort, setPonPort] = useState('PON-01');
@@ -252,21 +286,35 @@ export const ProvisionSecretModal: React.FC<ProvisionSecretModalProps> = ({ isOp
   // Dynamic price calculation from authoritative Supabase package tariffs
   const selectedProfilePrice = useMemo(() => {
     const opt = planOptions.find((o) => o.profileName === packageId);
-    if (opt && opt.pricePkr > 0) return opt.pricePkr;
-    return resolvePkrTariffForProfile(packageId, {
-      profilePriceMap,
+    const fallbackTariff = resolvePkrTariffForProfile(packageId, {
+      profilePriceMap: effectiveTariffMap,
       packages,
+    });
+    return resolveMatchedMonthlyFeeForPackage({
+      profileName: packageId,
+      tariffMap: effectiveTariffMap,
+      matchedOptionPrice: opt?.pricePkr,
+      fallbackPrice: fallbackTariff.pricePkr,
     }).pricePkr;
-  }, [packageId, planOptions, profilePriceMap, packages]);
+  }, [packageId, planOptions, effectiveTariffMap, packages]);
 
-  const handlePackageProfileChange = (nextProf: string) => {
+  const handlePackageProfileChange = (nextProf: string, selectedOptionLabel?: string) => {
     setPackageId(nextProf);
     const opt = planOptions.find((o) => o.profileName === nextProf);
-    const nextPrice =
-      opt && opt.pricePkr > 0
-        ? opt.pricePkr
-        : resolvePkrTariffForProfile(nextProf, { profilePriceMap, packages }).pricePkr;
-    setMonthlyFee(nextPrice);
+    const fallbackTariff = resolvePkrTariffForProfile(nextProf, {
+      profilePriceMap: effectiveTariffMap,
+      packages,
+    });
+    const matched = resolveMatchedMonthlyFeeForPackage({
+      profileName: nextProf,
+      optionLabel: selectedOptionLabel,
+      tariffMap: effectiveTariffMap,
+      matchedOptionPrice: opt?.pricePkr,
+      fallbackPrice: fallbackTariff.pricePkr,
+    });
+    if (matched.pricePkr > 0) {
+      setMonthlyFee(matched.pricePkr);
+    }
   };
 
   useEffect(() => {
@@ -592,61 +640,69 @@ export const ProvisionSecretModal: React.FC<ProvisionSecretModalProps> = ({ isOp
           </div>
 
           {/* Profile & Auto-Populated Monthly Fee Card */}
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+          <div className="space-y-3">
             <div>
               <label className="block text-slate-400 mb-1 font-medium">
                 Package Plan (MikroTik Profile)
               </label>
               <select
                 value={packageId}
-                onChange={(e) => handlePackageProfileChange(e.target.value)}
-                className="w-full bg-slate-950 border border-slate-700 text-cyan-200 p-2.5 rounded-lg focus:outline-none focus:border-cyan-500 font-mono"
+                onChange={(e) => {
+                  const selectedLabel = e.target.options?.[e.target.selectedIndex]?.text || '';
+                  handlePackageProfileChange(e.target.value, selectedLabel);
+                }}
+                className="w-full bg-slate-950 border border-slate-700 text-cyan-200 p-2.5 rounded-lg focus:outline-none focus:border-cyan-500 font-mono text-xs cursor-pointer"
               >
                 {planOptions.length > 0 ? (
                   planOptions.map((opt) => (
                     <option key={opt.profileName} value={opt.profileName}>
-                      {opt.profileName} · Rs. {opt.pricePkr.toLocaleString()}/mo
-                      {opt.rateLimit ? ` (${opt.rateLimit})` : ''}
+                      {formatPackagePlanOptionLabel(opt.profileName, opt.pricePkr, opt.rateLimit)}
                     </option>
                   ))
                 ) : (
                   packages.map((pkg) => (
                     <option key={pkg.id} value={pkg.mikrotikProfile || pkg.name}>
-                      {pkg.name} ({pkg.downloadSpeedMbps}M/{pkg.uploadSpeedMbps}M)
+                      {formatPackagePlanOptionLabel(
+                        pkg.name,
+                        pkg.priceMonthly,
+                        `${pkg.downloadSpeedMbps}M/${pkg.uploadSpeedMbps}M`
+                      )}
                     </option>
                   ))
                 )}
               </select>
             </div>
 
-            <div>
-              <label className="block text-slate-400 mb-1 font-medium">
-                Monthly Fee (Rs.) *
-              </label>
-              <input
-                type="number"
-                min="1"
-                required
-                value={monthlyFee}
-                onChange={(e) => setMonthlyFee(Number(e.target.value) || 0)}
-                className="w-full bg-slate-950 border border-slate-700 text-emerald-300 font-mono font-bold tabular-nums p-2.5 rounded-lg focus:outline-none focus:border-cyan-500"
-              />
-            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="block text-slate-400 mb-1 font-medium">
+                  Monthly Fee (Rs.) *
+                </label>
+                <input
+                  type="number"
+                  min="1"
+                  required
+                  value={monthlyFee}
+                  onChange={(e) => setMonthlyFee(Number(e.target.value) || 0)}
+                  className="w-full bg-slate-950 border border-slate-700 text-emerald-300 font-mono font-bold tabular-nums p-2.5 rounded-lg focus:outline-none focus:border-cyan-500"
+                />
+              </div>
 
-            <div>
-              <label className="block text-slate-400 mb-1 font-medium">Assigned Field Agent</label>
-              <select
-                value={assignedAgentId}
-                onChange={(e) => setAssignedAgentId(e.target.value)}
-                className="w-full bg-slate-950 border border-slate-700 text-slate-100 p-2.5 rounded-lg focus:outline-none focus:border-cyan-500"
-              >
-                <option value="">-- Unassigned / Direct --</option>
-                {portalAgents.map((ag) => (
-                  <option key={ag.id} value={ag.id}>
-                    {ag.full_name} ({ag.area || 'Field'})
-                  </option>
-                ))}
-              </select>
+              <div>
+                <label className="block text-slate-400 mb-1 font-medium">Assigned Field Agent</label>
+                <select
+                  value={assignedAgentId}
+                  onChange={(e) => setAssignedAgentId(e.target.value)}
+                  className="w-full bg-slate-950 border border-slate-700 text-slate-100 p-2.5 rounded-lg focus:outline-none focus:border-cyan-500"
+                >
+                  <option value="">-- Unassigned / Direct --</option>
+                  {portalAgents.map((ag) => (
+                    <option key={ag.id} value={ag.id}>
+                      {ag.full_name} ({ag.area || 'Field'})
+                    </option>
+                  ))}
+                </select>
+              </div>
             </div>
           </div>
 

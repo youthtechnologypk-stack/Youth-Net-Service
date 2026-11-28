@@ -2096,6 +2096,7 @@ export const ISPProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         is_suspended: true,
         expiry_date: nowIso,
         next_billing_date: today,
+        package_profile: selectedProfile,
         assigned_package_profile: selectedProfile,
         original_package_profile: selectedProfile,
         package_name: selectedProfile,
@@ -2107,7 +2108,7 @@ export const ISPProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         created_at: nowIso,
       };
       const working = { ...sbPayload };
-      for (let attempt = 0; attempt < 10; attempt++) {
+      for (let attempt = 0; attempt < 12; attempt++) {
         const { error: sbErr } = await supabase
           .from('portal_users')
           .upsert([working], { onConflict: 'username' });

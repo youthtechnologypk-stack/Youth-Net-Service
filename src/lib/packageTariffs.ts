@@ -329,3 +329,139 @@ export function lookupPackageTariffPrice(
 
   return { pricePkr: fallback, matchedKey: null, source: 'speed_fallback' };
 }
+
+/**
+ * Extracts a numeric PKR price from an option label or profile string such as:
+ *   "12 MB -4+8 (Rs. 3,000)"
+ *   "12 MB -4+8 (Rs. 3,000/mo)"
+ *   "4 MB - Local · Rs. 1,500/mo"
+ *   "8 MB (PKR 2500)"
+ */
+export function extractPriceFromPackageLabel(labelOrProfile?: string | null): number | null {
+  const raw = String(labelOrProfile || '').trim();
+  if (!raw) return null;
+
+  // Match explicit currency prefix first: "(Rs. 3,000/mo)", "Rs. 2500", "Rs 3,000", "PKR 2,200"
+  const currencyMatch = raw.match(
+    /(?:rs\.?|pkr)\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)/i
+  );
+  if (currencyMatch?.[1]) {
+    const parsed = Math.round(Number(currencyMatch[1].replace(/,/g, '')));
+    if (Number.isFinite(parsed) && parsed > 0 && parsed <= 1_000_000) {
+      return parsed;
+    }
+  }
+
+  // Fallback for trailing "/mo" pattern like "(3,000/mo)"
+  const perMonthMatch = raw.match(/\(\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)\s*\/\s*mo\s*\)/i);
+  if (perMonthMatch?.[1]) {
+    const parsed = Math.round(Number(perMonthMatch[1].replace(/,/g, '')));
+    if (Number.isFinite(parsed) && parsed > 0 && parsed <= 1_000_000) {
+      return parsed;
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Formats a package dropdown label consistently without truncation issues:
+ * e.g. "12 MB -4+8 (Rs. 3,000/mo)"
+ */
+export function formatPackagePlanOptionLabel(
+  profileName: string,
+  pricePkr: number,
+  rateLimit?: string | null
+): string {
+  const cleanName = String(profileName || '').trim();
+  const safePrice = Math.round(Number(pricePkr) || 0);
+  const pricePart = safePrice > 0 ? ` (Rs. ${safePrice.toLocaleString()}/mo)` : '';
+  const ratePart = rateLimit && String(rateLimit).trim() ? ` • ${String(rateLimit).trim()}` : '';
+  return `${cleanName}${pricePart}${ratePart}`;
+}
+
+/**
+ * Authoritative Monthly Fee auto-matcher whenever a Package Plan / PPPoE Profile changes:
+ * 1. Exact / case-insensitive / normalized match in configured Supabase `system_settings` / `package_tariffs` map.
+ * 2. Numeric price extracted from the selected option label or profile name (e.g. "(Rs. 3,000)").
+ * 3. Matched option's resolved price or explicit fallback tariff resolver.
+ * 4. Standard default tariff table & speed-tier fallback.
+ */
+export function resolveMatchedMonthlyFeeForPackage(params: {
+  profileName?: string | null;
+  optionLabel?: string | null;
+  tariffMap?: Record<string, number> | null;
+  matchedOptionPrice?: number | null;
+  fallbackPrice?: number | null;
+}): {
+  pricePkr: number;
+  source: 'configured_tariff' | 'label_price' | 'option_price' | 'fallback';
+} {
+  const cleanProfile = String(params.profileName || '').trim();
+  const cleanLow = cleanProfile.toLowerCase();
+  const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, '');
+  const cleanNorm = norm(cleanProfile);
+
+  // Build merged configured tariff map (cached Supabase system_settings/package_tariffs + passed tariffMap)
+  // Excluding untouched defaults only when checking "explicitly configured" vs default, while honoring passed overrides
+  const findInMap = (map?: Record<string, number> | null): number | null => {
+    if (!map || !cleanProfile) return null;
+    if (map[cleanProfile] && Number(map[cleanProfile]) > 0) {
+      return Math.round(Number(map[cleanProfile]));
+    }
+    const ci = Object.entries(map).find(
+      ([k, v]) => k.trim().toLowerCase() === cleanLow && Number(v) > 0
+    );
+    if (ci) return Math.round(Number(ci[1]));
+    if (cleanNorm) {
+      const nm = Object.entries(map).find(
+        ([k, v]) => norm(k) === cleanNorm && Number(v) > 0
+      );
+      if (nm) return Math.round(Number(nm[1]));
+    }
+    return null;
+  };
+
+  // 1a. Explicit tariffMap from state / Supabase system_settings / package_tariffs
+  const directConfigured = findInMap(params.tariffMap);
+  if (directConfigured && directConfigured > 0) {
+    return { pricePkr: directConfigured, source: 'configured_tariff' };
+  }
+
+  // 1b. Cached Supabase tariffs (excluding default-only fallbacks until label extraction runs)
+  const cachedAll = getCachedPackageTariffs();
+  const cachedConfiguredOnly: Record<string, number> = {};
+  for (const [k, v] of Object.entries(cachedAll)) {
+    if (
+      !Object.prototype.hasOwnProperty.call(DEFAULT_PACKAGE_TARIFFS, k) ||
+      DEFAULT_PACKAGE_TARIFFS[k] !== v
+    ) {
+      cachedConfiguredOnly[k] = v;
+    }
+  }
+  const cachedConfiguredHit = findInMap(cachedConfiguredOnly);
+  if (cachedConfiguredHit && cachedConfiguredHit > 0) {
+    return { pricePkr: cachedConfiguredHit, source: 'configured_tariff' };
+  }
+
+  // 2. Price embedded in selected option label (e.g. "12 MB -4+8 (Rs. 3,000/mo)") or profile name itself
+  const labelPrice =
+    extractPriceFromPackageLabel(params.optionLabel) ??
+    extractPriceFromPackageLabel(cleanProfile);
+  if (labelPrice && labelPrice > 0) {
+    return { pricePkr: labelPrice, source: 'label_price' };
+  }
+
+  // 3. Pre-resolved option price or caller fallback
+  if (params.matchedOptionPrice && Number(params.matchedOptionPrice) > 0) {
+    return { pricePkr: Math.round(Number(params.matchedOptionPrice)), source: 'option_price' };
+  }
+  if (params.fallbackPrice && Number(params.fallbackPrice) > 0) {
+    return { pricePkr: Math.round(Number(params.fallbackPrice)), source: 'fallback' };
+  }
+
+  // 4. Default tariff & speed-tier fallback
+  const lookup = lookupPackageTariffPrice(cleanProfile, params.tariffMap);
+  return { pricePkr: lookup.pricePkr, source: 'fallback' };
+}
+

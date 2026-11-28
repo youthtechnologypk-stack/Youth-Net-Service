@@ -57,6 +57,13 @@ import {
   calculateRemainingTime,
   parseMikrotikComment,
 } from '../services/mikrotikSubscriberSync';
+import {
+  formatPackagePlanOptionLabel,
+  getCachedPackageTariffs,
+  loadPackageTariffsFromSupabase,
+  resolveMatchedMonthlyFeeForPackage,
+} from '../lib/packageTariffs';
+import { resolvePkrTariffForProfile } from '../lib/mikrotikProfileSync';
 
 export type ValidityPreset = '2_hours' | '1_day' | '3_days' | '7_days' | '1_month' | 'custom';
 
@@ -92,14 +99,40 @@ export const AddUserModal: React.FC<AddUserModalProps> = ({ isOpen, onClose, onS
     syncSelectedRouterNow,
     dynamicPppProfiles,
     bandwidthProfiles,
+    profilePriceMap,
   } = useISP();
   const { provisionSubscriber } = useSubscribers();
+
+  const [freshTariffMap, setFreshTariffMap] = useState<Record<string, number>>(() =>
+    getCachedPackageTariffs()
+  );
+
+  useEffect(() => {
+    if (!isOpen) return;
+    let active = true;
+    loadPackageTariffsFromSupabase()
+      .then((tariffs) => {
+        if (active && tariffs && Object.keys(tariffs).length > 0) {
+          setFreshTariffMap(tariffs);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [isOpen]);
+
+  const effectiveTariffMap = React.useMemo(
+    () => ({ ...freshTariffMap, ...(profilePriceMap || {}) }),
+    [freshTariffMap, profilePriceMap]
+  );
 
   const [routerId, setRouterId] = useState(selectedRouterId || (routers[0]?.id || ''));
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('fiber1234');
   const [service, setService] = useState('pppoe');
   const [profile, setProfile] = useState('');
+  const [monthlyFee, setMonthlyFee] = useState<number>(2000);
   const [assignedAgentId, setAssignedAgentId] = useState('');
   const [remoteIp, setRemoteIp] = useState('');
   const [fullName, setFullName] = useState('');
@@ -150,6 +183,24 @@ export const AddUserModal: React.FC<AddUserModalProps> = ({ isOpen, onClose, onS
     const matchedArea = resolveAreaFromUsername(clean, networkAreas);
     if (matchedArea) {
       setAreaNode(matchedArea);
+    }
+  };
+
+  const handleProfileChange = (nextProf: string, selectedOptionLabel?: string) => {
+    setProfile(nextProf);
+    if (!nextProf) return;
+    const fallbackTariff = resolvePkrTariffForProfile(nextProf, {
+      profilePriceMap: effectiveTariffMap,
+      packages,
+    });
+    const matched = resolveMatchedMonthlyFeeForPackage({
+      profileName: nextProf,
+      optionLabel: selectedOptionLabel,
+      tariffMap: effectiveTariffMap,
+      fallbackPrice: fallbackTariff.pricePkr,
+    });
+    if (matched.pricePkr > 0) {
+      setMonthlyFee(matched.pricePkr);
     }
   };
 
@@ -270,7 +321,7 @@ export const AddUserModal: React.FC<AddUserModalProps> = ({ isOpen, onClose, onS
             bandwidthProfiles.find((p) => p.name === 'default' || p.name === 'default-encryption')?.name ||
             bandwidthProfiles[0].name;
           if (!profile || !bandwidthProfiles.some((p: any) => p.name === profile)) {
-            setProfile(defaultProf);
+            handleProfileChange(defaultProf);
           }
           return;
         }
@@ -285,7 +336,7 @@ export const AddUserModal: React.FC<AddUserModalProps> = ({ isOpen, onClose, onS
               restResult.profiles.find((p: any) => p.name === 'default' || p.name === 'default-encryption')?.name ||
               restResult.profiles[0].name;
             if (!profile || !restResult.profiles.some((p: any) => p.name === profile)) {
-              setProfile(defaultProf);
+              handleProfileChange(defaultProf);
             }
             return;
           }
@@ -298,7 +349,7 @@ export const AddUserModal: React.FC<AddUserModalProps> = ({ isOpen, onClose, onS
             dynamicPppProfiles.find((p) => p.name === 'default' || p.name === 'default-encryption')?.name ||
             dynamicPppProfiles[0].name;
           if (!profile || !dynamicPppProfiles.some((p: any) => p.name === profile)) {
-            setProfile(defaultProf);
+            handleProfileChange(defaultProf);
           }
           return;
         }
@@ -307,7 +358,7 @@ export const AddUserModal: React.FC<AddUserModalProps> = ({ isOpen, onClose, onS
         if (profileRes.success && Array.isArray(profileRes.profiles) && profileRes.profiles.length > 0) {
           setProfiles(profileRes.profiles);
           if (!profile || !profileRes.profiles.some((p: any) => p.name === profile)) {
-            setProfile(profileRes.profiles[0].name);
+            handleProfileChange(profileRes.profiles[0].name);
           }
         } else {
           // Fallback to configured bandwidth profiles
@@ -318,7 +369,7 @@ export const AddUserModal: React.FC<AddUserModalProps> = ({ isOpen, onClose, onS
           }));
           setProfiles(fallbackList);
           if (fallbackList[0] && !profile) {
-            setProfile(fallbackList[0].name);
+            handleProfileChange(fallbackList[0].name);
           }
         }
       } catch (err: any) {
@@ -330,7 +381,7 @@ export const AddUserModal: React.FC<AddUserModalProps> = ({ isOpen, onClose, onS
         }));
         setProfiles(fallbackList);
         if (fallbackList[0] && !profile) {
-          setProfile(fallbackList[0].name);
+          handleProfileChange(fallbackList[0].name);
         }
       } finally {
         setIsLoadingProfiles(false);
@@ -382,6 +433,7 @@ export const AddUserModal: React.FC<AddUserModalProps> = ({ isOpen, onClose, onS
         feederLine,
         cnic: cnic.trim(),
         profile: profile || 'default',
+        monthlyFee: Number(monthlyFee) > 0 ? Math.round(Number(monthlyFee)) : undefined,
         service: service || 'pppoe',
         remoteIp: remoteIp.trim() || undefined,
         creationDate,
@@ -728,48 +780,80 @@ export const AddUserModal: React.FC<AddUserModalProps> = ({ isOpen, onClose, onS
               </div>
             </div>
 
-            {/* Service & Profile Selection */}
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div>
-                <label className="block text-slate-400 mb-1">Service Type</label>
-                <select
-                  value={service}
-                  onChange={(e) => setService(e.target.value)}
-                  className="w-full bg-slate-950 border border-slate-700 text-slate-100 p-2.5 rounded-lg font-mono focus:outline-none focus:border-cyan-500"
-                >
-                  <option value="pppoe">pppoe (Carrier Default)</option>
-                  <option value="any">any</option>
-                  <option value="l2tp">l2tp</option>
-                  <option value="sstp">sstp</option>
-                  <option value="ovpn">ovpn</option>
-                </select>
-              </div>
-
+            {/* Package Plan / MikroTik Profile + Auto-Matched Monthly Fee & Service */}
+            <div className="space-y-3">
               <div>
                 <div className="flex items-center justify-between mb-1">
-                  <label className="text-slate-400 flex items-center gap-1">
-                    <span>MikroTik Profile *</span>
+                  <label className="text-slate-300 font-semibold flex items-center gap-1">
+                    <span>Package Plan / MikroTik Profile *</span>
                     {isLoadingProfiles && <RefreshCw className="w-3 h-3 text-cyan-400 animate-spin" />}
                   </label>
                   <span className="text-[10px] text-cyan-400 font-mono">/ppp/profile/print</span>
                 </div>
                 <select
                   value={profile}
-                  onChange={(e) => setProfile(e.target.value)}
+                  onChange={(e) => {
+                    const selectedText = e.target.selectedOptions?.[0]?.text || '';
+                    handleProfileChange(e.target.value, selectedText);
+                  }}
                   required
-                  className="w-full bg-slate-950 border border-slate-700 text-slate-100 p-2.5 rounded-lg font-mono focus:outline-none focus:border-cyan-500"
+                  className="w-full bg-slate-950 border border-slate-700 text-slate-100 p-2.5 rounded-lg font-mono text-xs focus:outline-none focus:border-cyan-500"
                 >
-                  {profiles.map((p: any) => (
-                    <option key={p['.id'] || p.id || p.name} value={p.name}>
-                      {p.name} {(p['rate-limit'] || p.rateLimit) ? `(${p['rate-limit'] || p.rateLimit})` : ''}
-                    </option>
-                  ))}
+                  {profiles.map((p: any) => {
+                    const rateLimit = p['rate-limit'] || p.rateLimit || '';
+                    const matchedFee = resolveMatchedMonthlyFeeForPackage({
+                      profileName: p.name,
+                      tariffMap: effectiveTariffMap,
+                      fallbackPrice: resolvePkrTariffForProfile(p.name, {
+                        profilePriceMap: effectiveTariffMap,
+                        packages,
+                      }).pricePkr,
+                    }).pricePkr;
+                    return (
+                      <option key={p['.id'] || p.id || p.name} value={p.name}>
+                        {formatPackagePlanOptionLabel(p.name, matchedFee, rateLimit)}
+                      </option>
+                    );
+                  })}
                 </select>
                 {profileError && (
                   <span className="text-[10px] text-amber-400 block mt-1 font-mono">
                     {profileError}
                   </span>
                 )}
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-slate-400 mb-1 flex items-center justify-between">
+                    <span>Monthly Fee (Rs.) *</span>
+                    <span className="text-[10px] text-emerald-400 font-mono">Auto-matched</span>
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    step={50}
+                    required
+                    value={monthlyFee}
+                    onChange={(e) => setMonthlyFee(Math.max(0, Number(e.target.value) || 0))}
+                    className="w-full bg-slate-950 border border-slate-700 text-emerald-300 font-bold font-mono p-2.5 rounded-lg focus:outline-none focus:border-emerald-500"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-slate-400 mb-1">Service Type</label>
+                  <select
+                    value={service}
+                    onChange={(e) => setService(e.target.value)}
+                    className="w-full bg-slate-950 border border-slate-700 text-slate-100 p-2.5 rounded-lg font-mono focus:outline-none focus:border-cyan-500"
+                  >
+                    <option value="pppoe">pppoe (Carrier Default)</option>
+                    <option value="any">any</option>
+                    <option value="l2tp">l2tp</option>
+                    <option value="sstp">sstp</option>
+                    <option value="ovpn">ovpn</option>
+                  </select>
+                </div>
               </div>
             </div>
 

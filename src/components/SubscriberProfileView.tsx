@@ -85,6 +85,12 @@ import {
   resolvePkrTariffForProfile,
   upsertOrigPkgComment,
 } from '../lib/mikrotikProfileSync';
+import {
+  formatPackagePlanOptionLabel,
+  getCachedPackageTariffs,
+  loadPackageTariffsFromSupabase,
+  resolveMatchedMonthlyFeeForPackage,
+} from '../lib/packageTariffs';
 import { buildWhatsAppUrl } from '../lib/whatsappBilling';
 import {
   dispatchComplaintCreatedWhatsApp,
@@ -254,6 +260,9 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
   const [isPurgingOldLogs, setIsPurgingOldLogs] = useState<boolean>(false);
   const [isPushingToMikrotik, setIsPushingToMikrotik] = useState<boolean>(false);
   const [liveMkProfiles, setLiveMkProfiles] = useState<Array<{ name: string; rateLimit?: string }>>([]);
+  const [freshTariffMap, setFreshTariffMap] = useState<Record<string, number>>(() =>
+    getCachedPackageTariffs()
+  );
   const [isManualRecharging, setIsManualRecharging] = useState<boolean>(false);
   const [isManualRechargeModalOpen, setIsManualRechargeModalOpen] = useState<boolean>(false);
   const [manualRechargeCustomDate, setManualRechargeCustomDate] = useState<string>('');
@@ -474,6 +483,24 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
           extractYmdString(userData.installation_date || userData.created_at) ||
           new Date().toISOString().slice(0, 10);
         const resolvedCycle = resolveSubscriberBillingCycle(userData);
+        const resolvedProfile =
+          (userData as any).assigned_package_profile ||
+          userData.original_package_profile ||
+          (userData as any).package_profile ||
+          userData.package_profile_name ||
+          userData.package_name ||
+          userData.package_speed ||
+          '';
+        const mergedTariffs = { ...freshTariffMap, ...(profilePriceMap || {}) };
+        const initialMonthlyFee =
+          userData.monthly_fee !== undefined &&
+          userData.monthly_fee !== null &&
+          Number(userData.monthly_fee) > 0
+            ? Number(userData.monthly_fee)
+            : resolveMatchedMonthlyFeeForPackage({
+                profileName: resolvedProfile,
+                tariffMap: mergedTariffs,
+              }).pricePkr;
         setEditForm({
           fullName: userData.full_name || '',
           phone: userData.phone || '',
@@ -484,9 +511,9 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
           billingCycleMode: resolvedCycle.mode,
           billingCycleDay: resolvedCycle.cycleDay,
           accountStatus: (userData.account_status as any) || 'ACTIVE',
-          packageSpeed: userData.package_speed || '30 Mbps',
+          packageSpeed: resolvedProfile || '4 MB - Local',
           packageVolumeGb: userData.package_volume_gb || 1500,
-          monthlyFee: userData.monthly_fee || 2500,
+          monthlyFee: initialMonthlyFee,
           onuDeviceModel: userData.onu_device_model || '',
           onuMac: userData.onu_mac || '',
           onuPonSerial: userData.onu_pon_serial || '',
@@ -727,6 +754,22 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
   useEffect(() => {
     fetchAllProfileData();
   }, [cleanUsername, activeRouter?.id]);
+
+  // Refresh authoritative package tariffs from Supabase system_settings / package_tariffs when opening Edit Modal
+  useEffect(() => {
+    if (!isEditUserModalOpen) return;
+    let active = true;
+    loadPackageTariffsFromSupabase()
+      .then((tariffs) => {
+        if (active && tariffs && Object.keys(tariffs).length > 0) {
+          setFreshTariffMap(tariffs);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [isEditUserModalOpen]);
 
   // Real-time Supabase subscription for subscriber_session_logs
   useEffect(() => {
@@ -1148,6 +1191,7 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
         patch_cord_qty: Number(editForm.patchCordQty),
         ...(targetPackageProfile && !isExpiryOrBlockedProfile(targetPackageProfile)
           ? {
+              package_profile: targetPackageProfile,
               assigned_package_profile: targetPackageProfile,
               original_package_profile: targetPackageProfile,
               package_name: targetPackageProfile,
@@ -3724,12 +3768,16 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
                 />
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div className="space-y-3">
                 <div>
                   <label className="block font-medium text-slate-300 mb-1">
                     Package Plan / PPPoE Profile
                   </label>
                   {(() => {
+                    const effectiveTariffMap = {
+                      ...freshTariffMap,
+                      ...(profilePriceMap || {}),
+                    };
                     const mkSrc =
                       liveMkProfiles.length > 0
                         ? liveMkProfiles
@@ -3740,7 +3788,7 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
                     const editPlanOpts = buildLiveMikrotikPlanOptions({
                       mikrotikProfiles: mkSrc,
                       assignedProfileName: editForm.packageSpeed || null,
-                      profilePriceMap,
+                      profilePriceMap: effectiveTariffMap,
                       packages,
                     });
                     return (
@@ -3748,48 +3796,70 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
                         value={editForm.packageSpeed}
                         onChange={(e) => {
                           const nextProf = e.target.value;
+                          const selectedLabel =
+                            e.target.options?.[e.target.selectedIndex]?.text || '';
                           const matchedOpt = editPlanOpts.find((o) => o.profileName === nextProf);
-                          const nextPrice =
-                            matchedOpt && matchedOpt.pricePkr > 0
-                              ? matchedOpt.pricePkr
-                              : resolvePkrTariffForProfile(nextProf, {
-                                  profilePriceMap,
-                                  packages,
-                                }).pricePkr;
-                          setEditForm({
-                            ...editForm,
-                            packageSpeed: nextProf,
-                            monthlyFee: nextPrice > 0 ? nextPrice : editForm.monthlyFee,
+                          const fallbackTariff = resolvePkrTariffForProfile(nextProf, {
+                            profilePriceMap: effectiveTariffMap,
+                            packages,
                           });
+                          const matchedFee = resolveMatchedMonthlyFeeForPackage({
+                            profileName: nextProf,
+                            optionLabel: selectedLabel,
+                            tariffMap: effectiveTariffMap,
+                            matchedOptionPrice: matchedOpt?.pricePkr,
+                            fallbackPrice: fallbackTariff.pricePkr,
+                          });
+                          setEditForm((prev) => ({
+                            ...prev,
+                            packageSpeed: nextProf,
+                            monthlyFee:
+                              matchedFee.pricePkr > 0 ? matchedFee.pricePkr : prev.monthlyFee,
+                          }));
                         }}
-                        className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-cyan-200 font-mono focus:outline-none focus:border-cyan-500 cursor-pointer"
+                        className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-cyan-200 font-mono text-xs focus:outline-none focus:border-cyan-500 cursor-pointer"
                       >
                         {editPlanOpts.map((opt) => (
                           <option key={opt.profileName} value={opt.profileName}>
-                            {opt.profileName} (Rs. {opt.pricePkr.toLocaleString()}/mo)
+                            {formatPackagePlanOptionLabel(opt.profileName, opt.pricePkr, opt.rateLimit)}
                           </option>
                         ))}
                       </select>
                     );
                   })()}
                 </div>
-                <div>
-                  <label className="block font-medium text-slate-300 mb-1">Monthly Fee (Rs.)</label>
-                  <input
-                    type="number"
-                    value={editForm.monthlyFee}
-                    onChange={(e) => setEditForm({ ...editForm, monthlyFee: Number(e.target.value) })}
-                    className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-emerald-300 font-mono font-bold focus:outline-none focus:border-cyan-500"
-                  />
-                </div>
-                <div>
-                  <label className="block font-medium text-slate-300 mb-1">Volume Quota (GB)</label>
-                  <input
-                    type="number"
-                    value={editForm.packageVolumeGb}
-                    onChange={(e) => setEditForm({ ...editForm, packageVolumeGb: Number(e.target.value) })}
-                    className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-white font-mono focus:outline-none focus:border-cyan-500"
-                  />
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block font-medium text-slate-300 mb-1">Monthly Fee (Rs.)</label>
+                    <input
+                      type="number"
+                      min="0"
+                      value={editForm.monthlyFee}
+                      onChange={(e) =>
+                        setEditForm((prev) => ({ ...prev, monthlyFee: Number(e.target.value) || 0 }))
+                      }
+                      className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-emerald-300 font-mono font-bold tabular-nums focus:outline-none focus:border-cyan-500"
+                    />
+                    <span className="text-[10px] text-emerald-400/80 font-mono block mt-1">
+                      Auto-updates when Package Plan changes (editable)
+                    </span>
+                  </div>
+                  <div>
+                    <label className="block font-medium text-slate-300 mb-1">Volume Quota (GB)</label>
+                    <input
+                      type="number"
+                      min="0"
+                      value={editForm.packageVolumeGb}
+                      onChange={(e) =>
+                        setEditForm((prev) => ({
+                          ...prev,
+                          packageVolumeGb: Number(e.target.value) || 0,
+                        }))
+                      }
+                      className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-white font-mono focus:outline-none focus:border-cyan-500"
+                    />
+                  </div>
                 </div>
               </div>
 

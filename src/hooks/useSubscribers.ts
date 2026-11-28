@@ -30,7 +30,14 @@ import {
 import { safeResponseJson } from '../lib/safeFetch';
 import { supabase } from '../services/supabaseClient';
 import { fetchConfiguredExpiryProfileName } from '../lib/billingAndNetwork';
-import { upsertOrigPkgComment } from '../lib/mikrotikProfileSync';
+import {
+  resolvePkrTariffForProfile,
+  upsertOrigPkgComment,
+} from '../lib/mikrotikProfileSync';
+import {
+  getCachedPackageTariffs,
+  resolveMatchedMonthlyFeeForPackage,
+} from '../lib/packageTariffs';
 
 export const STORAGE_KEY_PORTAL_USERS = 'youthnet_portal_users';
 export const STORAGE_KEY_BILLING_SUBSCRIBERS = 'youthnet_billing_subscribers';
@@ -91,6 +98,7 @@ export interface ProvisionSubscriberParams {
   expiredPool?: string;
   routerId?: string;
   initialBalance?: number;
+  monthlyFee?: number;
   sendWhatsApp?: boolean;
   assignedAgentId?: string;
   assignedAgentName?: string;
@@ -431,9 +439,21 @@ export const useSubscribers = () => {
       const matchedPackage =
         packages.find((p) => p.mikrotikProfile === profile || p.name === profile) ||
         packages[0];
+      const combinedTariffMap = {
+        ...getCachedPackageTariffs(),
+        ...(profilePriceMap || {}),
+      };
       const packagePrice =
-        (profile && profilePriceMap && profilePriceMap[profile]) ||
-        (matchedPackage ? matchedPackage.priceMonthly : 2500);
+        params.monthlyFee && Number(params.monthlyFee) > 0
+          ? Math.round(Number(params.monthlyFee))
+          : resolveMatchedMonthlyFeeForPackage({
+              profileName: profile,
+              tariffMap: combinedTariffMap,
+              fallbackPrice: resolvePkrTariffForProfile(profile, {
+                profilePriceMap: combinedTariffMap,
+                packages,
+              }).pricePkr,
+            }).pricePkr;
       const targetRouter =
         routers.find((r) => r.id === targetRouterId) || routers[0];
 
@@ -563,6 +583,8 @@ export const useSubscribers = () => {
           is_suspended: true,
           expiry_date: nowIso,
           next_billing_date: today,
+          package_profile: profile,
+          assigned_package_profile: profile,
           original_package_profile: profile,
           package_name: profile,
           package_profile_name: profile,
@@ -571,7 +593,7 @@ export const useSubscribers = () => {
           created_at: nowIso,
         };
         const working = { ...sbPayload };
-        for (let attempt = 0; attempt < 8; attempt++) {
+        for (let attempt = 0; attempt < 12; attempt++) {
           const { error: sbErr } = await supabase
             .from('portal_users')
             .upsert([working], { onConflict: 'username' });

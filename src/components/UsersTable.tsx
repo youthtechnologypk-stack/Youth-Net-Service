@@ -22,8 +22,16 @@ import {
   Database,
   Download,
   FileSpreadsheet,
+  Wifi,
+  WifiOff,
+  RotateCcw,
+  ArrowUpDown,
+  AtSign,
+  User,
 } from 'lucide-react';
 import { supabase, SupabaseInvoice } from '../services/supabaseClient';
+import { useISP } from '../context/ISPContext';
+import { isExpiryOrBlockedProfile } from '../lib/mikrotikProfileSync';
 import {
   exportSubscribersToCsv,
   exportSubscribersToExcel,
@@ -60,6 +68,7 @@ export type TabType = 'ALL' | 'CLIENT' | 'AGENT' | 'MANAGER' | 'ADMIN' | 'DEALER
 export interface PortalUserRow {
   id: string;
   username: string;
+  pppoe_username?: string;
   full_name?: string;
   fullName?: string;
   displayName?: string;
@@ -69,11 +78,20 @@ export interface PortalUserRow {
   assignedArea?: string;
   department?: string;
   account_status?: string;
+  billing_status?: string;
+  is_suspended?: boolean;
   isActive?: boolean;
   created_at?: string;
   createdAt?: string;
   password?: string;
   email?: string;
+  package_profile?: string;
+  assigned_package_profile?: string;
+  original_package_profile?: string;
+  package_name?: string;
+  package_profile_name?: string;
+  mikrotik_profile?: string;
+  profile?: string;
   package_speed?: string;
   monthly_fee?: number;
   package_volume_gb?: number;
@@ -120,12 +138,17 @@ export const UsersTable: React.FC<UsersTableProps> = ({
   refreshTrigger = 0,
 }) => {
   const effectiveUser = currentUser || getStoredUser();
-  // 1. Strict Role Tabs State
+  const { activeSessions } = useISP();
+  // 1. Strict Role Tabs & Directory Multi-Filter State
   const [activeTab, setActiveTab] = useState<TabType>('ALL');
   const [dealerFilter, setDealerFilter] = useState<string>('ALL');
-  const [statusFilter, setStatusFilter] = useState<'ALL' | 'ACTIVE' | 'EXPIRED' | 'SUSPENDED'>('ALL');
+  const [statusFilter, setStatusFilter] = useState<
+    'ALL' | 'ACTIVE' | 'EXPIRED' | 'ONLINE' | 'OFFLINE'
+  >('ALL');
   const [areaFilter, setAreaFilter] = useState<string>('ALL');
-  const [searchQuery, setSearchQuery] = useState('');
+  const [fullNameQuery, setFullNameQuery] = useState('');
+  const [usernameQuery, setUsernameQuery] = useState('');
+  const [sortBy, setSortBy] = useState<'newest' | 'name_asc' | 'username_asc'>('newest');
   const [users, setUsers] = useState<PortalUserRow[]>([]);
   const [invoices, setInvoices] = useState<SupabaseInvoice[]>([]);
   const [isLoading, setIsLoading] = useState(false);
@@ -253,20 +276,73 @@ export const UsersTable: React.FC<UsersTableProps> = ({
     )
   ).sort((a, b) => a.localeCompare(b));
 
-  const cleanSearch = (searchQuery || '').trim().toLowerCase();
-  const filteredUsers = scopedUsers.filter((u) => {
-    // Search filter
-    const displayName = (u?.full_name || u?.fullName || u?.displayName || '').toLowerCase();
-    const username = (u?.username || '').toLowerCase();
-    const phone = u?.phone || '';
-    const areaVal = (u?.area || u?.assignedArea || '').toLowerCase();
+  const onlineUsernameSet = React.useMemo(() => {
+    const set = new Set<string>();
+    for (const s of activeSessions || []) {
+      const key = String((s as any)?.username || (s as any)?.name || '')
+        .trim()
+        .toLowerCase();
+      if (key) set.add(key);
+    }
+    return set;
+  }, [activeSessions]);
 
-    const matchesSearch =
-      !cleanSearch ||
-      displayName.includes(cleanSearch) ||
-      username.includes(cleanSearch) ||
-      phone.includes(cleanSearch) ||
-      areaVal.includes(cleanSearch);
+  const classifyUserStatus = useCallback(
+    (u: PortalUserRow) => {
+      const unameKey = String(u.pppoe_username || u.username || '')
+        .trim()
+        .toLowerCase();
+      const isOnline = Boolean(unameKey && onlineUsernameSet.has(unameKey));
+      const acctStatus = String(u.account_status || '').trim().toUpperCase();
+      const billStatus = String(u.billing_status || '').trim().toUpperCase();
+      const rawProfile = String(
+        u.mikrotik_profile ||
+          u.profile ||
+          u.package_profile ||
+          u.package_name ||
+          ''
+      ).trim();
+
+      const isExpired =
+        acctStatus === 'EXPIRED' ||
+        billStatus === 'EXPIRED' ||
+        billStatus === 'SUSPENDED_EXPIRED' ||
+        billStatus === 'PENDING_RECHARGE' ||
+        u.is_suspended === true ||
+        isExpiryOrBlockedProfile(rawProfile);
+
+      const isSuspended =
+        !isExpired &&
+        (acctStatus === 'SUSPENDED' ||
+          acctStatus === 'DISABLED' ||
+          u.isActive === false);
+
+      const isActive = !isExpired && !isSuspended;
+
+      return { isOnline, isExpired, isSuspended, isActive };
+    },
+    [onlineUsernameSet]
+  );
+
+  const cleanFullNameQuery = (fullNameQuery || '').trim().toLowerCase();
+  const cleanUsernameQuery = (usernameQuery || '')
+    .trim()
+    .replace(/^@+/, '')
+    .toLowerCase();
+
+  // Base pool filtered by Role, Area, Full Name, and Username (used for live Status Pill counts)
+  const preStatusFilteredUsers = scopedUsers.filter((u) => {
+    // Dedicated Full Name filter
+    const displayName = (u?.full_name || u?.fullName || u?.displayName || '').toLowerCase();
+    const matchesFullName = !cleanFullNameQuery || displayName.includes(cleanFullNameQuery);
+
+    // Dedicated PPPoE Username filter
+    const primaryUsername = (u?.username || '').toLowerCase();
+    const pppoeUsername = (u?.pppoe_username || '').toLowerCase();
+    const matchesUsername =
+      !cleanUsernameQuery ||
+      primaryUsername.includes(cleanUsernameQuery) ||
+      pppoeUsername.includes(cleanUsernameQuery);
 
     // Strict Role filter (exact match)
     const userRole = (u?.role || '').toUpperCase();
@@ -277,27 +353,87 @@ export const UsersTable: React.FC<UsersTableProps> = ({
       (activeTab === 'DEALER' && userTier === 'DEALER') ||
       (activeTab === 'SUB_DEALER' && userTier === 'SUB_DEALER');
 
-    // Status filter (All / Active / Expired / Suspended)
-    const effectiveStatus = String(
-      u.account_status || (u.isActive === false ? 'SUSPENDED' : 'ACTIVE')
-    )
-      .trim()
-      .toUpperCase();
-    const matchesStatus =
-      statusFilter === 'ALL' ||
-      (statusFilter === 'ACTIVE' && effectiveStatus === 'ACTIVE') ||
-      (statusFilter === 'EXPIRED' && effectiveStatus === 'EXPIRED') ||
-      (statusFilter === 'SUSPENDED' &&
-        (effectiveStatus === 'SUSPENDED' || effectiveStatus === 'DISABLED'));
-
     // Coverage Area filter
     const matchesArea =
       areaFilter === 'ALL' ||
       String(u.area || u.assignedArea || '').trim().toLowerCase() ===
         areaFilter.trim().toLowerCase();
 
-    return matchesSearch && matchesRole && matchesStatus && matchesArea;
+    return matchesFullName && matchesUsername && matchesRole && matchesArea;
   });
+
+  // Live Status Pill Counts (computed before statusFilter so all pills stay accurate)
+  const statusCounts = React.useMemo(() => {
+    let active = 0;
+    let expired = 0;
+    let online = 0;
+    let offline = 0;
+    for (const u of preStatusFilteredUsers) {
+      const st = classifyUserStatus(u);
+      if (st.isActive) active += 1;
+      if (st.isExpired) expired += 1;
+      if (st.isOnline) online += 1;
+      else offline += 1;
+    }
+    return {
+      all: preStatusFilteredUsers.length,
+      active,
+      expired,
+      online,
+      offline,
+    };
+  }, [preStatusFilteredUsers, classifyUserStatus]);
+
+  const filteredUsers = React.useMemo(() => {
+    const matched = preStatusFilteredUsers.filter((u) => {
+      if (statusFilter === 'ALL') return true;
+      const st = classifyUserStatus(u);
+      if (statusFilter === 'ACTIVE') return st.isActive;
+      if (statusFilter === 'EXPIRED') return st.isExpired;
+      if (statusFilter === 'ONLINE') return st.isOnline;
+      if (statusFilter === 'OFFLINE') return !st.isOnline;
+      return true;
+    });
+
+    const sorted = [...matched];
+    if (sortBy === 'name_asc') {
+      sorted.sort((a, b) => {
+        const na = String(a.full_name || a.fullName || a.displayName || a.username || '').trim();
+        const nb = String(b.full_name || b.fullName || b.displayName || b.username || '').trim();
+        return na.localeCompare(nb, undefined, { sensitivity: 'base' });
+      });
+    } else if (sortBy === 'username_asc') {
+      sorted.sort((a, b) => {
+        const ua = String(a.pppoe_username || a.username || '').trim();
+        const ub = String(b.pppoe_username || b.username || '').trim();
+        return ua.localeCompare(ub, undefined, { sensitivity: 'base' });
+      });
+    } else {
+      sorted.sort((a, b) => {
+        const ta = new Date(a.created_at || a.createdAt || 0).getTime() || 0;
+        const tb = new Date(b.created_at || b.createdAt || 0).getTime() || 0;
+        return tb - ta;
+      });
+    }
+    return sorted;
+  }, [preStatusFilteredUsers, statusFilter, sortBy, classifyUserStatus]);
+
+  const hasActiveFilters =
+    Boolean(fullNameQuery.trim()) ||
+    Boolean(usernameQuery.trim()) ||
+    statusFilter !== 'ALL' ||
+    areaFilter !== 'ALL' ||
+    dealerFilter !== 'ALL' ||
+    sortBy !== 'newest';
+
+  const handleResetFilters = () => {
+    setFullNameQuery('');
+    setUsernameQuery('');
+    setStatusFilter('ALL');
+    setAreaFilter('ALL');
+    setDealerFilter('ALL');
+    setSortBy('newest');
+  };
 
   const handleExportAccounts = (format: 'csv' | 'xlsx') => {
     if (filteredUsers.length === 0) {
@@ -566,7 +702,7 @@ export const UsersTable: React.FC<UsersTableProps> = ({
           </div>
         )}
 
-        {/* Search Input, Admin Dealer Filter & Refresh Button */}
+        {/* Owner Filter, Area Filter, Export & Refresh */}
         <div className="flex flex-wrap items-center gap-2">
           {!resellerScope.isIsolated && allResellers.length > 0 && (
             <select
@@ -602,17 +738,6 @@ export const UsersTable: React.FC<UsersTableProps> = ({
                 ))}
             </select>
           )}
-          <select
-            value={statusFilter}
-            onChange={(e) => setStatusFilter(e.target.value as any)}
-            className="px-2.5 py-1.5 bg-slate-950 border border-slate-700 rounded-lg text-slate-200 text-xs focus:outline-none focus:border-cyan-500"
-            title="Filter by Account Status"
-          >
-            <option value="ALL">Status: All</option>
-            <option value="ACTIVE">Active Only</option>
-            <option value="EXPIRED">Expired Only</option>
-            <option value="SUSPENDED">Suspended Only</option>
-          </select>
 
           {availableAreas.length > 0 && (
             <select
@@ -629,17 +754,6 @@ export const UsersTable: React.FC<UsersTableProps> = ({
               ))}
             </select>
           )}
-
-          <div className="relative flex-1 sm:flex-none">
-            <Search className="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 text-slate-500" />
-            <input
-              type="text"
-              placeholder="Search full name, @username, phone..."
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              className="w-full sm:w-56 pl-8 pr-3 py-1.5 bg-slate-950 border border-slate-700 rounded-lg text-slate-200 text-xs focus:outline-none focus:border-cyan-500 font-mono"
-            />
-          </div>
 
           <button
             type="button"
@@ -672,6 +786,156 @@ export const UsersTable: React.FC<UsersTableProps> = ({
           >
             <RefreshCw className={`w-3.5 h-3.5 ${isLoading ? 'animate-spin text-cyan-400' : ''}`} />
           </button>
+        </div>
+      </div>
+
+      {/* Dedicated Full Name, Username, Status Pills & Sort Toolbar */}
+      <div className="bg-slate-900 border border-slate-800 p-3 rounded-xl shadow-md space-y-3">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-2.5 items-center">
+          {/* Dedicated Search by Full Name */}
+          <div className="relative lg:col-span-4">
+            <User className="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
+            <input
+              type="text"
+              placeholder="Search Full Name..."
+              value={fullNameQuery}
+              onChange={(e) => setFullNameQuery(e.target.value)}
+              aria-label="Search by Full Name"
+              className="w-full pl-8 pr-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-slate-100 text-xs focus:outline-none focus:border-cyan-500"
+            />
+          </div>
+
+          {/* Dedicated Search by PPPoE Username */}
+          <div className="relative lg:col-span-4">
+            <AtSign className="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 text-cyan-400" />
+            <input
+              type="text"
+              placeholder="Search Username @..."
+              value={usernameQuery}
+              onChange={(e) => setUsernameQuery(e.target.value)}
+              aria-label="Search by PPPoE Username"
+              className="w-full pl-8 pr-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-cyan-200 text-xs font-mono focus:outline-none focus:border-cyan-500"
+            />
+          </div>
+
+          {/* Sort Dropdown */}
+          <div className="relative lg:col-span-2">
+            <ArrowUpDown className="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none" />
+            <select
+              value={sortBy}
+              onChange={(e) =>
+                setSortBy(e.target.value as 'newest' | 'name_asc' | 'username_asc')
+              }
+              aria-label="Sort accounts"
+              className="w-full pl-8 pr-2.5 py-2 bg-slate-950 border border-slate-700 rounded-lg text-slate-200 text-xs focus:outline-none focus:border-cyan-500"
+            >
+              <option value="newest">Sort: Newest First</option>
+              <option value="name_asc">A–Z by Full Name</option>
+              <option value="username_asc">A–Z by Username</option>
+            </select>
+          </div>
+
+          {/* Reset Filters Button */}
+          <div className="lg:col-span-2 flex justify-end">
+            <button
+              type="button"
+              onClick={handleResetFilters}
+              disabled={!hasActiveFilters}
+              className={`w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold border transition whitespace-nowrap ${
+                hasActiveFilters
+                  ? 'bg-rose-950/60 hover:bg-rose-900/70 border-rose-700/80 text-rose-200 cursor-pointer'
+                  : 'bg-slate-950 border-slate-800 text-slate-500 cursor-not-allowed opacity-60'
+              }`}
+              title="Reset Full Name, Username, Status, Area, Owner & Sort filters"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              <span>Reset Filters</span>
+            </button>
+          </div>
+        </div>
+
+        {/* Status Filter Pills with Live Counts */}
+        <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-800/80">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {(
+              [
+                {
+                  id: 'ALL' as const,
+                  label: 'All',
+                  count: statusCounts.all,
+                  activeClass: 'bg-cyan-600 text-slate-950 border-cyan-400 font-bold',
+                  idleClass: 'bg-slate-950 text-slate-300 border-slate-800 hover:border-slate-700',
+                  badgeActive: 'bg-slate-950 text-cyan-300',
+                  badgeIdle: 'bg-slate-800 text-slate-300',
+                },
+                {
+                  id: 'ACTIVE' as const,
+                  label: 'ACTIVE',
+                  count: statusCounts.active,
+                  activeClass: 'bg-emerald-600 text-slate-950 border-emerald-400 font-bold',
+                  idleClass: 'bg-slate-950 text-emerald-300 border-emerald-900/70 hover:border-emerald-700',
+                  badgeActive: 'bg-slate-950 text-emerald-300',
+                  badgeIdle: 'bg-emerald-950 text-emerald-300',
+                },
+                {
+                  id: 'EXPIRED' as const,
+                  label: 'EXPIRED (Expiry Pool)',
+                  count: statusCounts.expired,
+                  activeClass: 'bg-amber-500 text-slate-950 border-amber-300 font-bold',
+                  idleClass: 'bg-slate-950 text-amber-300 border-amber-900/70 hover:border-amber-700',
+                  badgeActive: 'bg-slate-950 text-amber-300',
+                  badgeIdle: 'bg-amber-950 text-amber-300',
+                },
+                {
+                  id: 'ONLINE' as const,
+                  label: 'ONLINE',
+                  count: statusCounts.online,
+                  icon: Wifi,
+                  activeClass: 'bg-sky-500 text-slate-950 border-sky-300 font-bold',
+                  idleClass: 'bg-slate-950 text-sky-300 border-sky-900/70 hover:border-sky-700',
+                  badgeActive: 'bg-slate-950 text-sky-300',
+                  badgeIdle: 'bg-sky-950 text-sky-300',
+                },
+                {
+                  id: 'OFFLINE' as const,
+                  label: 'OFFLINE',
+                  count: statusCounts.offline,
+                  icon: WifiOff,
+                  activeClass: 'bg-slate-600 text-white border-slate-400 font-bold',
+                  idleClass: 'bg-slate-950 text-slate-400 border-slate-800 hover:border-slate-700',
+                  badgeActive: 'bg-slate-950 text-slate-200',
+                  badgeIdle: 'bg-slate-800 text-slate-400',
+                },
+              ]
+            ).map((pill) => {
+              const isSelected = statusFilter === pill.id;
+              const IconComp = pill.icon;
+              return (
+                <button
+                  key={pill.id}
+                  type="button"
+                  onClick={() => setStatusFilter(pill.id)}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-mono border transition cursor-pointer ${
+                    isSelected ? pill.activeClass : pill.idleClass
+                  }`}
+                >
+                  {IconComp && <IconComp className="w-3 h-3" />}
+                  <span>{pill.label}</span>
+                  <span
+                    className={`px-1.5 py-0.5 rounded-full text-[10px] font-bold leading-none ${
+                      isSelected ? pill.badgeActive : pill.badgeIdle
+                    }`}
+                  >
+                    {pill.count}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+          <span className="text-[11px] font-mono text-slate-400">
+            Showing <strong className="text-white">{filteredUsers.length}</strong> of{' '}
+            <strong className="text-slate-300">{statusCounts.all}</strong> accounts
+          </span>
         </div>
       </div>
 
@@ -719,9 +983,10 @@ export const UsersTable: React.FC<UsersTableProps> = ({
                   const userRole = (user.role || '').toUpperCase();
                   const isClient = userRole === 'CLIENT';
                   const isAgent = userRole === 'AGENT';
-                  const isSuspended =
-                    user.account_status?.toUpperCase() === 'SUSPENDED' ||
-                    user.isActive === false;
+                  const rowStatus = classifyUserStatus(user);
+                  const isSuspended = rowStatus.isSuspended;
+                  const isExpired = rowStatus.isExpired;
+                  const isOnline = rowStatus.isOnline;
 
                   return (
                     <tr
@@ -904,27 +1169,47 @@ export const UsersTable: React.FC<UsersTableProps> = ({
                         {user.phone || '+92 300 0000000'}
                       </td>
 
-                      {/* 5. Status Badge */}
+                      {/* 5. Status Badge + Live Online Indicator */}
                       <td className="py-3.5 px-4">
-                        <button
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            handleToggleStatus(user);
-                          }}
-                          className={`px-2.5 py-1 rounded-lg font-mono text-[10px] font-bold inline-flex items-center gap-1.5 transition cursor-pointer ${
-                            !isSuspended
-                              ? 'bg-emerald-950 text-emerald-300 border border-emerald-800 hover:bg-emerald-900'
-                              : 'bg-rose-950 text-rose-300 border border-rose-800 hover:bg-rose-900'
-                          }`}
-                          title="Click to toggle account status"
-                        >
-                          <span
-                            className={`w-1.5 h-1.5 rounded-full ${
-                              !isSuspended ? 'bg-emerald-400 animate-pulse' : 'bg-rose-400'
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <button
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleToggleStatus(user);
+                            }}
+                            className={`px-2.5 py-1 rounded-lg font-mono text-[10px] font-bold inline-flex items-center gap-1.5 transition cursor-pointer ${
+                              isExpired
+                                ? 'bg-amber-950 text-amber-300 border border-amber-700 hover:bg-amber-900'
+                                : isSuspended
+                                ? 'bg-rose-950 text-rose-300 border border-rose-800 hover:bg-rose-900'
+                                : 'bg-emerald-950 text-emerald-300 border border-emerald-800 hover:bg-emerald-900'
                             }`}
-                          />
-                          <span>{!isSuspended ? 'ACTIVE' : 'SUSPENDED'}</span>
-                        </button>
+                            title="Click to toggle account status"
+                          >
+                            <span
+                              className={`w-1.5 h-1.5 rounded-full ${
+                                isExpired
+                                  ? 'bg-amber-400'
+                                  : isSuspended
+                                  ? 'bg-rose-400'
+                                  : 'bg-emerald-400 animate-pulse'
+                              }`}
+                            />
+                            <span>
+                              {isExpired ? 'EXPIRED' : isSuspended ? 'SUSPENDED' : 'ACTIVE'}
+                            </span>
+                          </button>
+
+                          {isOnline && (
+                            <span
+                              className="px-2 py-0.5 rounded-full font-mono text-[9px] font-bold inline-flex items-center gap-1 bg-sky-950 text-sky-300 border border-sky-700/80"
+                              title="Live active PPPoE session detected on MikroTik"
+                            >
+                              <Wifi className="w-2.5 h-2.5 text-sky-400" />
+                              <span>ONLINE</span>
+                            </span>
+                          )}
+                        </div>
                       </td>
 
                       {/* 6. Actions */}

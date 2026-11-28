@@ -1,4 +1,9 @@
-import { lookupPackageTariffPrice, DEFAULT_PACKAGE_TARIFFS } from './packageTariffs';
+import {
+  lookupPackageTariffPrice,
+  DEFAULT_PACKAGE_TARIFFS,
+  extractPriceFromPackageLabel,
+  getCachedPackageTariffs,
+} from './packageTariffs';
 
 /**
  * Single-Source-of-Truth helpers for adopting exact MikroTik RouterOS PPPoE profiles
@@ -264,17 +269,54 @@ export function resolvePkrTariffForProfile(
 } {
   const clean = String(profileName || '').trim();
   const cleanLow = clean.toLowerCase();
+  const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, '');
+  const cleanNorm = norm(clean);
 
-  // 1. Explicit profilePriceMap from Package & Tariff Config (youthnet_profile_pricing)
+  const matchInTariffMap = (map: Record<string, number>): number | null => {
+    if (!clean) return null;
+    if (map[clean] && Number(map[clean]) > 0) {
+      return Math.round(Number(map[clean]));
+    }
+    const ci = Object.entries(map).find(
+      ([k, v]) => k.trim().toLowerCase() === cleanLow && Number(v) > 0
+    );
+    if (ci) return Math.round(Number(ci[1]));
+    if (cleanNorm) {
+      const nm = Object.entries(map).find(
+        ([k, v]) => norm(k) === cleanNorm && Number(v) > 0
+      );
+      if (nm) return Math.round(Number(nm[1]));
+    }
+    return null;
+  };
+
+  // 1. Explicit profilePriceMap from Package & Tariff Config (Supabase system_settings / package_tariffs)
   const priceMap = options?.profilePriceMap || {};
-  if (clean && priceMap[clean] && Number(priceMap[clean]) > 0) {
-    return { pricePkr: Number(priceMap[clean]), tariffSource: 'profilePriceMap' };
+  const directHit = matchInTariffMap(priceMap);
+  if (directHit && directHit > 0) {
+    return { pricePkr: directHit, tariffSource: 'profilePriceMap' };
   }
-  const mapCiEntry = Object.entries(priceMap).find(
-    ([k, v]) => k.trim().toLowerCase() === cleanLow && Number(v) > 0
-  );
-  if (mapCiEntry) {
-    return { pricePkr: Number(mapCiEntry[1]), tariffSource: 'profilePriceMap' };
+
+  // 1b. Cached Supabase configured tariffs (excluding untouched defaults)
+  const cachedAll = getCachedPackageTariffs();
+  const cachedCustom: Record<string, number> = {};
+  for (const [k, v] of Object.entries(cachedAll)) {
+    if (
+      !Object.prototype.hasOwnProperty.call(DEFAULT_PACKAGE_TARIFFS, k) ||
+      DEFAULT_PACKAGE_TARIFFS[k] !== v
+    ) {
+      cachedCustom[k] = v;
+    }
+  }
+  const cachedCustomHit = matchInTariffMap(cachedCustom);
+  if (cachedCustomHit && cachedCustomHit > 0) {
+    return { pricePkr: cachedCustomHit, tariffSource: 'profilePriceMap' };
+  }
+
+  // 1c. Price embedded directly in profile string (e.g. "12 MB -4+8 (Rs. 3,000)")
+  const embeddedPrice = extractPriceFromPackageLabel(clean);
+  if (embeddedPrice && embeddedPrice > 0) {
+    return { pricePkr: embeddedPrice, tariffSource: 'profilePriceMap' };
   }
 
   // 2. Non-dummy configured packages (ignoring $25/$45/$75/$190 dummy USD seed items)

@@ -47,7 +47,13 @@ import {
   resolvePkrTariffForProfile,
   upsertOrigPkgComment,
 } from '../lib/mikrotikProfileSync';
-import { lookupPackageTariffPrice } from '../lib/packageTariffs';
+import {
+  formatPackagePlanOptionLabel,
+  getCachedPackageTariffs,
+  loadPackageTariffsFromSupabase,
+  lookupPackageTariffPrice,
+  resolveMatchedMonthlyFeeForPackage,
+} from '../lib/packageTariffs';
 import { emitGlobalToast } from '../lib/whatsappRouting';
 import { provisionPppoeSecretRest } from '../services/mikrotikRestClient';
 import {
@@ -98,9 +104,15 @@ export const CreateAccountModal: React.FC<CreateAccountModalProps> = ({
   const [grantClientPortal, setGrantClientPortal] = useState(true);
   const [subscriberSearchQuery, setSubscriberSearchQuery] = useState('');
   const [isSubscriberSearchOpen, setIsSubscriberSearchOpen] = useState(false);
+  const [freshTariffMap, setFreshTariffMap] = useState<Record<string, number>>(() =>
+    getCachedPackageTariffs()
+  );
   const [selectedPackageProfile, setSelectedPackageProfile] = useState<string>('4 MB - Local');
   const [monthlyFee, setMonthlyFee] = useState<number>(() =>
-    lookupPackageTariffPrice('4 MB - Local', profilePriceMap).pricePkr
+    resolveMatchedMonthlyFeeForPackage({
+      profileName: '4 MB - Local',
+      tariffMap: { ...getCachedPackageTariffs(), ...(profilePriceMap || {}) },
+    }).pricePkr
   );
 
   // Agent & Area specific fields
@@ -187,6 +199,26 @@ export const CreateAccountModal: React.FC<CreateAccountModalProps> = ({
       });
   }, [isOpen, propSubscribers, currentRouter]);
 
+  useEffect(() => {
+    if (!isOpen) return;
+    let active = true;
+    loadPackageTariffsFromSupabase()
+      .then((tariffs) => {
+        if (active && tariffs && Object.keys(tariffs).length > 0) {
+          setFreshTariffMap(tariffs);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [isOpen]);
+
+  const effectiveTariffMap = useMemo(
+    () => ({ ...freshTariffMap, ...(profilePriceMap || {}) }),
+    [freshTariffMap, profilePriceMap]
+  );
+
   const planOptions = useMemo(() => {
     const mkSource =
       liveMikrotikProfiles.length > 0
@@ -198,19 +230,28 @@ export const CreateAccountModal: React.FC<CreateAccountModalProps> = ({
     return buildLiveMikrotikPlanOptions({
       mikrotikProfiles: mkSource,
       assignedProfileName: selectedPackageProfile || null,
-      profilePriceMap,
+      profilePriceMap: effectiveTariffMap,
       packages,
     });
-  }, [liveMikrotikProfiles, dynamicPppProfiles, selectedPackageProfile, profilePriceMap, packages]);
+  }, [liveMikrotikProfiles, dynamicPppProfiles, selectedPackageProfile, effectiveTariffMap, packages]);
 
-  const handlePackageProfileChange = (nextProf: string) => {
+  const handlePackageProfileChange = (nextProf: string, selectedOptionLabel?: string) => {
     setSelectedPackageProfile(nextProf);
     const opt = planOptions.find((o) => o.profileName === nextProf);
-    const nextPrice =
-      opt && opt.pricePkr > 0
-        ? opt.pricePkr
-        : resolvePkrTariffForProfile(nextProf, { profilePriceMap, packages }).pricePkr;
-    setMonthlyFee(nextPrice);
+    const fallbackTariff = resolvePkrTariffForProfile(nextProf, {
+      profilePriceMap: effectiveTariffMap,
+      packages,
+    });
+    const matched = resolveMatchedMonthlyFeeForPackage({
+      profileName: nextProf,
+      optionLabel: selectedOptionLabel,
+      tariffMap: effectiveTariffMap,
+      matchedOptionPrice: opt?.pricePkr,
+      fallbackPrice: fallbackTariff.pricePkr,
+    });
+    if (matched.pricePkr > 0) {
+      setMonthlyFee(matched.pricePkr);
+    }
   };
 
   useEffect(() => {
@@ -267,8 +308,16 @@ export const CreateAccountModal: React.FC<CreateAccountModalProps> = ({
     if (sub.profile && !isExpiryOrBlockedProfile(sub.profile)) {
       const cleanProf = String(sub.profile).trim();
       setSelectedPackageProfile(cleanProf);
-      const tariff = resolvePkrTariffForProfile(cleanProf, { profilePriceMap, packages });
-      setMonthlyFee(tariff.pricePkr);
+      const fallbackTariff = resolvePkrTariffForProfile(cleanProf, {
+        profilePriceMap: effectiveTariffMap,
+        packages,
+      });
+      const matched = resolveMatchedMonthlyFeeForPackage({
+        profileName: cleanProf,
+        tariffMap: effectiveTariffMap,
+        fallbackPrice: fallbackTariff.pricePkr,
+      });
+      setMonthlyFee(matched.pricePkr);
     }
   };
 
@@ -350,7 +399,14 @@ export const CreateAccountModal: React.FC<CreateAccountModalProps> = ({
     const resolvedMonthlyFee =
       Number(monthlyFee) > 0
         ? Math.round(Number(monthlyFee))
-        : resolvePkrTariffForProfile(chosenPaidPkg, { profilePriceMap, packages }).pricePkr;
+        : resolveMatchedMonthlyFeeForPackage({
+            profileName: chosenPaidPkg,
+            tariffMap: effectiveTariffMap,
+            fallbackPrice: resolvePkrTariffForProfile(chosenPaidPkg, {
+              profilePriceMap: effectiveTariffMap,
+              packages,
+            }).pricePkr,
+          }).pricePkr;
 
     // 1. REAL MIKROTIK PROVISIONING FIRST FOR NEW CLIENT ACCOUNTS (when NOT linking an existing MikroTik secret)
     let mikrotikSynced = false;
@@ -479,6 +535,7 @@ export const CreateAccountModal: React.FC<CreateAccountModalProps> = ({
               mikrotik_synced: mikrotikSynced,
               ...(chosenPaidPkg
                 ? {
+                    package_profile: chosenPaidPkg,
                     assigned_package_profile: chosenPaidPkg,
                     original_package_profile: chosenPaidPkg,
                     package_name: chosenPaidPkg,
@@ -853,20 +910,23 @@ export const CreateAccountModal: React.FC<CreateAccountModalProps> = ({
                 </div>
 
                 {/* Package Plan (Live MikroTik Profile) & Auto-Fetched Monthly Fee */}
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 border-t border-slate-800/80">
-                  <div>
+                <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 pt-2 border-t border-slate-800/80">
+                  <div className="sm:col-span-8">
                     <label className="text-slate-300 font-medium block mb-1 text-xs">
                       Package Plan (MikroTik PPPoE Profile) *
                     </label>
                     <select
                       value={selectedPackageProfile}
-                      onChange={(e) => handlePackageProfileChange(e.target.value)}
+                      onChange={(e) => {
+                        const selectedLabel =
+                          e.target.options?.[e.target.selectedIndex]?.text || '';
+                        handlePackageProfileChange(e.target.value, selectedLabel);
+                      }}
                       className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-cyan-200 font-mono text-xs focus:outline-none focus:border-cyan-500 cursor-pointer"
                     >
                       {planOptions.map((opt) => (
                         <option key={opt.profileName} value={opt.profileName}>
-                          {opt.profileName} (Rs. {opt.pricePkr.toLocaleString()}/mo)
-                          {opt.rateLimit ? ` • ${opt.rateLimit}` : ''}
+                          {formatPackagePlanOptionLabel(opt.profileName, opt.pricePkr, opt.rateLimit)}
                         </option>
                       ))}
                     </select>
@@ -875,7 +935,7 @@ export const CreateAccountModal: React.FC<CreateAccountModalProps> = ({
                     </span>
                   </div>
 
-                  <div>
+                  <div className="sm:col-span-4">
                     <label className="text-slate-300 font-medium block mb-1 text-xs">
                       Monthly Fee (Rs.) *
                     </label>

@@ -31,7 +31,13 @@ import {
   resolvePreselectedInvoiceProfile,
   resolvePkrTariffForProfile,
 } from '../lib/mikrotikProfileSync';
-import { lookupPackageTariffPrice } from '../lib/packageTariffs';
+import {
+  formatPackagePlanOptionLabel,
+  getCachedPackageTariffs,
+  loadPackageTariffsFromSupabase,
+  lookupPackageTariffPrice,
+  resolveMatchedMonthlyFeeForPackage,
+} from '../lib/packageTariffs';
 import { getStoredUser } from '../lib/auth';
 import { triggerAutoWhatsAppNotification } from '../lib/whatsappRouting';
 import {
@@ -435,13 +441,37 @@ export const CreateInvoiceModal: React.FC<CreateInvoiceModalProps> = ({
     );
   }, [secretOptions, searchQuery]);
 
+  const [freshTariffMap, setFreshTariffMap] = useState<Record<string, number>>(() =>
+    getCachedPackageTariffs()
+  );
+
+  useEffect(() => {
+    if (!isOpen) return;
+    let active = true;
+    loadPackageTariffsFromSupabase()
+      .then((tariffs) => {
+        if (active && tariffs && Object.keys(tariffs).length > 0) {
+          setFreshTariffMap(tariffs);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [isOpen]);
+
+  const effectiveTariffMap = useMemo(
+    () => ({ ...freshTariffMap, ...(profilePriceMap || {}) }),
+    [freshTariffMap, profilePriceMap]
+  );
+
   const planOptions = useMemo(() => {
     return buildLiveMikrotikPlanOptions({
       mikrotikProfiles: liveMikrotikProfiles,
       secrets: liveMikrotikSecrets,
       portalClients,
       assignedProfileName: selectedPackageProfile || null,
-      profilePriceMap,
+      profilePriceMap: effectiveTariffMap,
       packages,
     });
   }, [
@@ -449,7 +479,7 @@ export const CreateInvoiceModal: React.FC<CreateInvoiceModalProps> = ({
     liveMikrotikSecrets,
     portalClients,
     selectedPackageProfile,
-    profilePriceMap,
+    effectiveTariffMap,
     packages,
   ]);
 
@@ -794,18 +824,23 @@ export const CreateInvoiceModal: React.FC<CreateInvoiceModalProps> = ({
               value={selectedPackageProfile}
               onChange={(e) => {
                 const nextProf = e.target.value;
+                const selectedLabel = e.target.options?.[e.target.selectedIndex]?.text || '';
                 setSelectedPackageProfile(nextProf);
                 const opt = planOptions.find((o) => o.profileName === nextProf);
-                const resolvedPrice =
-                  opt && opt.pricePkr > 0
-                    ? opt.pricePkr
-                    : resolvePkrTariffForProfile(nextProf, {
-                        profilePriceMap,
-                        packages,
-                        portalClients,
-                      }).pricePkr;
-                if (resolvedPrice > 0) {
-                  setAmount(resolvedPrice);
+                const fallbackTariff = resolvePkrTariffForProfile(nextProf, {
+                  profilePriceMap: effectiveTariffMap,
+                  packages,
+                  portalClients,
+                });
+                const matched = resolveMatchedMonthlyFeeForPackage({
+                  profileName: nextProf,
+                  optionLabel: selectedLabel,
+                  tariffMap: effectiveTariffMap,
+                  matchedOptionPrice: opt?.pricePkr,
+                  fallbackPrice: fallbackTariff.pricePkr,
+                });
+                if (matched.pricePkr > 0) {
+                  setAmount(matched.pricePkr);
                 }
               }}
               className="w-full bg-slate-900 border border-slate-700 text-cyan-200 font-mono p-2 rounded-lg text-xs focus:outline-none focus:border-cyan-500 cursor-pointer"
@@ -819,8 +854,7 @@ export const CreateInvoiceModal: React.FC<CreateInvoiceModalProps> = ({
               ) : (
                 planOptions.map((opt) => (
                   <option key={opt.profileName} value={opt.profileName}>
-                    {opt.profileName} ({formatCurrency(opt.pricePkr, 0)}/mo)
-                    {opt.rateLimit ? ` • ${opt.rateLimit}` : ''}
+                    {formatPackagePlanOptionLabel(opt.profileName, opt.pricePkr, opt.rateLimit)}
                   </option>
                 ))
               )}

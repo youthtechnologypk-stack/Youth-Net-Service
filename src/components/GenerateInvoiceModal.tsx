@@ -35,6 +35,12 @@ import {
   resolvePreselectedInvoiceProfile,
   resolvePkrTariffForProfile,
 } from '../lib/mikrotikProfileSync';
+import {
+  formatPackagePlanOptionLabel,
+  getCachedPackageTariffs,
+  loadPackageTariffsFromSupabase,
+  resolveMatchedMonthlyFeeForPackage,
+} from '../lib/packageTariffs';
 import { getStoredUser } from '../lib/auth';
 import { UserAccount } from '../types/auth';
 import {
@@ -266,6 +272,30 @@ export const GenerateInvoiceModal: React.FC<GenerateInvoiceModalProps> = ({
     return () => document.removeEventListener('mousedown', handleClickOutside);
   }, []);
 
+  const [freshTariffMap, setFreshTariffMap] = useState<Record<string, number>>(() =>
+    getCachedPackageTariffs()
+  );
+
+  useEffect(() => {
+    if (!isOpen) return;
+    let active = true;
+    loadPackageTariffsFromSupabase()
+      .then((tariffs) => {
+        if (active && tariffs && Object.keys(tariffs).length > 0) {
+          setFreshTariffMap(tariffs);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [isOpen]);
+
+  const effectiveTariffMap = useMemo(
+    () => ({ ...freshTariffMap, ...(profilePriceMap || {}) }),
+    [freshTariffMap, profilePriceMap]
+  );
+
   // Live MikroTik plan options
   const planOptions = useMemo(() => {
     return buildLiveMikrotikPlanOptions({
@@ -273,7 +303,7 @@ export const GenerateInvoiceModal: React.FC<GenerateInvoiceModalProps> = ({
       secrets: liveMikrotikSecrets,
       portalClients,
       assignedProfileName: packageName || selectedSub?.profile || null,
-      profilePriceMap,
+      profilePriceMap: effectiveTariffMap,
       packages,
     });
   }, [
@@ -282,7 +312,7 @@ export const GenerateInvoiceModal: React.FC<GenerateInvoiceModalProps> = ({
     portalClients,
     packageName,
     selectedSub?.profile,
-    profilePriceMap,
+    effectiveTariffMap,
     packages,
   ]);
 
@@ -774,8 +804,8 @@ export const GenerateInvoiceModal: React.FC<GenerateInvoiceModalProps> = ({
           </div>
 
           {/* STEP 4: LIVE MIKROTIK PACKAGE PLAN & PAYMENT STATUS */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <div>
+          <div className="grid grid-cols-1 sm:grid-cols-12 gap-3">
+            <div className="sm:col-span-7">
               <div className="flex items-center justify-between mb-1">
                 <label className="text-slate-300 font-medium font-mono flex items-center gap-1">
                   <Wifi className="w-3 h-3 text-cyan-400" />
@@ -789,19 +819,24 @@ export const GenerateInvoiceModal: React.FC<GenerateInvoiceModalProps> = ({
                 value={packageName}
                 onChange={(e) => {
                   const nextProf = e.target.value;
+                  const selectedLabel = e.target.options?.[e.target.selectedIndex]?.text || '';
                   setPackageName(nextProf);
                   const opt = planOptions.find((o) => o.profileName === nextProf);
-                  const resolvedPrice =
-                    opt && opt.pricePkr > 0
-                      ? opt.pricePkr
-                      : resolvePkrTariffForProfile(nextProf, {
-                          profilePriceMap,
-                          packages,
-                          portalClients,
-                        }).pricePkr;
-                  if (resolvedPrice > 0) {
-                    setBaseAmount(resolvedPrice);
-                    setTaxAmount(applyGst ? Math.round(resolvedPrice * 0.16) : 0);
+                  const fallbackTariff = resolvePkrTariffForProfile(nextProf, {
+                    profilePriceMap: effectiveTariffMap,
+                    packages,
+                    portalClients,
+                  });
+                  const matched = resolveMatchedMonthlyFeeForPackage({
+                    profileName: nextProf,
+                    optionLabel: selectedLabel,
+                    tariffMap: effectiveTariffMap,
+                    matchedOptionPrice: opt?.pricePkr,
+                    fallbackPrice: fallbackTariff.pricePkr,
+                  });
+                  if (matched.pricePkr > 0) {
+                    setBaseAmount(matched.pricePkr);
+                    setTaxAmount(applyGst ? Math.round(matched.pricePkr * 0.16) : 0);
                   }
                 }}
                 className="w-full bg-slate-950 border border-slate-700 text-cyan-200 font-mono p-2 rounded-lg text-xs focus:outline-none focus:border-cyan-500 cursor-pointer"
@@ -815,15 +850,14 @@ export const GenerateInvoiceModal: React.FC<GenerateInvoiceModalProps> = ({
                 ) : (
                   planOptions.map((opt) => (
                     <option key={opt.profileName} value={opt.profileName}>
-                      {opt.profileName} ({formatCurrency(opt.pricePkr, 0)}/mo)
-                      {opt.rateLimit ? ` • ${opt.rateLimit}` : ''}
+                      {formatPackagePlanOptionLabel(opt.profileName, opt.pricePkr, opt.rateLimit)}
                     </option>
                   ))
                 )}
               </select>
             </div>
 
-            <div>
+            <div className="sm:col-span-5">
               <label className="block text-slate-300 font-medium mb-1 font-mono">Initial Fee Status *</label>
               <select
                 value={status}
