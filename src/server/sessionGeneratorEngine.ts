@@ -37,6 +37,31 @@ export interface SyncSessionsOptions {
   timeoutMs?: number;
 }
 
+export const SESSION_LOG_RETENTION_DAYS = 31;
+export const SESSION_LOG_RETENTION_MS = SESSION_LOG_RETENTION_DAYS * 24 * 60 * 60 * 1000;
+export const SESSION_LOG_CLEANUP_INTERVAL_MS = 6 * 60 * 60 * 1000; // 6 hours
+
+const SERVER_AUTO_PURGE_COOLDOWN_MS = 5 * 60 * 1000;
+let lastServerAutoPurgeAtMs = 0;
+
+export interface PurgeExpiredSessionLogsOptions {
+  supabaseClient?: SupabaseClient;
+  nowMs?: number;
+  username?: string;
+  force?: boolean;
+}
+
+export interface PurgeExpiredSessionLogsResult {
+  success: boolean;
+  deletedCount: number;
+  retentionDays: number;
+  cutoffIso: string;
+  executedAt: string;
+  skipped?: boolean;
+  tablesChecked: string[];
+  error?: string;
+}
+
 export interface SyncSessionsResult {
   success: boolean;
   routerStatus: 'online' | 'unreachable';
@@ -44,6 +69,7 @@ export interface SyncSessionsResult {
   inserted: number;
   updated: number;
   disconnected: number;
+  purgedOlderThan31Days?: number;
   durationMs: number;
   timestamp: string;
   error?: string;
@@ -251,10 +277,136 @@ async function batchUpdateRows(
   return updatedCount;
 }
 
+function isMissingTableOrColumnError(message?: string | null): boolean {
+  if (!message) return false;
+  return /does not exist|schema cache|42P01|42703|could not find the table|column .* does not exist/i.test(
+    message
+  );
+}
+
+/**
+ * Purges client PPPoE session & connection logs older than 31 days from Supabase/PostgreSQL.
+ * Targets `subscriber_session_logs` (primary table) and safely sweeps optional legacy
+ * `client_session_logs` / `connection_logs` tables if present.
+ */
+export async function purgeExpiredSessionLogs(
+  options: PurgeExpiredSessionLogsOptions = {}
+): Promise<PurgeExpiredSessionLogsResult> {
+  const nowMs = options.nowMs ?? Date.now();
+  const executedAt = new Date(nowMs).toISOString();
+  const cutoffIso = new Date(nowMs - SESSION_LOG_RETENTION_MS).toISOString();
+  const force = Boolean(options.force);
+  const cleanUsername = String(options.username || '').trim();
+
+  if (
+    !force &&
+    lastServerAutoPurgeAtMs > 0 &&
+    nowMs - lastServerAutoPurgeAtMs < SERVER_AUTO_PURGE_COOLDOWN_MS
+  ) {
+    return {
+      success: true,
+      deletedCount: 0,
+      retentionDays: SESSION_LOG_RETENTION_DAYS,
+      cutoffIso,
+      executedAt,
+      skipped: true,
+      tablesChecked: [],
+    };
+  }
+
+  const supabase = options.supabaseClient || getServerSupabaseClient();
+  let deletedCount = 0;
+  const tablesChecked: string[] = [];
+  const errors: string[] = [];
+
+  try {
+    // 1. Primary table: subscriber_session_logs (recorded_at < NOW() - 31 days)
+    tablesChecked.push('subscriber_session_logs');
+    let primaryQuery = supabase
+      .from('subscriber_session_logs')
+      .delete()
+      .lt('recorded_at', cutoffIso);
+    if (cleanUsername) {
+      primaryQuery = primaryQuery.ilike('subscriber_username', cleanUsername);
+    }
+    const { data: primaryDeleted, error: primaryErr } = await primaryQuery.select('id');
+    if (primaryErr) {
+      if (!isMissingTableOrColumnError(primaryErr.message)) {
+        errors.push(`subscriber_session_logs.recorded_at: ${primaryErr.message}`);
+      }
+    } else if (Array.isArray(primaryDeleted)) {
+      deletedCount += primaryDeleted.length;
+    }
+
+    // 1b. Clean up any legacy rows where recorded_at IS NULL and connected_at < NOW() - 31 days
+    let connectedFallback = supabase
+      .from('subscriber_session_logs')
+      .delete()
+      .is('recorded_at', null)
+      .lt('connected_at', cutoffIso);
+    if (cleanUsername) {
+      connectedFallback = connectedFallback.ilike('subscriber_username', cleanUsername);
+    }
+    const { data: connectedDeleted, error: connectedErr } = await connectedFallback.select('id');
+    if (!connectedErr && Array.isArray(connectedDeleted)) {
+      deletedCount += connectedDeleted.length;
+    }
+
+    // 2. Optional legacy/alias tables (`client_session_logs`, `connection_logs`) if provisioned
+    const optionalTargets: Array<{ table: string; columns: string[]; userCol: string }> = [
+      { table: 'client_session_logs', columns: ['created_at', 'session_start', 'logged_at'], userCol: 'subscriber_username' },
+      { table: 'connection_logs', columns: ['created_at', 'session_start', 'logged_at'], userCol: 'subscriber_username' },
+    ];
+
+    for (const target of optionalTargets) {
+      for (const col of target.columns) {
+        let q = supabase.from(target.table).delete().lt(col, cutoffIso);
+        if (cleanUsername) {
+          q = q.ilike(target.userCol, cleanUsername);
+        }
+        const { data: optDeleted, error: optErr } = await q.select('id');
+        if (!optErr) {
+          if (!tablesChecked.includes(target.table)) tablesChecked.push(target.table);
+          if (Array.isArray(optDeleted)) {
+            deletedCount += optDeleted.length;
+          }
+          break;
+        }
+        if (/does not exist|schema cache|42P01|could not find the table/i.test(optErr.message)) {
+          // Table does not exist in this deployment; move on to next table
+          break;
+        }
+      }
+    }
+
+    lastServerAutoPurgeAtMs = nowMs;
+
+    return {
+      success: errors.length === 0,
+      deletedCount,
+      retentionDays: SESSION_LOG_RETENTION_DAYS,
+      cutoffIso,
+      executedAt,
+      tablesChecked,
+      ...(errors.length > 0 ? { error: errors.join('; ') } : {}),
+    };
+  } catch (err: any) {
+    return {
+      success: false,
+      deletedCount,
+      retentionDays: SESSION_LOG_RETENTION_DAYS,
+      cutoffIso,
+      executedAt,
+      tablesChecked,
+      error: err?.message || 'Failed to purge expired session logs',
+    };
+  }
+}
+
 /**
  * Fast server-side PPPoE session generator & reconciler (< 2s execution).
  * Reads MikroTik `/rest/ppp/active` (or verified poll payload) + Supabase `ACTIVE` rows,
- * then performs batched INSERT + UPDATE + DISCONNECT operations.
+ * then performs batched INSERT + UPDATE + DISCONNECT operations and enforces 31-day retention.
  */
 export async function syncSessionsFromMikrotik(
   options: SyncSessionsOptions = {}
@@ -458,6 +610,13 @@ export async function syncSessionsFromMikrotik(
       throw new Error(`Supabase batch insert error: ${insertResult.error.message}`);
     }
 
+    // Enforce 31-day rolling retention policy automatically on insert / sync
+    const purgeResult = await purgeExpiredSessionLogs({
+      supabaseClient: supabase,
+      nowMs,
+      force: rowsToInsert.length > 0,
+    }).catch(() => ({ deletedCount: 0 }));
+
     return {
       success: true,
       routerStatus: 'online',
@@ -465,6 +624,7 @@ export async function syncSessionsFromMikrotik(
       inserted: rowsToInsert.length,
       updated: updatedCount,
       disconnected: disconnectedCount,
+      purgedOlderThan31Days: purgeResult.deletedCount || 0,
       durationMs: Date.now() - startedAt,
       timestamp: nowIso,
     };

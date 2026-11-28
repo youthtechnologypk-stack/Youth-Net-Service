@@ -42,6 +42,9 @@ const PORT = Number(process.env.WA_GATEWAY_PORT || process.env.PORT || 3001);
 const DEFAULT_MASTER_COMPANY_NAME = 'Youth Net Service';
 const WHATSAPP_AUTH_SESSIONS_TABLE = 'whatsapp_auth_sessions';
 const SESSION_ID_PATTERN = /^[a-zA-Z0-9_-]{1,80}$/;
+const SESSION_LOG_RETENTION_DAYS = 31;
+const SESSION_LOG_RETENTION_MS = SESSION_LOG_RETENTION_DAYS * 24 * 60 * 60 * 1000;
+const SESSION_LOG_CLEANUP_INTERVAL_MS = 6 * 60 * 60 * 1000; // 6 hours
 
 const WHATSAPP_AUTH_SESSIONS_DDL = `CREATE TABLE IF NOT EXISTS public.whatsapp_auth_sessions (
   tenant_id TEXT NOT NULL,
@@ -2308,6 +2311,146 @@ const handlePreExpiryAutoBilling = async (req, res) => {
 app.post('/api/whatsapp/cron/pre-expiry', handlePreExpiryAutoBilling);
 app.post('/api/billing/run-5day-pre-expiry-billing', handlePreExpiryAutoBilling);
 
+// ============================================================================
+// 31-DAY ROLLING RETENTION CLEANUP FOR CLIENT PPPoE SESSION & CONNECTION LOGS
+// ============================================================================
+
+async function purgeExpiredSessionLogsInSupabase(options = {}) {
+  const nowMs = Number.isFinite(options?.nowMs) ? options.nowMs : Date.now();
+  const executedAt = new Date(nowMs).toISOString();
+  const cutoffIso = new Date(nowMs - SESSION_LOG_RETENTION_MS).toISOString();
+  const cleanUsername =
+    typeof options?.username === 'string' && options.username.trim().length > 0
+      ? options.username.trim().slice(0, 120)
+      : '';
+
+  if (!supabase) {
+    return {
+      success: false,
+      deletedCount: 0,
+      retentionDays: SESSION_LOG_RETENTION_DAYS,
+      cutoffIso,
+      executedAt,
+      tablesChecked: [],
+      error: 'Supabase client is not configured.',
+    };
+  }
+
+  let deletedCount = 0;
+  const tablesChecked = [];
+  const errors = [];
+  const isMissingRelationOrCol = (msg) =>
+    /does not exist|schema cache|42P01|42703|could not find the table|column .* does not exist/i.test(
+      String(msg || '')
+    );
+
+  try {
+    // 1. Primary table: subscriber_session_logs (recorded_at < NOW() - 31 days)
+    tablesChecked.push('subscriber_session_logs');
+    let primaryQuery = supabase
+      .from('subscriber_session_logs')
+      .delete()
+      .lt('recorded_at', cutoffIso);
+    if (cleanUsername) {
+      primaryQuery = primaryQuery.ilike('subscriber_username', cleanUsername);
+    }
+    const { data: primaryDeleted, error: primaryErr } = await primaryQuery.select('id');
+    if (primaryErr) {
+      if (!isMissingRelationOrCol(primaryErr.message)) {
+        errors.push(`subscriber_session_logs.recorded_at: ${primaryErr.message}`);
+      }
+    } else if (Array.isArray(primaryDeleted)) {
+      deletedCount += primaryDeleted.length;
+    }
+
+    // 1b. Clean up any legacy rows where recorded_at IS NULL and connected_at < NOW() - 31 days
+    let fallbackQuery = supabase
+      .from('subscriber_session_logs')
+      .delete()
+      .is('recorded_at', null)
+      .lt('connected_at', cutoffIso);
+    if (cleanUsername) {
+      fallbackQuery = fallbackQuery.ilike('subscriber_username', cleanUsername);
+    }
+    const { data: fallbackDeleted, error: fallbackErr } = await fallbackQuery.select('id');
+    if (!fallbackErr && Array.isArray(fallbackDeleted)) {
+      deletedCount += fallbackDeleted.length;
+    }
+
+    // 2. Optional legacy/alias tables (`client_session_logs`, `connection_logs`) if present
+    const optionalTargets = [
+      { table: 'client_session_logs', columns: ['created_at', 'session_start', 'logged_at'], userCol: 'subscriber_username' },
+      { table: 'connection_logs', columns: ['created_at', 'session_start', 'logged_at'], userCol: 'subscriber_username' },
+    ];
+    for (const target of optionalTargets) {
+      for (const col of target.columns) {
+        let q = supabase.from(target.table).delete().lt(col, cutoffIso);
+        if (cleanUsername) {
+          q = q.ilike(target.userCol, cleanUsername);
+        }
+        const { data: optDeleted, error: optErr } = await q.select('id');
+        if (!optErr) {
+          if (!tablesChecked.includes(target.table)) tablesChecked.push(target.table);
+          if (Array.isArray(optDeleted)) deletedCount += optDeleted.length;
+          break;
+        }
+        if (/does not exist|schema cache|42P01|could not find the table/i.test(String(optErr.message || ''))) {
+          break;
+        }
+      }
+    }
+
+    if (deletedCount > 0) {
+      console.log(
+        `[Baileys-Gateway][Session Retention] Purged ${deletedCount} client PPPoE session log(s) older than ${SESSION_LOG_RETENTION_DAYS} days (cutoff ${cutoffIso}).`
+      );
+    }
+
+    return {
+      success: errors.length === 0,
+      deletedCount,
+      retentionDays: SESSION_LOG_RETENTION_DAYS,
+      cutoffIso,
+      executedAt,
+      tablesChecked,
+      ...(errors.length > 0 ? { error: errors.join('; ') } : {}),
+    };
+  } catch (err) {
+    return {
+      success: false,
+      deletedCount,
+      retentionDays: SESSION_LOG_RETENTION_DAYS,
+      cutoffIso,
+      executedAt,
+      tablesChecked,
+      error: err?.message || 'Failed to purge expired session logs.',
+    };
+  }
+}
+
+app.post('/api/sessions/purge-old-logs', async (req, res) => {
+  try {
+    const ctx = await resolveActor(req);
+    if (!ctx.ok || !ctx.actor) {
+      return res.status(ctx.statusCode || 401).json({ success: false, error: ctx.error });
+    }
+    if (ctx.effectiveTier !== 'ADMIN') {
+      return res.status(403).json({
+        success: false,
+        error: 'Only Master Admin can trigger manual >31-day session log purges.',
+      });
+    }
+    const rawUsername = req.body && typeof req.body === 'object' ? req.body.username : undefined;
+    const result = await purgeExpiredSessionLogsInSupabase({ username: rawUsername });
+    return res.status(result.success ? 200 : 500).json(result);
+  } catch (err) {
+    return res.status(500).json({
+      success: false,
+      error: err?.message || 'Failed to purge session logs older than 31 days.',
+    });
+  }
+});
+
 // JSON catch-all so clients NEVER receive HTML <!doctype html>
 app.use((req, res) => {
   res.status(404).json({
@@ -2369,6 +2512,9 @@ async function restorePersistedSessions() {
 }
 
 let activeHttpServer = null;
+let preExpiryIntervalHandle = null;
+let sessionRetentionIntervalHandle = null;
+let sessionRetentionBootTimer = null;
 
 async function handleGracefulShutdown(signal) {
   if (isShuttingDown) return;
@@ -2376,6 +2522,19 @@ async function handleGracefulShutdown(signal) {
   console.log(
     `[Baileys-Gateway] Received ${signal} — flushing Supabase auth state and closing sockets cleanly (sessions preserved)...`
   );
+
+  if (preExpiryIntervalHandle) {
+    clearInterval(preExpiryIntervalHandle);
+    preExpiryIntervalHandle = null;
+  }
+  if (sessionRetentionIntervalHandle) {
+    clearInterval(sessionRetentionIntervalHandle);
+    sessionRetentionIntervalHandle = null;
+  }
+  if (sessionRetentionBootTimer) {
+    clearTimeout(sessionRetentionBootTimer);
+    sessionRetentionBootTimer = null;
+  }
 
   for (const timer of reconnectTimers.values()) {
     clearTimeout(timer);
@@ -2419,9 +2578,23 @@ function startGatewayServer(targetPort, allowFallbackTo3001 = true) {
     restorePersistedSessions().catch((err) => {
       console.warn('[Baileys-Gateway] Startup restore error:', err?.message);
     });
-    setInterval(() => {
+    preExpiryIntervalHandle = setInterval(() => {
       runPreExpirySweep().catch(() => {});
     }, 60 * 60 * 1000);
+
+    // Background 31-day rolling retention cleanup for client PPPoE session logs (initial check + every 6 hours)
+    sessionRetentionBootTimer = setTimeout(() => {
+      purgeExpiredSessionLogsInSupabase().catch((err) => {
+        console.warn('[Baileys-Gateway][Session Retention] Initial cleanup warning:', err?.message);
+      });
+    }, 15_000);
+    sessionRetentionBootTimer.unref?.();
+
+    sessionRetentionIntervalHandle = setInterval(() => {
+      purgeExpiredSessionLogsInSupabase().catch((err) => {
+        console.warn('[Baileys-Gateway][Session Retention] Scheduled 6h cleanup warning:', err?.message);
+      });
+    }, SESSION_LOG_CLEANUP_INTERVAL_MS);
   });
 
   server.on('error', (err) => {

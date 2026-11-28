@@ -50,6 +50,11 @@ import {
   parseRouterOsUptimeSeconds,
 } from '../services/sessionSyncEngine';
 import { openWhatsAppLink } from '../lib/whatsappBilling';
+import {
+  filterSessionLogsWithinRetention,
+  getSessionLogCutoffIso,
+  purgeExpiredSessionLogsClient,
+} from '../lib/sessionLogRetention';
 
 export interface SubscriberProfileDrawerProps {
   isOpen: boolean;
@@ -269,14 +274,19 @@ export const SubscriberProfileDrawer: React.FC<SubscriberProfileDrawerProps> = (
     let isMounted = true;
     const uname = username.trim();
     const fetchDbSessionLogs = async () => {
+      void purgeExpiredSessionLogsClient(supabase);
+      const cutoffIso = getSessionLogCutoffIso();
       const { data } = await supabase
         .from('subscriber_session_logs')
         .select('*')
         .in('subscriber_username', [uname, uname.toLowerCase()])
+        .gte('recorded_at', cutoffIso)
         .order('recorded_at', { ascending: false })
         .limit(50);
       if (isMounted && Array.isArray(data)) {
-        setSupabaseSessionLogs(data as SupabaseSubscriberSessionLog[]);
+        setSupabaseSessionLogs(
+          filterSessionLogsWithinRetention(data as SupabaseSubscriberSessionLog[])
+        );
       }
     };
 
@@ -501,7 +511,9 @@ export const SubscriberProfileDrawer: React.FC<SubscriberProfileDrawerProps> = (
     }
 
     const cleanUser = (username || '').toLowerCase();
-    const storedHistory = sessionHistory.filter((s) => s.username?.toLowerCase() === cleanUser);
+    const storedHistory = filterSessionLogsWithinRetention(
+      sessionHistory.filter((s) => s.username?.toLowerCase() === cleanUser)
+    );
     if (storedHistory.length > 0) {
       return storedHistory.map((s) => {
         const isRowActive = !s.disconnectTime && isOnline;
@@ -531,7 +543,7 @@ export const SubscriberProfileDrawer: React.FC<SubscriberProfileDrawerProps> = (
     }
 
     if (server360Data?.sessionHistory && Array.isArray(server360Data.sessionHistory) && server360Data.sessionHistory.length > 0) {
-      return server360Data.sessionHistory;
+      return filterSessionLogsWithinRetention(server360Data.sessionHistory);
     }
 
     if (liveSession) {

@@ -64,7 +64,11 @@ import {
   WHATSAPP_TEAM_GROUP_SETTINGS_KEY,
   WHATSAPP_TEMPLATES_SETTINGS_KEY,
 } from './src/lib/whatsappTemplates.ts';
-import { syncSessionsFromMikrotik } from './src/server/sessionGeneratorEngine.ts';
+import {
+  syncSessionsFromMikrotik,
+  purgeExpiredSessionLogs,
+  SESSION_LOG_CLEANUP_INTERVAL_MS,
+} from './src/server/sessionGeneratorEngine.ts';
 import {
   runExpirySweep,
   runFiveDayPreExpiryAutoBilling,
@@ -2500,6 +2504,102 @@ app.all('/api/sync-sessions', async (req: Request, res: Response) => {
 });
 
 /**
+ * POST /api/sessions/purge-old-logs
+ * Master Admin manual trigger for 31-day rolling retention purge on client PPPoE session logs.
+ */
+app.post('/api/sessions/purge-old-logs', async (req: Request, res: Response) => {
+  try {
+    const rawAuth = String(req.headers['x-portal-auth-token'] || req.headers['authorization'] || '').trim();
+    if (!rawAuth.startsWith('Bearer ')) {
+      return res.status(401).json({
+        success: false,
+        error: 'Authentication required. Missing Bearer session token.',
+      });
+    }
+
+    const token = rawAuth.slice(7).trim();
+    const verifiedJwt = verifyJwtToken(token);
+    const supabaseTokenMatch = /^supabase_token_\d+_([a-zA-Z0-9_-]+)$/.exec(token);
+    const tokenBoundUserId = verifiedJwt?.userId
+      ? String(verifiedJwt.userId)
+      : supabaseTokenMatch
+      ? supabaseTokenMatch[1]
+      : null;
+
+    if (!verifiedJwt && !tokenBoundUserId) {
+      return res.status(401).json({
+        success: false,
+        error: 'Invalid or expired session token. Please sign in as Master Admin.',
+      });
+    }
+
+    const { scope, caller } = await resolveServerResellerScope(req);
+    let resolvedCaller = caller;
+
+    // Ensure token-bound identity matches the resolved portal_users record (prevents header spoofing)
+    if (tokenBoundUserId && (!resolvedCaller || String(resolvedCaller.id || '') !== tokenBoundUserId)) {
+      const { data: matchedById } = await serverSupabase
+        .from('portal_users')
+        .select('*')
+        .eq('id', tokenBoundUserId)
+        .maybeSingle();
+      if (matchedById) {
+        resolvedCaller = matchedById;
+      } else if (verifiedJwt) {
+        resolvedCaller = {
+          id: verifiedJwt.userId,
+          username: verifiedJwt.username,
+          role: verifiedJwt.role,
+        };
+      } else {
+        resolvedCaller = null;
+      }
+    }
+
+    if (!resolvedCaller || (!resolvedCaller.id && !resolvedCaller.username)) {
+      return res.status(401).json({
+        success: false,
+        error: 'Authentication required. Please sign in as Master Admin to purge old session logs.',
+      });
+    }
+
+    const callerRole = String(resolvedCaller.role || '').trim().toUpperCase();
+    const callerTier = String(resolvedCaller.tier_level || '').trim().toUpperCase();
+    const isMasterAdmin =
+      callerRole === 'ADMIN' &&
+      !scope.isIsolated &&
+      callerTier !== 'DEALER' &&
+      callerTier !== 'SUB_DEALER';
+
+    if (!isMasterAdmin) {
+      return res.status(403).json({
+        success: false,
+        error: 'Permission denied. Only Master Admin can trigger manual >31-day session log purges.',
+      });
+    }
+
+    const rawUsername = req.body && typeof req.body === 'object' ? req.body.username : undefined;
+    const username =
+      typeof rawUsername === 'string' && rawUsername.trim().length > 0 && rawUsername.trim().length <= 120
+        ? rawUsername.trim()
+        : undefined;
+
+    const result = await purgeExpiredSessionLogs({
+      supabaseClient: serverSupabase,
+      force: true,
+      username,
+    });
+
+    return res.status(result.success ? 200 : 500).json(result);
+  } catch (err: any) {
+    return res.status(500).json({
+      success: false,
+      error: err?.message || 'Failed to purge session logs older than 31 days.',
+    });
+  }
+});
+
+/**
  * GET / POST /api/billing/run-expiry-check
  * Server-side 2:00 PM PKT Expiry, 24h Grace & 16.16.16.0/24 Suspension Sweep
  */
@@ -4291,6 +4391,23 @@ async function startServer() {
         console.warn('[Expiry Sweep] Scheduled check notice:', err?.message || err);
       });
     }, 60 * 60 * 1000);
+
+    // 31-day rolling retention cleanup for client PPPoE session & connection logs (runs shortly after boot + every 6 hours)
+    const runSessionLogRetentionCleanup = () => {
+      purgeExpiredSessionLogs({ supabaseClient: serverSupabase, force: true })
+        .then((res) => {
+          if (res.deletedCount > 0) {
+            console.log(
+              `[Session Retention] Auto-purged ${res.deletedCount} client PPPoE session log(s) older than 31 days (cutoff ${res.cutoffIso}).`
+            );
+          }
+        })
+        .catch((err) => {
+          console.warn('[Session Retention] Scheduled cleanup notice:', err?.message || err);
+        });
+    };
+    setTimeout(runSessionLogRetentionCleanup, 15_000).unref();
+    setInterval(runSessionLogRetentionCleanup, SESSION_LOG_CLEANUP_INTERVAL_MS);
   });
 }
 

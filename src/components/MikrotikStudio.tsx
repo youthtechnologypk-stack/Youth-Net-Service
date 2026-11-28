@@ -55,6 +55,11 @@ import {
   formatDisconnectReasonBadge,
   computeExactSessionUptimeSeconds,
 } from '../services/sessionSyncEngine';
+import {
+  filterSessionLogsWithinRetention,
+  getSessionLogCutoffIso,
+  purgeExpiredSessionLogsClient,
+} from '../lib/sessionLogRetention';
 
 import { getStoredUser } from '../lib/auth';
 import {
@@ -186,13 +191,18 @@ export const MikrotikStudio: React.FC<MikrotikStudioProps> = ({
   const fetchPersistedSessionLogs = async () => {
     setIsLoadingSessionLogs(true);
     try {
+      void purgeExpiredSessionLogsClient(supabase);
+      const cutoffIso = getSessionLogCutoffIso();
       const { data } = await supabase
         .from('subscriber_session_logs')
         .select('*')
+        .gte('recorded_at', cutoffIso)
         .order('recorded_at', { ascending: false })
         .limit(100);
       if (Array.isArray(data)) {
-        setPersistedSessionLogs(data as SupabaseSubscriberSessionLog[]);
+        setPersistedSessionLogs(
+          filterSessionLogsWithinRetention(data as SupabaseSubscriberSessionLog[])
+        );
       }
     } finally {
       setIsLoadingSessionLogs(false);

@@ -99,6 +99,7 @@ import {
   savePackageTariffsToSupabase,
 } from '../lib/packageTariffs';
 import { sessionSyncEngine, parseRouterOsUptimeSeconds } from '../services/sessionSyncEngine';
+import { filterSessionLogsWithinRetention } from '../lib/sessionLogRetention';
 import {
   deleteSupabaseRouter,
   fetchSupabaseRouters,
@@ -602,7 +603,8 @@ export const ISPProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     if (typeof window === 'undefined') return [];
     try {
       const raw = localStorage.getItem(STORAGE_KEY_SESSION_HISTORY);
-      return raw ? JSON.parse(raw) : [];
+      const parsed = raw ? JSON.parse(raw) : [];
+      return Array.isArray(parsed) ? filterSessionLogsWithinRetention(parsed) : [];
     } catch {
       return [];
     }

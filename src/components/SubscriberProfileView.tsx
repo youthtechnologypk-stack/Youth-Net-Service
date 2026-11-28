@@ -103,7 +103,13 @@ import {
   resolveSubscriberBillingCycle,
 } from '../lib/anniversaryBilling';
 import { isMissingTableOrColumnError } from '../lib/expiryUtils';
-import { getStoredUser } from '../lib/auth';
+import { getStoredToken, getStoredUser } from '../lib/auth';
+import {
+  SESSION_LOG_RETENTION_BANNER_TEXT,
+  filterSessionLogsWithinRetention,
+  getSessionLogCutoffIso,
+  purgeExpiredSessionLogsClient,
+} from '../lib/sessionLogRetention';
 import {
   StaffPermissions,
   maskSensitiveCnic,
@@ -245,6 +251,7 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
     assignedOwnerId: '',
   });
   const [isSavingEdit, setIsSavingEdit] = useState<boolean>(false);
+  const [isPurgingOldLogs, setIsPurgingOldLogs] = useState<boolean>(false);
   const [isPushingToMikrotik, setIsPushingToMikrotik] = useState<boolean>(false);
   const [liveMkProfiles, setLiveMkProfiles] = useState<Array<{ name: string; rateLimit?: string }>>([]);
   const [isManualRecharging, setIsManualRecharging] = useState<boolean>(false);
@@ -525,16 +532,21 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
         setInventoryLogs(invLogData as SupabaseSubscriberInventoryLog[]);
       }
 
-      // 1.5 Fetch Session Logs (last 50 records ordered by recorded_at DESC)
+      // 1.5 Fetch Session Logs (strictly last 31 days ordered by recorded_at DESC, auto-purging older rows)
+      void purgeExpiredSessionLogsClient(supabase);
+      const retentionCutoffIso = getSessionLogCutoffIso();
       const { data: sessLogData } = await supabase
         .from('subscriber_session_logs')
         .select('*')
         .ilike('subscriber_username', cleanUsername)
+        .gte('recorded_at', retentionCutoffIso)
         .order('recorded_at', { ascending: false })
         .limit(50);
 
       if (sessLogData) {
-        setSessionLogs(sessLogData as SupabaseSubscriberSessionLog[]);
+        setSessionLogs(
+          filterSessionLogsWithinRetention(sessLogData as SupabaseSubscriberSessionLog[])
+        );
       }
 
       // 1.6 Fetch Complaints / Tickets
@@ -720,14 +732,17 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
   useEffect(() => {
     if (!cleanUsername) return;
     const refreshSessionLogsOnly = async () => {
+      void purgeExpiredSessionLogsClient(supabase);
+      const cutoffIso = getSessionLogCutoffIso();
       const { data } = await supabase
         .from('subscriber_session_logs')
         .select('*')
         .ilike('subscriber_username', cleanUsername)
+        .gte('recorded_at', cutoffIso)
         .order('recorded_at', { ascending: false })
         .limit(50);
       if (Array.isArray(data)) {
-        setSessionLogs(data as SupabaseSubscriberSessionLog[]);
+        setSessionLogs(filterSessionLogsWithinRetention(data as SupabaseSubscriberSessionLog[]));
       }
     };
 
@@ -2918,6 +2933,119 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
         {/* TAB 3: CONNECTION & LIVE LOGS */}
         {activeTab === 'connection' && (
           <div className="p-5 space-y-6">
+            {/* 31-Day Rolling Log Retention Policy Banner & Master Admin Manual Purge */}
+            <div className="p-3.5 rounded-xl bg-amber-950/25 border border-amber-800/50 flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <div className="p-1.5 rounded-lg bg-amber-900/50 border border-amber-700/60 shrink-0">
+                  <Clock className="w-4 h-4 text-amber-300" />
+                </div>
+                <div className="min-w-0">
+                  <span className="inline-flex items-center gap-1.5 text-xs font-mono font-bold text-amber-200">
+                    {SESSION_LOG_RETENTION_BANNER_TEXT}
+                  </span>
+                  <p className="text-[11px] text-amber-200/70 mt-0.5">
+                    Displaying PPPoE connection &amp; session logs strictly from the last 31 days. Background cleanup also runs automatically every 6 hours.
+                  </p>
+                </div>
+              </div>
+
+              {isAdminSession && (
+                <button
+                  type="button"
+                  disabled={isPurgingOldLogs}
+                  onClick={async () => {
+                    if (isPurgingOldLogs) return;
+                    setIsPurgingOldLogs(true);
+                    try {
+                      const activePortalUser = getStoredUser();
+                      const portalToken = getStoredToken();
+                      const headers: Record<string, string> = {
+                        'Content-Type': 'application/json',
+                      };
+                      if (portalToken) {
+                        headers.Authorization = `Bearer ${portalToken}`;
+                        headers['x-portal-auth-token'] = `Bearer ${portalToken}`;
+                      }
+                      if (activePortalUser?.id) headers['x-portal-user-id'] = String(activePortalUser.id);
+                      if (activePortalUser?.username) headers['x-portal-username'] = String(activePortalUser.username);
+                      if (activePortalUser?.role) headers['x-portal-role'] = String(activePortalUser.role);
+                      if (activePortalUser?.tier_level) headers['x-portal-tier'] = String(activePortalUser.tier_level);
+
+                      let deletedCount = 0;
+                      let apiSucceeded = false;
+
+                      try {
+                        const resp = await fetch('/api/sessions/purge-old-logs', {
+                          method: 'POST',
+                          headers,
+                          body: JSON.stringify({}),
+                        });
+                        const contentType = resp.headers.get('content-type') || '';
+                        if (contentType.includes('application/json')) {
+                          const payload = await resp.json();
+                          if (resp.ok && payload?.success) {
+                            deletedCount = Number(payload.deletedCount || 0);
+                            apiSucceeded = true;
+                          } else if (resp.status === 401 || resp.status === 403) {
+                            throw new Error(payload?.error || 'Master Admin permission required to purge old logs.');
+                          }
+                        }
+                      } catch (apiErr: any) {
+                        if (apiErr?.message && /permission|admin|authentication/i.test(apiErr.message)) {
+                          throw apiErr;
+                        }
+                      }
+
+                      if (!apiSucceeded) {
+                        const fallbackRes = await purgeExpiredSessionLogsClient(supabase, { force: true });
+                        if (!fallbackRes.success) {
+                          throw new Error(fallbackRes.error || 'Failed to purge session logs older than 31 days.');
+                        }
+                        deletedCount = fallbackRes.deletedCount;
+                      }
+
+                      // Immediately refresh the 31-day filtered logs table
+                      const cutoffIso = getSessionLogCutoffIso();
+                      const { data: refreshedLogs } = await supabase
+                        .from('subscriber_session_logs')
+                        .select('*')
+                        .ilike('subscriber_username', cleanUsername)
+                        .gte('recorded_at', cutoffIso)
+                        .order('recorded_at', { ascending: false })
+                        .limit(50);
+
+                      if (Array.isArray(refreshedLogs)) {
+                        setSessionLogs(
+                          filterSessionLogsWithinRetention(refreshedLogs as SupabaseSubscriberSessionLog[])
+                        );
+                      }
+
+                      showToast(
+                        deletedCount > 0
+                          ? `Purged ${deletedCount.toLocaleString()} PPPoE session log(s) older than 31 days.`
+                          : '31-day retention check complete — no session logs older than 31 days found.'
+                      );
+                    } catch (err: any) {
+                      showToast(
+                        err?.message || 'Failed to purge session logs older than 31 days.',
+                        'error'
+                      );
+                    } finally {
+                      setIsPurgingOldLogs(false);
+                    }
+                  }}
+                  className="px-3 py-1.5 rounded-lg bg-rose-950/90 hover:bg-rose-900 text-rose-200 border border-rose-700/80 text-xs font-mono font-bold transition flex items-center gap-1.5 cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed shrink-0"
+                >
+                  {isPurgingOldLogs ? (
+                    <RefreshCw className="w-3.5 h-3.5 animate-spin text-rose-300" />
+                  ) : (
+                    <Trash2 className="w-3.5 h-3.5 text-rose-300" />
+                  )}
+                  <span>{isPurgingOldLogs ? 'Purging...' : 'Purge >31 Days Now'}</span>
+                </button>
+              )}
+            </div>
+
             {/* Live RouterOS Active Session Card */}
             <div className="p-4 bg-slate-900 rounded-xl border border-slate-800 space-y-3">
               <div className="flex items-center justify-between">

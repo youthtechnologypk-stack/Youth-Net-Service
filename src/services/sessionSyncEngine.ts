@@ -1,6 +1,11 @@
 import { ActiveSession, RouterInterface } from '../types/isp';
 import { safeMikrotikFetch } from './mikrotikRestClient';
 import { supabase, SupabaseSubscriberSessionLog } from './supabaseClient';
+import {
+  filterSessionLogsWithinRetention,
+  getSessionLogCutoffIso,
+  purgeExpiredSessionLogsClient,
+} from '../lib/sessionLogRetention';
 
 export interface TrackedSessionSnapshot {
   username: string;
@@ -609,14 +614,19 @@ class SessionSyncEngine {
       this.lastPersistedAt.delete(key);
     }
 
+    void purgeExpiredSessionLogsClient(supabase);
+    const cutoffIso = getSessionLogCutoffIso();
     const { data: refreshed } = await supabase
       .from('subscriber_session_logs')
       .select('*')
       .in('subscriber_username', [uname, uname.toLowerCase()])
+      .gte('recorded_at', cutoffIso)
       .order('recorded_at', { ascending: false })
       .limit(50);
 
-    return Array.isArray(refreshed) ? (refreshed as SupabaseSubscriberSessionLog[]) : null;
+    return Array.isArray(refreshed)
+      ? filterSessionLogsWithinRetention(refreshed as SupabaseSubscriberSessionLog[])
+      : null;
   }
 
   /**
@@ -1061,6 +1071,9 @@ class SessionSyncEngine {
         this.lastOrphanSweepMs = nowMs;
         await this.closeOrphanedActiveRows(currentKeys, nowMs, getDisconnectReason);
       }
+
+      // Enforce 31-day rolling log retention (throttled automatically to avoid unnecessary DB chatter)
+      void purgeExpiredSessionLogsClient(supabase, { nowMs });
     } catch (err) {
       console.warn('[SessionSyncEngine] syncCycle error:', err);
     } finally {
@@ -1193,6 +1206,9 @@ class SessionSyncEngine {
       this.prevActiveSessions.delete(key);
       this.activeLogIds.delete(key);
       this.lastPersistedAt.delete(key);
+
+      // Enforce 31-day rolling retention whenever a session kick log is written
+      void purgeExpiredSessionLogsClient(supabase, { nowMs });
     } catch (err) {
       console.warn('[SessionSyncEngine] finalizeSessionKick error:', err);
     }
