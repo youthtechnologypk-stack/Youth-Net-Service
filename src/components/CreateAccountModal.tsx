@@ -55,6 +55,7 @@ import {
   resolveMatchedMonthlyFeeForPackage,
 } from '../lib/packageTariffs';
 import { emitGlobalToast } from '../lib/whatsappRouting';
+import { checkTenantSubscriberLimit } from '../lib/tenantContext';
 import { provisionPppoeSecretRest } from '../services/mikrotikRestClient';
 import {
   ADMIN_FULL_PERMISSIONS,
@@ -104,9 +105,7 @@ export const CreateAccountModal: React.FC<CreateAccountModalProps> = ({
   const [grantClientPortal, setGrantClientPortal] = useState(true);
   const [subscriberSearchQuery, setSubscriberSearchQuery] = useState('');
   const [isSubscriberSearchOpen, setIsSubscriberSearchOpen] = useState(false);
-  const [freshTariffMap, setFreshTariffMap] = useState<Record<string, number>>(() =>
-    getCachedPackageTariffs()
-  );
+  const [freshTariffMap, setFreshTariffMap] = useState<Record<string, number>>({});
   const [selectedPackageProfile, setSelectedPackageProfile] = useState<string>('4 MB - Local');
   const [monthlyFee, setMonthlyFee] = useState<number>(() =>
     resolveMatchedMonthlyFeeForPackage({
@@ -215,8 +214,8 @@ export const CreateAccountModal: React.FC<CreateAccountModalProps> = ({
   }, [isOpen]);
 
   const effectiveTariffMap = useMemo(
-    () => ({ ...freshTariffMap, ...(profilePriceMap || {}) }),
-    [freshTariffMap, profilePriceMap]
+    () => ({ ...(profilePriceMap || {}), ...freshTariffMap }),
+    [profilePriceMap, freshTariffMap]
   );
 
   const planOptions = useMemo(() => {
@@ -411,6 +410,18 @@ export const CreateAccountModal: React.FC<CreateAccountModalProps> = ({
     // 1. REAL MIKROTIK PROVISIONING FIRST FOR NEW CLIENT ACCOUNTS (when NOT linking an existing MikroTik secret)
     let mikrotikSynced = false;
     if (role === 'CLIENT') {
+      // Enforce SaaS Tenant Subscriber Plan Limit (max_subscribers)
+      const limitCheck = await checkTenantSubscriberLimit(1);
+      if (!limitCheck.allowed) {
+        const limitMsg =
+          limitCheck.error ||
+          `Subscriber plan limit reached (${limitCheck.currentCount}/${limitCheck.maxSubscribers}). Contact Super Admin to upgrade your SaaS plan.`;
+        setErrorMessage(limitMsg);
+        emitGlobalToast(limitMsg, 'error');
+        setIsSubmitting(false);
+        return;
+      }
+
       const expiryPoolProfile = await fetchConfiguredExpiryProfileName();
       const targetRouter = routers.find((r) => r.id === selectedRouterId) || routers[0];
       const routerAuth = targetRouter

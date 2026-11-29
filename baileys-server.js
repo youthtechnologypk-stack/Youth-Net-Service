@@ -15,6 +15,7 @@
  *   ALLOWED_ORIGINS=*              (optional comma-separated origins, defaults to *)
  */
 
+import crypto from 'crypto';
 import dotenv from 'dotenv';
 import express from 'express';
 import cors from 'cors';
@@ -40,6 +41,12 @@ const Browsers = baileys.Browsers;
 const RECONNECT_BACKOFF_MS = [2000, 5000, 10000];
 const PORT = Number(process.env.WA_GATEWAY_PORT || process.env.PORT || 3001);
 const DEFAULT_MASTER_COMPANY_NAME = 'Youth Net Service';
+const DEFAULT_TENANT_ID = 'youth-net';
+const TENANT_SLUG_PATTERN = /^[a-z0-9][a-z0-9-]{1,48}$/;
+const SAAS_JWT_SECRET =
+  String(process.env.SAAS_JWT_SECRET || '').trim() ||
+  crypto.randomBytes(32).toString('hex');
+const SAAS_JWT_TTL_SECONDS = 24 * 60 * 60;
 const WHATSAPP_AUTH_SESSIONS_TABLE = 'whatsapp_auth_sessions';
 const SESSION_ID_PATTERN = /^[a-zA-Z0-9_-]{1,80}$/;
 const SESSION_LOG_RETENTION_DAYS = 31;
@@ -101,6 +108,89 @@ function sanitizePortalUserId(rawId) {
   return clean;
 }
 
+function sanitizeTenantId(rawId) {
+  const clean = String(rawId || '').trim().toLowerCase();
+  if (!clean || !TENANT_SLUG_PATTERN.test(clean)) return null;
+  return clean;
+}
+
+function doesRowBelongToTenant(row, tenantId) {
+  const activeTenant = sanitizeTenantId(tenantId) || DEFAULT_TENANT_ID;
+  const rowTenant = row?.tenant_id ? sanitizeTenantId(row.tenant_id) : null;
+  if (!rowTenant) {
+    // Legacy rows without tenant_id belong strictly to the default tenant
+    return activeTenant === DEFAULT_TENANT_ID;
+  }
+  return rowTenant === activeTenant;
+}
+
+function isSuperAdminRecord(u) {
+  if (!u) return false;
+  const role = String(u.role || '').trim().toUpperCase();
+  if (role === 'SUPER_ADMIN') return true;
+  const uname = String(u.username || '').trim().toLowerCase();
+  const rowTenant = u.tenant_id ? sanitizeTenantId(u.tenant_id) : DEFAULT_TENANT_ID;
+  return role === 'ADMIN' && (uname === 'admin' || uname === 'superadmin') && rowTenant === DEFAULT_TENANT_ID;
+}
+
+function base64UrlEncode(input) {
+  return Buffer.from(input)
+    .toString('base64')
+    .replace(/=/g, '')
+    .replace(/\+/g, '-')
+    .replace(/\//g, '_');
+}
+
+function base64UrlDecode(str) {
+  const padded = String(str || '').replace(/-/g, '+').replace(/_/g, '/');
+  const padLen = (4 - (padded.length % 4)) % 4;
+  return Buffer.from(padded + '='.repeat(padLen), 'base64').toString('utf8');
+}
+
+function signSaasJwt(payload) {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const headerB64 = base64UrlEncode(JSON.stringify({ alg: 'HS256', typ: 'JWT' }));
+  const bodyB64 = base64UrlEncode(
+    JSON.stringify({
+      ...payload,
+      iat: nowSec,
+      exp: nowSec + SAAS_JWT_TTL_SECONDS,
+    })
+  );
+  const sig = crypto
+    .createHmac('sha256', SAAS_JWT_SECRET)
+    .update(`${headerB64}.${bodyB64}`)
+    .digest('base64')
+    .replace(/=/g, '')
+    .replace(/\+/g, '-')
+    .replace(/\//g, '_');
+  return `${headerB64}.${bodyB64}.${sig}`;
+}
+
+function verifySaasJwt(token) {
+  try {
+    const parts = String(token || '').trim().split('.');
+    if (parts.length !== 3) return null;
+    const [headerB64, bodyB64, sigB64] = parts;
+    const expectedSig = crypto
+      .createHmac('sha256', SAAS_JWT_SECRET)
+      .update(`${headerB64}.${bodyB64}`)
+      .digest('base64')
+      .replace(/=/g, '')
+      .replace(/\+/g, '-')
+      .replace(/\//g, '_');
+    const a = Buffer.from(sigB64);
+    const b = Buffer.from(expectedSig);
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+    const parsed = JSON.parse(base64UrlDecode(bodyB64));
+    if (!parsed || typeof parsed !== 'object') return null;
+    if (parsed.exp && Number(parsed.exp) < Math.floor(Date.now() / 1000)) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
 function formatWhatsAppDigits(rawPhone) {
   let digits = String(rawPhone || '').replace(/[^\d]/g, '');
   if (!digits) return null;
@@ -133,7 +223,7 @@ function getEffectiveTier(u) {
   const role = String(u.role || '').trim().toUpperCase();
   if (tier === 'SUB_DEALER' || role === 'SUB_DEALER') return 'SUB_DEALER';
   if (tier === 'DEALER' || role === 'DEALER') return 'DEALER';
-  if (role === 'ADMIN' || tier === 'MASTER' || tier === 'ADMIN') return 'ADMIN';
+  if (role === 'SUPER_ADMIN' || role === 'ADMIN' || tier === 'MASTER' || tier === 'ADMIN') return 'ADMIN';
   return 'OTHER';
 }
 
@@ -1233,7 +1323,11 @@ async function logDelivery(entry) {
 
   if (supabase) {
     try {
-      await supabase.from('whatsapp_logs').insert([entry]);
+      const { error } = await supabase.from('whatsapp_logs').insert([entry]);
+      if (error && /tenant_id/i.test(String(error.message || '')) && 'tenant_id' in entry) {
+        const { tenant_id: _ignored, ...fallbackEntry } = entry;
+        await supabase.from('whatsapp_logs').insert([fallbackEntry]);
+      }
     } catch {
       // keep in-memory ring buffer fallback if whatsapp_logs table is not created yet
     }
@@ -1250,16 +1344,36 @@ async function sendAutomatedMessage({
   customMessage = null,
   forceSenderPortalUserId,
   manualTrigger = false,
+  tenantId = DEFAULT_TENANT_ID,
 }) {
+  const activeTenantId = sanitizeTenantId(tenantId || subscriber?.tenant_id) || DEFAULT_TENANT_ID;
   let allUsers = [];
   let paymentAccounts = [];
+  let tenantCompanyName = DEFAULT_MASTER_COMPANY_NAME;
+  let tenantHelpline = '';
   if (supabase) {
-    const [usersRes, accountsRes] = await Promise.all([
+    const [usersRes, accountsRes, tenantRes] = await Promise.all([
       supabase.from('portal_users').select('*'),
       supabase.from('payment_accounts').select('*').eq('is_active', true),
+      supabase
+        .from('tenants')
+        .select('company_name, helpline_phone')
+        .eq('id', activeTenantId)
+        .maybeSingle()
+        .catch(() => ({ data: null })),
     ]);
-    if (Array.isArray(usersRes.data)) allUsers = usersRes.data;
-    if (Array.isArray(accountsRes.data)) paymentAccounts = accountsRes.data;
+    if (Array.isArray(usersRes.data)) {
+      allUsers = usersRes.data.filter((u) => doesRowBelongToTenant(u, activeTenantId));
+    }
+    if (Array.isArray(accountsRes.data)) {
+      paymentAccounts = accountsRes.data.filter((a) => doesRowBelongToTenant(a, activeTenantId));
+    }
+    if (tenantRes?.data?.company_name) {
+      tenantCompanyName = String(tenantRes.data.company_name).trim() || DEFAULT_MASTER_COMPANY_NAME;
+    }
+    if (tenantRes?.data?.helpline_phone) {
+      tenantHelpline = String(tenantRes.data.helpline_phone).trim();
+    }
   }
 
   let resolvedSub = subscriber ? { ...subscriber } : null;
@@ -1289,14 +1403,22 @@ async function sendAutomatedMessage({
       senderUser: forced,
       senderPortalUserId: String(forceSenderPortalUserId),
       senderTier: tier === 'OTHER' ? 'ADMIN' : tier,
-      companyName: resolveDisplayCompanyName(forced, DEFAULT_MASTER_COMPANY_NAME),
-      supportPhone: String(forced?.whatsapp_support_phone || forced?.whatsapp_phone || forced?.phone || '').trim(),
+      companyName: resolveDisplayCompanyName(forced, tenantCompanyName),
+      supportPhone:
+        String(forced?.whatsapp_support_phone || forced?.whatsapp_phone || forced?.phone || '').trim() ||
+        tenantHelpline,
       senderPhone: states.get(`session_${forceSenderPortalUserId}`)?.phone || forced?.whatsapp_phone || null,
       isConnected: connected,
       autoSendEnabled: true,
     };
   } else {
     sender = resolveSenderHierarchy(resolvedSub, allUsers);
+    if (sender.senderTier === 'ADMIN' && tenantCompanyName && (!sender.senderUser?.company_name || sender.companyName === DEFAULT_MASTER_COMPANY_NAME)) {
+      sender.companyName = tenantCompanyName;
+    }
+    if (!sender.supportPhone && tenantHelpline) {
+      sender.supportPhone = tenantHelpline;
+    }
   }
 
   await loadAppSettingsCache();
@@ -1363,6 +1485,7 @@ async function sendAutomatedMessage({
     eventType !== 'PORTAL_CREDENTIALS'
   ) {
     await logDelivery({
+      tenant_id: activeTenantId,
       sender_portal_user_id: sender.senderPortalUserId,
       sender_company_name: sender.companyName,
       sender_phone: sender.senderPhone,
@@ -1386,6 +1509,7 @@ async function sendAutomatedMessage({
         ? 'Team WhatsApp Work Group JID is not configured. Select your Team Group in WhatsApp & Branding.'
         : 'Missing or invalid subscriber WhatsApp phone number.';
     await logDelivery({
+      tenant_id: activeTenantId,
       sender_portal_user_id: sender.senderPortalUserId,
       sender_company_name: sender.companyName,
       sender_phone: sender.senderPhone,
@@ -1406,6 +1530,7 @@ async function sendAutomatedMessage({
   const sock = sender.senderPortalUserId ? sockets.get(`session_${sender.senderPortalUserId}`) : null;
   if (!sender.isConnected || !sock) {
     await logDelivery({
+      tenant_id: activeTenantId,
       sender_portal_user_id: sender.senderPortalUserId,
       sender_company_name: sender.companyName,
       sender_phone: sender.senderPhone,
@@ -1431,6 +1556,7 @@ async function sendAutomatedMessage({
   try {
     await sock.sendMessage(jid, { text: messageBody });
     await logDelivery({
+      tenant_id: activeTenantId,
       sender_portal_user_id: sender.senderPortalUserId,
       sender_company_name: sender.companyName,
       sender_phone: sender.senderPhone,
@@ -1454,6 +1580,7 @@ async function sendAutomatedMessage({
   } catch (err) {
     const errMsg = err?.message || 'WhatsApp socket send failed';
     await logDelivery({
+      tenant_id: activeTenantId,
       sender_portal_user_id: sender.senderPortalUserId,
       sender_company_name: sender.companyName,
       sender_phone: sender.senderPhone,
@@ -1477,20 +1604,23 @@ async function sendAutomatedMessage({
 // ============================================================================
 
 async function resolveActor(req) {
-  const callerId = String(req.headers['x-portal-user-id'] || '').trim();
-  const callerUsername = String(req.headers['x-portal-username'] || '').trim().toLowerCase();
+  const jwtPayload = req.saasJwtPayload || null;
+  const callerId = String(jwtPayload?.userId || req.headers['x-portal-user-id'] || '').trim();
+  const callerUsername = String(jwtPayload?.username || req.headers['x-portal-username'] || '')
+    .trim()
+    .toLowerCase();
 
-  let allUsers = [];
+  let rawUsers = [];
   if (supabase) {
     const { data } = await supabase.from('portal_users').select('*');
-    if (Array.isArray(data)) allUsers = data;
+    if (Array.isArray(data)) rawUsers = data;
   }
 
   let actor = null;
-  if (allUsers.length > 0) {
+  if (rawUsers.length > 0) {
     actor =
-      allUsers.find((u) => callerId && String(u.id) === callerId) ||
-      allUsers.find((u) => callerUsername && String(u.username || '').trim().toLowerCase() === callerUsername) ||
+      rawUsers.find((u) => callerId && String(u.id) === callerId) ||
+      rawUsers.find((u) => callerUsername && String(u.username || '').trim().toLowerCase() === callerUsername) ||
       null;
   }
 
@@ -1500,11 +1630,35 @@ async function resolveActor(req) {
       statusCode: 401,
       error: 'Authentication required. Please log into the ISP portal first.',
       actor: null,
-      allUsers,
+      allUsers: [],
+      tenantId: req.tenantId || DEFAULT_TENANT_ID,
+      isSuperAdmin: false,
       effectiveTier: 'OTHER',
       canPairOwnWhatsapp: false,
     };
   }
+
+  const superAdmin = isSuperAdminRecord(actor);
+  const actorTenantId = sanitizeTenantId(actor.tenant_id) || DEFAULT_TENANT_ID;
+  const requestedTenantId = sanitizeTenantId(req.tenantId) || actorTenantId;
+
+  // Enforce strict tenant isolation: non-super-admins cannot query/act on another ISP tenant
+  if (!superAdmin && requestedTenantId !== actorTenantId) {
+    return {
+      ok: false,
+      statusCode: 403,
+      error: 'Cross-tenant access denied. Request tenant_id does not match your ISP organization.',
+      actor: null,
+      allUsers: [],
+      tenantId: actorTenantId,
+      isSuperAdmin: false,
+      effectiveTier: 'OTHER',
+      canPairOwnWhatsapp: false,
+    };
+  }
+
+  const activeTenantId = superAdmin ? requestedTenantId : actorTenantId;
+  const allUsers = rawUsers.filter((u) => doesRowBelongToTenant(u, activeTenantId));
 
   const effectiveTier = getEffectiveTier(actor);
   let canPairOwnWhatsapp = effectiveTier === 'ADMIN' || effectiveTier === 'DEALER';
@@ -1519,39 +1673,162 @@ async function resolveActor(req) {
     ok: true,
     actor,
     allUsers,
+    tenantId: activeTenantId,
+    isSuperAdmin: superAdmin,
     effectiveTier,
     canPairOwnWhatsapp,
   };
 }
 
 // ============================================================================
-// EXPRESS SERVER + CORS + ROUTES
+// EXPRESS SERVER + CORS + MULTI-TENANT GUARD MIDDLEWARE + ROUTES
 // ============================================================================
 
 const app = express();
 
 const allowedOriginsEnv = String(process.env.ALLOWED_ORIGINS || '*').trim();
+const allowedHeadersList = [
+  'Content-Type',
+  'Authorization',
+  'x-tenant-id',
+  'x-tenant-company',
+  'x-portal-user-id',
+  'x-portal-username',
+];
 const corsOptions =
   allowedOriginsEnv === '*'
-    ? { origin: '*', methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'] }
+    ? {
+        origin: '*',
+        methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+        allowedHeaders: allowedHeadersList,
+      }
     : {
         origin: allowedOriginsEnv
           .split(',')
           .map((o) => o.trim())
           .filter(Boolean),
         methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+        allowedHeaders: allowedHeadersList,
       };
 
 app.use(cors(corsOptions));
 app.use(express.json({ limit: '2mb' }));
 
+// Strict Multi-Tenant Guard Middleware: validates x-tenant-id & verified Bearer JWT tenant claim
+function tenantGuardMiddleware(req, res, next) {
+  const authHeader = String(req.headers['authorization'] || '').trim();
+  let jwtPayload = null;
+  if (/^Bearer\s+/i.test(authHeader)) {
+    const rawToken = authHeader.replace(/^Bearer\s+/i, '').trim();
+    const verified = verifySaasJwt(rawToken);
+    if (verified) {
+      jwtPayload = verified;
+    }
+  }
+  req.saasJwtPayload = jwtPayload;
+
+  const rawHeaderTenant = req.headers['x-tenant-id'];
+  let headerTenantId = null;
+  if (rawHeaderTenant !== undefined && String(rawHeaderTenant).trim() !== '') {
+    headerTenantId = sanitizeTenantId(rawHeaderTenant);
+    if (!headerTenantId) {
+      return res.status(400).json({
+        success: false,
+        error: 'Invalid x-tenant-id header format.',
+      });
+    }
+  }
+
+  const jwtTenantId = jwtPayload?.tenant_id ? sanitizeTenantId(jwtPayload.tenant_id) : null;
+  const jwtRole = String(jwtPayload?.role || '').toUpperCase();
+  const jwtIsSuperAdmin = jwtRole === 'SUPER_ADMIN' || (jwtRole === 'ADMIN' && jwtTenantId === DEFAULT_TENANT_ID && String(jwtPayload?.username || '').toLowerCase() === 'admin');
+
+  // Trust verified JWT tenant_id unless a verified SUPER_ADMIN is explicitly impersonating via validated x-tenant-id
+  if (jwtTenantId) {
+    req.tenantId = jwtIsSuperAdmin && headerTenantId ? headerTenantId : jwtTenantId;
+  } else {
+    req.tenantId = headerTenantId || DEFAULT_TENANT_ID;
+  }
+  return next();
+}
+
+app.use(tenantGuardMiddleware);
+
+// 0. Signed Multi-Tenant JWT Exchange Endpoint
+app.post('/api/auth/tenant-token', async (req, res) => {
+  try {
+    if (!supabase) {
+      return res.status(503).json({ success: false, error: 'Database client not configured.' });
+    }
+    const username = String(req.body?.username || '').trim().toLowerCase();
+    const password = String(req.body?.password || '').trim();
+    if (!username || !password) {
+      return res.status(400).json({ success: false, error: 'Username and password are required.' });
+    }
+
+    const { data: user, error } = await supabase
+      .from('portal_users')
+      .select('id, username, role, tenant_id, account_status')
+      .ilike('username', username)
+      .eq('password', password)
+      .maybeSingle();
+
+    if (error || !user) {
+      return res.status(401).json({ success: false, error: 'Invalid credentials.' });
+    }
+
+    const resolvedTenantId = sanitizeTenantId(user.tenant_id) || DEFAULT_TENANT_ID;
+    const superAdmin = isSuperAdminRecord(user);
+
+    // Verify tenant SaaS subscription status for non-super-admins
+    if (!superAdmin) {
+      const { data: tenantRow } = await supabase
+        .from('tenants')
+        .select('subscription_status, expiry_date')
+        .eq('id', resolvedTenantId)
+        .maybeSingle()
+        .catch(() => ({ data: null }));
+      if (tenantRow) {
+        const st = String(tenantRow.subscription_status || 'ACTIVE').toUpperCase();
+        const expMs = tenantRow.expiry_date ? Date.parse(tenantRow.expiry_date) : NaN;
+        if (st === 'SUSPENDED' || (Number.isFinite(expMs) && expMs < Date.now())) {
+          return res.status(403).json({
+            success: false,
+            error: 'SaaS Subscription Expired / Suspended — Contact Platform Administrator to Renew.',
+          });
+        }
+      }
+    }
+
+    const token = signSaasJwt({
+      userId: String(user.id),
+      username: String(user.username),
+      role: String(user.role || 'CLIENT').toUpperCase(),
+      tenant_id: resolvedTenantId,
+    });
+
+    return res.json({
+      success: true,
+      token,
+      tenant_id: resolvedTenantId,
+    });
+  } catch (err) {
+    return res.status(500).json({
+      success: false,
+      error: err?.message || 'Failed to issue tenant session token.',
+    });
+  }
+});
+
 // 1. Health Check
-app.get('/api/whatsapp/health', (_req, res) => {
+app.get('/api/whatsapp/health', (req, res) => {
   const connectedCount = getConnectedUserIds().size;
   res.json({
     success: true,
     status: 'online',
     engine: 'baileys-standalone-multi-session',
+    multiTenantGuard: true,
+    tenantId: req.tenantId || DEFAULT_TENANT_ID,
     authStorage: supabase ? 'supabase-postgresql' : 'unconfigured',
     authTable: WHATSAPP_AUTH_SESSIONS_TABLE,
     activeSessionsCount: states.size,
@@ -2029,6 +2306,7 @@ async function handleWhatsAppSend(req, res) {
       customMessage: body.customMessage ? String(body.customMessage).slice(0, 3000) : null,
       manualTrigger: Boolean(body.manualTrigger) || eventType === 'CUSTOM_MESSAGE',
       forceSenderPortalUserId: eventType === 'MANUAL_TEST' ? String(ctx.actor.id) : undefined,
+      tenantId: ctx.tenantId || req.tenantId || DEFAULT_TENANT_ID,
     });
 
     return res.json(result);
@@ -2069,6 +2347,7 @@ app.get('/api/whatsapp/logs', async (req, res) => {
     }
 
     const scoped = rows.filter((log) => {
+      if (!doesRowBelongToTenant(log, ctx.tenantId)) return false;
       if (ctx.effectiveTier === 'ADMIN') return true;
       if (ctx.effectiveTier === 'SUB_DEALER') {
         return (
@@ -2106,6 +2385,7 @@ function resolveStandalonePackageRate(pkgName) {
 async function safeInsertDueInvoiceStandalone(payload) {
   const working = { ...payload };
   const optionalCols = new Set([
+    'tenant_id',
     'package_profile',
     'package_name',
     'shifted_to_next_month',
@@ -2180,7 +2460,12 @@ async function runPreExpirySweep(actorCtx = null, daysBeforeExpiry = 5) {
   let failed = 0;
   let totalBilled = 0;
 
-  for (const sub of clients || []) {
+  const targetTenantId = actorCtx?.tenantId ? sanitizeTenantId(actorCtx.tenantId) : null;
+  const scopedClients = targetTenantId
+    ? (clients || []).filter((sub) => doesRowBelongToTenant(sub, targetTenantId))
+    : clients || [];
+
+  for (const sub of scopedClients) {
     const acct = String(sub.account_status || 'ACTIVE').toUpperCase();
     const bil = String(sub.billing_status || 'ACTIVE').toUpperCase();
     if (sub.is_suspended === true) continue;
@@ -2224,7 +2509,9 @@ async function runPreExpirySweep(actorCtx = null, daysBeforeExpiry = 5) {
     const invoiceNo = `INV-${compactYm}-${Math.floor(1000 + Math.random() * 9000)}`;
     const anchorDay = Number(sub.billing_anchor_day) || ed || now.getUTCDate();
 
+    const subTenantId = sanitizeTenantId(sub.tenant_id) || targetTenantId || DEFAULT_TENANT_ID;
     const { error: insertErr } = await safeInsertDueInvoiceStandalone({
+      tenant_id: subTenantId,
       invoice_no: invoiceNo,
       subscriber_username: uname,
       assigned_agent_id: null,
@@ -2256,6 +2543,7 @@ async function runPreExpirySweep(actorCtx = null, daysBeforeExpiry = 5) {
         subscriber: sub,
         subscriberUsername: uname,
         eventType: 'INVOICE_GENERATED',
+        tenantId: subTenantId,
         messageVars: {
           subscriberName: sub.full_name || sub.username || uname,
           username: uname,
@@ -2323,6 +2611,7 @@ async function purgeExpiredSessionLogsInSupabase(options = {}) {
     typeof options?.username === 'string' && options.username.trim().length > 0
       ? options.username.trim().slice(0, 120)
       : '';
+  const scopedTenantId = options?.tenantId ? sanitizeTenantId(options.tenantId) : null;
 
   if (!supabase) {
     return {
@@ -2343,18 +2632,28 @@ async function purgeExpiredSessionLogsInSupabase(options = {}) {
     /does not exist|schema cache|42P01|42703|could not find the table|column .* does not exist/i.test(
       String(msg || '')
     );
+  const applyTenantScope = (query) => {
+    if (!scopedTenantId) return query;
+    return scopedTenantId === DEFAULT_TENANT_ID
+      ? query.or(`tenant_id.eq.${scopedTenantId},tenant_id.is.null`)
+      : query.eq('tenant_id', scopedTenantId);
+  };
 
   try {
     // 1. Primary table: subscriber_session_logs (recorded_at < NOW() - 31 days)
     tablesChecked.push('subscriber_session_logs');
-    let primaryQuery = supabase
-      .from('subscriber_session_logs')
-      .delete()
-      .lt('recorded_at', cutoffIso);
-    if (cleanUsername) {
-      primaryQuery = primaryQuery.ilike('subscriber_username', cleanUsername);
+    const buildPrimary = (withTenant) => {
+      let q = supabase.from('subscriber_session_logs').delete().lt('recorded_at', cutoffIso);
+      if (withTenant) q = applyTenantScope(q);
+      if (cleanUsername) q = q.ilike('subscriber_username', cleanUsername);
+      return q;
+    };
+    let { data: primaryDeleted, error: primaryErr } = await buildPrimary(Boolean(scopedTenantId)).select('id');
+    if (primaryErr && scopedTenantId && /tenant_id/i.test(String(primaryErr.message || ''))) {
+      const retry = await buildPrimary(false).select('id');
+      primaryDeleted = retry.data;
+      primaryErr = retry.error;
     }
-    const { data: primaryDeleted, error: primaryErr } = await primaryQuery.select('id');
     if (primaryErr) {
       if (!isMissingRelationOrCol(primaryErr.message)) {
         errors.push(`subscriber_session_logs.recorded_at: ${primaryErr.message}`);
@@ -2364,15 +2663,22 @@ async function purgeExpiredSessionLogsInSupabase(options = {}) {
     }
 
     // 1b. Clean up any legacy rows where recorded_at IS NULL and connected_at < NOW() - 31 days
-    let fallbackQuery = supabase
-      .from('subscriber_session_logs')
-      .delete()
-      .is('recorded_at', null)
-      .lt('connected_at', cutoffIso);
-    if (cleanUsername) {
-      fallbackQuery = fallbackQuery.ilike('subscriber_username', cleanUsername);
+    const buildFallback = (withTenant) => {
+      let q = supabase
+        .from('subscriber_session_logs')
+        .delete()
+        .is('recorded_at', null)
+        .lt('connected_at', cutoffIso);
+      if (withTenant) q = applyTenantScope(q);
+      if (cleanUsername) q = q.ilike('subscriber_username', cleanUsername);
+      return q;
+    };
+    let { data: fallbackDeleted, error: fallbackErr } = await buildFallback(Boolean(scopedTenantId)).select('id');
+    if (fallbackErr && scopedTenantId && /tenant_id/i.test(String(fallbackErr.message || ''))) {
+      const retry = await buildFallback(false).select('id');
+      fallbackDeleted = retry.data;
+      fallbackErr = retry.error;
     }
-    const { data: fallbackDeleted, error: fallbackErr } = await fallbackQuery.select('id');
     if (!fallbackErr && Array.isArray(fallbackDeleted)) {
       deletedCount += fallbackDeleted.length;
     }
@@ -2384,11 +2690,18 @@ async function purgeExpiredSessionLogsInSupabase(options = {}) {
     ];
     for (const target of optionalTargets) {
       for (const col of target.columns) {
-        let q = supabase.from(target.table).delete().lt(col, cutoffIso);
-        if (cleanUsername) {
-          q = q.ilike(target.userCol, cleanUsername);
+        const buildOpt = (withTenant) => {
+          let q = supabase.from(target.table).delete().lt(col, cutoffIso);
+          if (withTenant) q = applyTenantScope(q);
+          if (cleanUsername) q = q.ilike(target.userCol, cleanUsername);
+          return q;
+        };
+        let { data: optDeleted, error: optErr } = await buildOpt(Boolean(scopedTenantId)).select('id');
+        if (optErr && scopedTenantId && /tenant_id/i.test(String(optErr.message || ''))) {
+          const retry = await buildOpt(false).select('id');
+          optDeleted = retry.data;
+          optErr = retry.error;
         }
-        const { data: optDeleted, error: optErr } = await q.select('id');
         if (!optErr) {
           if (!tablesChecked.includes(target.table)) tablesChecked.push(target.table);
           if (Array.isArray(optDeleted)) deletedCount += optDeleted.length;
@@ -2441,7 +2754,10 @@ app.post('/api/sessions/purge-old-logs', async (req, res) => {
       });
     }
     const rawUsername = req.body && typeof req.body === 'object' ? req.body.username : undefined;
-    const result = await purgeExpiredSessionLogsInSupabase({ username: rawUsername });
+    const result = await purgeExpiredSessionLogsInSupabase({
+      username: rawUsername,
+      tenantId: ctx.tenantId || req.tenantId || DEFAULT_TENANT_ID,
+    });
     return res.status(result.success ? 200 : 500).json(result);
   } catch (err) {
     return res.status(500).json({

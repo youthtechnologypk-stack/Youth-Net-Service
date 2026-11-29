@@ -1,9 +1,21 @@
-import { createClient } from '@supabase/supabase-js';
+import { createClient, type SupabaseClient } from '@supabase/supabase-js';
+import {
+  DEFAULT_TENANT_ID,
+  getActiveTenantId,
+  hasTableMissingTenantColumn,
+  isMissingTenantIdColumnError,
+  markTableMissingTenantColumn,
+} from '../lib/tenantState';
 
 export const SUPABASE_URL = 'https://qstqegwpibztpirncpga.supabase.co';
 export const SUPABASE_ANON_KEY = 'sb_publishable_Ce_QIF3wHFISjJtTiYGY-Q_qs6miPTU';
 
-export const supabase = createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
+/**
+ * Unscoped raw Supabase client used ONLY for:
+ * - Global authentication lookup (`portal_users` login across all tenants)
+ * - Super Admin `tenants` registry & cross-tenant SaaS analytics
+ */
+export const unscopedSupabase: SupabaseClient = createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
   auth: {
     persistSession: true,
     autoRefreshToken: true,
@@ -15,11 +27,234 @@ export const supabase = createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
   },
 });
 
+export const TENANT_SCOPED_TABLES = new Set<string>([
+  'portal_users',
+  'invoices',
+  'package_tariffs',
+  'olt_devices',
+  'daily_expenses',
+  'isp_expenses',
+  'field_material_logs',
+  'client_session_logs',
+  'subscriber_session_logs',
+  'system_settings',
+  'mikrotik_routers',
+  'tickets',
+  'payment_transactions',
+  'recovery_ledger',
+  'agent_cash_transactions',
+  'agent_commissions',
+  'inventory_items',
+  'inventory_purchases',
+  'inventory_sales',
+  'vendors',
+  'vendor_transactions',
+  'whatsapp_logs',
+  'app_settings',
+  'payment_accounts',
+  'expiry_audit_logs',
+  'reseller_tariffs',
+  'reseller_wallet_ledger',
+  'gis_olts',
+  'gis_nodes',
+  'gis_cables',
+  'fiber_nodes',
+  'fiber_routes',
+  'network_areas',
+]);
+
+interface RecordedCall {
+  method: string;
+  args: any[];
+}
+
+function stampPayloadWithTenant(
+  table: string,
+  payload: any,
+  tenantId: string,
+  includeTenantColumn: boolean
+): any {
+  const transformRow = (row: any) => {
+    if (!row || typeof row !== 'object' || Array.isArray(row)) return row;
+    const next: Record<string, any> = { ...row };
+    if (includeTenantColumn && !next.tenant_id) {
+      next.tenant_id = tenantId;
+    }
+    if (!includeTenantColumn && 'tenant_id' in next) {
+      delete next.tenant_id;
+    }
+    // Isolate singleton 'global' system_settings key per non-default ISP tenant
+    if (
+      table === 'system_settings' &&
+      tenantId !== DEFAULT_TENANT_ID &&
+      next.id === 'global'
+    ) {
+      next.id = `global:${tenantId}`;
+    }
+    return next;
+  };
+  return Array.isArray(payload) ? payload.map(transformRow) : transformRow(payload);
+}
+
+function executeTenantScopedChain(
+  rawClient: SupabaseClient,
+  table: string,
+  calls: RecordedCall[],
+  tenantId: string,
+  applyTenantScope: boolean
+): Promise<any> {
+  let builder: any = rawClient.from(table);
+  let primaryOp: 'select' | 'insert' | 'upsert' | 'update' | 'delete' | null = null;
+  let tenantFilterApplied = false;
+  let hasExplicitOrFilter = false;
+
+  for (const c of calls) {
+    if (c.method === 'or') hasExplicitOrFilter = true;
+  }
+
+  for (const call of calls) {
+    const { method, args } = call;
+    if (!primaryOp && (method === 'select' || method === 'insert' || method === 'upsert' || method === 'update' || method === 'delete')) {
+      primaryOp = method;
+    }
+
+    if (method === 'insert' || method === 'upsert') {
+      const [payload, ...rest] = args;
+      const stamped = stampPayloadWithTenant(table, payload, tenantId, applyTenantScope);
+      builder = builder[method](stamped, ...rest);
+      continue;
+    }
+
+    if (method === 'update') {
+      const [payload, ...rest] = args;
+      const cleaned =
+        !applyTenantScope && payload && typeof payload === 'object' && 'tenant_id' in payload
+          ? (() => {
+              const copy = { ...payload };
+              delete copy.tenant_id;
+              return copy;
+            })()
+          : payload;
+      builder = builder.update(cleaned, ...rest);
+      if (applyTenantScope && !tenantFilterApplied) {
+        tenantFilterApplied = true;
+        builder =
+          tenantId === DEFAULT_TENANT_ID && !hasExplicitOrFilter
+            ? builder.or(`tenant_id.eq.${DEFAULT_TENANT_ID},tenant_id.is.null`)
+            : builder.eq('tenant_id', tenantId);
+      }
+      continue;
+    }
+
+    if (method === 'delete') {
+      builder = builder.delete(...args);
+      if (applyTenantScope && !tenantFilterApplied) {
+        tenantFilterApplied = true;
+        builder =
+          tenantId === DEFAULT_TENANT_ID && !hasExplicitOrFilter
+            ? builder.or(`tenant_id.eq.${DEFAULT_TENANT_ID},tenant_id.is.null`)
+            : builder.eq('tenant_id', tenantId);
+      }
+      continue;
+    }
+
+    if (method === 'select') {
+      builder = builder.select(...args);
+      if (applyTenantScope && primaryOp === 'select' && !tenantFilterApplied) {
+        tenantFilterApplied = true;
+        builder =
+          tenantId === DEFAULT_TENANT_ID && !hasExplicitOrFilter
+            ? builder.or(`tenant_id.eq.${DEFAULT_TENANT_ID},tenant_id.is.null`)
+            : builder.eq('tenant_id', tenantId);
+      }
+      continue;
+    }
+
+    // Scope singleton `system_settings` id='global' for non-default tenants
+    if (
+      table === 'system_settings' &&
+      tenantId !== DEFAULT_TENANT_ID &&
+      method === 'eq' &&
+      args[0] === 'id' &&
+      args[1] === 'global'
+    ) {
+      builder = builder.eq('id', `global:${tenantId}`);
+      continue;
+    }
+
+    builder = builder[method](...args);
+  }
+
+  return Promise.resolve(builder);
+}
+
+function createTenantQueryProxy(rawClient: SupabaseClient, table: string): any {
+  const calls: RecordedCall[] = [];
+
+  const run = async () => {
+    const tenantId = getActiveTenantId();
+    const shouldScope = !hasTableMissingTenantColumn(table);
+    const result = await executeTenantScopedChain(rawClient, table, calls, tenantId, shouldScope);
+
+    // Graceful backward compatibility if live DB has not applied the tenant_id SQL migration yet
+    if (shouldScope && result?.error && isMissingTenantIdColumnError(result.error)) {
+      markTableMissingTenantColumn(table);
+      return executeTenantScopedChain(rawClient, table, calls, tenantId, false);
+    }
+    return result;
+  };
+
+  const proxy: any = new Proxy(
+    {},
+    {
+      get(_target, prop: string | symbol) {
+        if (prop === 'then') {
+          return (onFulfilled?: any, onRejected?: any) => run().then(onFulfilled, onRejected);
+        }
+        if (prop === 'catch') {
+          return (onRejected?: any) => run().catch(onRejected);
+        }
+        if (prop === 'finally') {
+          return (onFinally?: any) => run().finally(onFinally);
+        }
+        return (...args: any[]) => {
+          calls.push({ method: String(prop), args });
+          return proxy;
+        };
+      },
+    }
+  );
+
+  return proxy;
+}
+
+/**
+ * Tenant-Guarded Supabase Client.
+ * Automatically attaches `tenant_id` filtering on SELECT/UPDATE/DELETE and stamps `tenant_id`
+ * on INSERT/UPSERT across all operational ISP tables.
+ */
+export const supabase: SupabaseClient = new Proxy(unscopedSupabase, {
+  get(target, prop, receiver) {
+    if (prop === 'from') {
+      return (table: string) => {
+        const cleanTable = String(table || '').trim().toLowerCase();
+        if (TENANT_SCOPED_TABLES.has(cleanTable)) {
+          return createTenantQueryProxy(target, cleanTable);
+        }
+        return target.from(table);
+      };
+    }
+    const value = Reflect.get(target, prop, receiver);
+    return typeof value === 'function' ? value.bind(target) : value;
+  },
+});
+
 export interface SupabasePortalUser {
   id: string;
+  tenant_id?: string | null;
   username: string;
   password?: string;
-  role: 'ADMIN' | 'MANAGER' | 'AGENT' | 'CLIENT' | 'DEALER' | 'SUB_DEALER';
+  role: 'SUPER_ADMIN' | 'ADMIN' | 'MANAGER' | 'AGENT' | 'CLIENT' | 'DEALER' | 'SUB_DEALER';
   full_name: string;
   phone: string;
   area: string;

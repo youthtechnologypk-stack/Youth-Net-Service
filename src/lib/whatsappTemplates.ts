@@ -1,4 +1,5 @@
 import { supabase, type WhatsAppEventType } from '../services/supabaseClient';
+import { getActiveTenantProfile } from './tenantState';
 
 export type EditableWhatsAppTemplateKey =
   | 'WELCOME_CREDENTIALS'
@@ -367,6 +368,7 @@ export function renderWhatsAppTemplate(
   templateText: string,
   values: TemplateRenderValues
 ): string {
+  const tenant = getActiveTenantProfile();
   const lookup: Record<string, string> = {
     client_name: String(values.client_name || values.username || 'Valued Subscriber').trim(),
     username: String(values.username || 'N/A').trim(),
@@ -379,8 +381,8 @@ export function renderWhatsAppTemplate(
     ticket_id: String(values.ticket_id || 'TKT-NEW').trim(),
     issue: String(values.issue || 'Connectivity / Service Support').trim(),
     agent_name: String(values.agent_name || 'Field Support Team').trim(),
-    company_name: String(values.company_name || 'Youth Net Service').trim(),
-    helpline: String(values.helpline || '+923234193599').trim(),
+    company_name: String(values.company_name || tenant.company_name || 'Youth Net Service').trim(),
+    helpline: String(values.helpline || tenant.helpline_phone || '+923234193599').trim(),
     invoice_no: String(values.invoice_no || 'N/A').trim(),
     area: String(values.area || 'Main Service Area').trim(),
     phone: String(values.phone || 'N/A').trim(),
@@ -398,6 +400,7 @@ export function renderWhatsAppTemplate(
 }
 
 export function getSampleTemplateValues(overrides?: Partial<TemplateRenderValues>): TemplateRenderValues {
+  const tenant = getActiveTenantProfile();
   return {
     client_name: 'Bilal Ahmed',
     username: 'bilal_fiber',
@@ -410,8 +413,8 @@ export function getSampleTemplateValues(overrides?: Partial<TemplateRenderValues
     ticket_id: 'TKT-8842',
     issue: 'LOS Red Light on ONT Router',
     agent_name: 'Kamran Ali',
-    company_name: 'Youth Net Service',
-    helpline: '+923234193599',
+    company_name: tenant.company_name || 'Youth Net Service',
+    helpline: tenant.helpline_phone || '+923234193599',
     invoice_no: 'INV-202611-4821',
     area: 'Saddar Node',
     phone: '+923001234567',
@@ -419,7 +422,7 @@ export function getSampleTemplateValues(overrides?: Partial<TemplateRenderValues
     agent_balance: 14500,
     payment_method: 'Cash Handover',
     remaining_balance: 0,
-    portal_url: 'https://portal.youthtechnology.pk',
+    portal_url: typeof window !== 'undefined' ? window.location.origin : 'https://portal.youthtechnology.pk',
     ...(overrides || {}),
   };
 }

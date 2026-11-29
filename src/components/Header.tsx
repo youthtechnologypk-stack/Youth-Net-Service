@@ -42,8 +42,11 @@ import { getStoredUser } from '../lib/auth';
 import { StaffPermissions, resolveStaffPermissions } from '../lib/staffPermissions';
 import { supabase, SupabasePortalUser } from '../services/supabaseClient';
 import { getResellerTier, isResellerUser, resolveResellerScope } from '../lib/resellerEngine';
+import { useTenant } from '../context/TenantContext';
+import { isSuperAdminUser } from '../lib/tenantContext';
 
 export type ActiveTab =
+  | 'saas_tenants'
   | 'noc'
   | 'capacity'
   | 'operations'
@@ -135,9 +138,15 @@ export const Header: React.FC<HeaderProps> = ({
     (c) => (c.priority === 'critical' || c.priority === 'high') && c.status !== 'resolved'
   ).length;
 
+  const { tenant } = useTenant();
+  const brandName = tenant.company_name || 'Youth Net Service';
+  const brandTagline = tenant.tagline || 'Carrier-Grade ISP Operations & MikroTik Automation';
+
   const currentRouter = routers.find((r) => r.id === selectedRouterId) || routers[0];
   const activeUser = currentUser || getStoredUser();
   const effectiveRole = currentUser?.role || activeUser?.role || currentRole || 'ADMIN';
+  const canSeeSuperAdminConsole = isSuperAdminUser(activeUser) || effectiveRole === 'SUPER_ADMIN';
+  const isAdminTier = effectiveRole === 'ADMIN' || effectiveRole === 'SUPER_ADMIN';
   const isClient =
     currentUser?.role === 'CLIENT' ||
     activeUser?.role === 'CLIENT' ||
@@ -229,15 +238,23 @@ export const Header: React.FC<HeaderProps> = ({
     return (
       <header className="bg-white/95 dark:bg-slate-950 border-b border-slate-200 dark:border-slate-800 text-slate-900 dark:text-slate-100 sticky top-0 z-40 backdrop-blur-md shadow-sm dark:shadow-lg select-none transition-colors duration-200">
         <div className="max-w-7xl mx-auto px-3 sm:px-6 lg:px-8 pt-[max(0.75rem,env(safe-area-inset-top))] pb-2.5 flex flex-wrap items-center justify-between gap-2.5 min-w-0">
-          {/* Company Logo: Youth Net */}
+          {/* Company Logo (White-Label Tenant) */}
           <div className="flex items-center gap-2.5 min-w-0">
-            <div className="flex items-center justify-center w-8 h-8 sm:w-9 sm:h-9 rounded-xl bg-gradient-to-tr from-cyan-600 to-emerald-600 text-white shadow-lg shadow-cyan-500/20 shrink-0">
-              <Network className="w-4 h-4 sm:w-5 sm:h-5 animate-pulse" />
-            </div>
+            {tenant.logo_url ? (
+              <img
+                src={tenant.logo_url}
+                alt={brandName}
+                className="w-8 h-8 sm:w-9 sm:h-9 rounded-xl object-cover border border-slate-200 dark:border-slate-700 bg-white shadow-sm shrink-0"
+              />
+            ) : (
+              <div className="flex items-center justify-center w-8 h-8 sm:w-9 sm:h-9 rounded-xl bg-gradient-to-tr from-cyan-600 to-emerald-600 text-white shadow-lg shadow-cyan-500/20 shrink-0">
+                <Network className="w-4 h-4 sm:w-5 sm:h-5 animate-pulse" />
+              </div>
+            )}
             <div className="min-w-0">
               <div className="flex items-center gap-1.5 flex-wrap">
-                <span className="font-black tracking-wider text-sm sm:text-base leading-tight text-slate-900 dark:text-slate-100 uppercase">
-                  Youth Net
+                <span className="font-black tracking-wider text-sm sm:text-base leading-tight text-slate-900 dark:text-slate-100 uppercase truncate">
+                  {brandName}
                 </span>
                 <span className="text-[10px] px-2 py-0.5 rounded-full bg-cyan-50 dark:bg-cyan-950 text-cyan-700 dark:text-cyan-300 border border-cyan-200 dark:border-cyan-800 font-mono font-bold shrink-0">
                   Subscriber Portal
@@ -287,13 +304,21 @@ export const Header: React.FC<HeaderProps> = ({
       <header className="bg-white/95 dark:bg-slate-950 border-b border-slate-200 dark:border-slate-800 text-slate-900 dark:text-slate-100 sticky top-0 z-40 backdrop-blur-md shadow-sm dark:shadow-lg select-none transition-colors duration-200">
         <div className="max-w-7xl mx-auto px-3 sm:px-6 lg:px-8 pt-[max(0.75rem,env(safe-area-inset-top))] pb-2.5 flex flex-wrap items-center justify-between gap-2.5 min-w-0">
           <div className="flex items-center gap-2.5 min-w-0">
-            <div className="flex items-center justify-center w-8 h-8 sm:w-9 sm:h-9 rounded-xl bg-gradient-to-tr from-emerald-600 to-cyan-600 text-white shadow-lg shadow-emerald-500/20 shrink-0">
-              <Network className="w-4 h-4 sm:w-5 sm:h-5" />
-            </div>
+            {tenant.logo_url ? (
+              <img
+                src={tenant.logo_url}
+                alt={brandName}
+                className="w-8 h-8 sm:w-9 sm:h-9 rounded-xl object-cover border border-slate-200 dark:border-slate-700 bg-white shadow-sm shrink-0"
+              />
+            ) : (
+              <div className="flex items-center justify-center w-8 h-8 sm:w-9 sm:h-9 rounded-xl bg-gradient-to-tr from-emerald-600 to-cyan-600 text-white shadow-lg shadow-emerald-500/20 shrink-0">
+                <Network className="w-4 h-4 sm:w-5 sm:h-5" />
+              </div>
+            )}
             <div className="min-w-0">
               <div className="flex items-center gap-1.5 flex-wrap">
-                <span className="font-black tracking-wider text-sm sm:text-base leading-tight text-slate-900 dark:text-slate-100 uppercase">
-                  Youth Net
+                <span className="font-black tracking-wider text-sm sm:text-base leading-tight text-slate-900 dark:text-slate-100 uppercase truncate">
+                  {brandName}
                 </span>
                 <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-50 dark:bg-emerald-950 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 font-mono font-bold shrink-0">
                   Field Agent Portal
@@ -384,20 +409,28 @@ export const Header: React.FC<HeaderProps> = ({
             </button>
           )}
 
-          <div className="flex items-center justify-center w-8 h-8 sm:w-9 sm:h-9 rounded-lg bg-gradient-to-tr from-cyan-600 to-blue-600 text-white shadow-lg shadow-cyan-500/20 shrink-0">
-            <Network className="w-4 h-4 sm:w-5 sm:h-5 animate-pulse" />
-          </div>
+          {tenant.logo_url ? (
+            <img
+              src={tenant.logo_url}
+              alt={brandName}
+              className="w-8 h-8 sm:w-9 sm:h-9 rounded-lg object-cover border border-slate-200 dark:border-slate-700 bg-white shadow-sm shrink-0"
+            />
+          ) : (
+            <div className="flex items-center justify-center w-8 h-8 sm:w-9 sm:h-9 rounded-lg bg-gradient-to-tr from-cyan-600 to-blue-600 text-white shadow-lg shadow-cyan-500/20 shrink-0">
+              <Network className="w-4 h-4 sm:w-5 sm:h-5 animate-pulse" />
+            </div>
+          )}
           <div className="min-w-0 flex-1">
             <div className="flex items-center gap-1.5 sm:gap-2 flex-wrap">
               <span className="font-black tracking-wider text-sm sm:text-base leading-tight text-slate-900 dark:text-slate-100 uppercase truncate">
-                YOUTH NET <span className="text-cyan-600 dark:text-cyan-400 font-mono">SERVICE</span>
+                {brandName}
               </span>
               <span className="text-[10px] sm:text-xs px-1.5 sm:px-2 py-0.5 rounded-full bg-cyan-50 dark:bg-cyan-950 text-cyan-700 dark:text-cyan-400 border border-cyan-200 dark:border-cyan-700/50 font-mono shrink-0 leading-tight">
                 v7.16
               </span>
             </div>
             <p className="hidden sm:block text-[11px] sm:text-xs text-slate-500 dark:text-slate-400 truncate leading-tight">
-              Carrier-Grade ISP Operations &amp; MikroTik Automation
+              {brandTagline}
             </p>
           </div>
         </div>
@@ -595,7 +628,7 @@ export const Header: React.FC<HeaderProps> = ({
             )}
 
             {/* PWA Install Button (Admin only) */}
-            {currentRole === 'ADMIN' && <PWAInstallPrompt role={currentRole} variant="button" />}
+            {isAdminTier && <PWAInstallPrompt role={currentRole || 'ADMIN'} variant="button" />}
 
             {onLogout && (
               <button
@@ -614,8 +647,26 @@ export const Header: React.FC<HeaderProps> = ({
       {/* Main Navigation Tabs Filtered by Role */}
       <div className="max-w-7xl mx-auto px-0 sm:px-6 lg:px-8">
         <nav className="flex items-center overflow-x-auto gap-2 px-3 sm:px-0 py-2 snap-x snap-mandatory no-scrollbar">
-          {/* ADMIN TABS */}
-          {currentRole === 'ADMIN' && (
+          {/* SUPER ADMIN SaaS TENANTS CONSOLE TAB (Visible ONLY to SUPER_ADMIN / Platform Master) */}
+          {canSeeSuperAdminConsole && (
+            <button
+              onClick={() => setActiveTab('saas_tenants')}
+              className={`shrink-0 whitespace-nowrap snap-start flex items-center gap-2 px-3 py-2 text-xs sm:text-sm font-medium rounded-xl transition cursor-pointer ${getTabClassName('saas_tenants', 'indigo')}`}
+            >
+              <Building2 className={`w-4 h-4 shrink-0 ${activeTab === 'saas_tenants' ? 'text-white dark:text-indigo-300' : 'text-indigo-600 dark:text-indigo-400'}`} />
+              <span>SaaS Tenants (Super Admin)</span>
+              <span className={`text-[10px] px-1.5 py-0.5 rounded font-mono font-bold ${
+                activeTab === 'saas_tenants'
+                  ? 'bg-white/20 text-white dark:bg-indigo-500/30 dark:text-indigo-200'
+                  : 'bg-indigo-100 dark:bg-indigo-900/60 text-indigo-800 dark:text-indigo-300'
+              }`}>
+                SaaS
+              </span>
+            </button>
+          )}
+
+          {/* ADMIN & SUPER_ADMIN TABS */}
+          {isAdminTier && (
             <>
               <button
                 onClick={() => setActiveTab('noc')}

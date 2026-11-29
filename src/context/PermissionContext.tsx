@@ -32,6 +32,7 @@ export const PermissionProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       if (stored) {
         const parsed = JSON.parse(stored);
         return {
+          SUPER_ADMIN: { ...DEFAULT_ROLE_PERMISSIONS.SUPER_ADMIN, ...(parsed.SUPER_ADMIN || {}) },
           ADMIN: { ...DEFAULT_ROLE_PERMISSIONS.ADMIN, ...(parsed.ADMIN || {}) },
           MANAGER: { ...DEFAULT_ROLE_PERMISSIONS.MANAGER, ...(parsed.MANAGER || {}) },
           AGENT: { ...DEFAULT_ROLE_PERMISSIONS.AGENT, ...(parsed.AGENT || {}) },
@@ -82,6 +83,7 @@ export const PermissionProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         const data = await res.json();
         if (data.success && data.roles) {
           const merged: Record<SystemRole, Record<string, boolean>> = {
+            SUPER_ADMIN: { ...DEFAULT_ROLE_PERMISSIONS.SUPER_ADMIN, ...(data.roles.SUPER_ADMIN || {}) },
             ADMIN: { ...DEFAULT_ROLE_PERMISSIONS.ADMIN, ...(data.roles.ADMIN || {}) },
             MANAGER: { ...DEFAULT_ROLE_PERMISSIONS.MANAGER, ...(data.roles.MANAGER || {}) },
             AGENT: { ...DEFAULT_ROLE_PERMISSIONS.AGENT, ...(data.roles.AGENT || {}) },

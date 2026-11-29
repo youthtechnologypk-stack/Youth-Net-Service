@@ -11,6 +11,7 @@ import {
   renderWhatsAppTemplate,
   type EditableWhatsAppTemplateKey,
 } from './whatsappTemplates';
+import { getActiveTenantId, getActiveTenantProfile, getStoredSaasJwt } from './tenantState';
 
 export const DEFAULT_MASTER_COMPANY_NAME = 'Youth Net Service';
 export const WHATSAPP_GATEWAY_URL_STORAGE_KEY = 'youthnet_baileys_gateway_url';
@@ -789,8 +790,25 @@ export async function safeWhatsAppApiFetch<T = any>(
   const fullUrl = normalizedBase ? `${normalizedBase}${cleanPath}` : cleanPath;
   const displayGateway = getDisplayWhatsAppGatewayUrl(overrideBaseUrl);
 
+  // Automatically attach multi-tenant guard header (`x-tenant-id`) and signed SaaS JWT on every backend API call
+  const mergedHeaders = new Headers(init?.headers || {});
+  if (!mergedHeaders.has('x-tenant-id')) {
+    mergedHeaders.set('x-tenant-id', getActiveTenantId());
+  }
+  const saasJwt = getStoredSaasJwt();
+  if (saasJwt && !mergedHeaders.has('Authorization')) {
+    mergedHeaders.set('Authorization', `Bearer ${saasJwt}`);
+  }
+  const tenantProfile = getActiveTenantProfile();
+  if (tenantProfile?.company_name && !mergedHeaders.has('x-tenant-company')) {
+    mergedHeaders.set('x-tenant-company', tenantProfile.company_name);
+  }
+
   try {
-    const res = await fetch(fullUrl, init);
+    const res = await fetch(fullUrl, {
+      ...(init || {}),
+      headers: mergedHeaders,
+    });
     const contentType = String(res.headers.get('content-type') || '').toLowerCase();
     const rawText = await res.text();
     const trimmed = rawText.trim();

@@ -97,6 +97,7 @@ import {
   lookupPackageTariffPrice,
   PACKAGE_TARIFFS_UPDATED_EVENT,
   savePackageTariffsToSupabase,
+  upsertSinglePackageTariffToSupabase,
 } from '../lib/packageTariffs';
 import { sessionSyncEngine, parseRouterOsUptimeSeconds } from '../services/sessionSyncEngine';
 import { filterSessionLogsWithinRetention } from '../lib/sessionLogRetention';
@@ -314,7 +315,11 @@ interface ISPContextType {
   updatePortalUser: (userId: string, updates: Partial<UserAccount>) => void;
   deletePortalUser: (userId: string) => void;
   // Bandwidth Profile Custom Pricing Rate-Card
-  updatePackagePrice: (profileIdOrName: string, newPrice: number) => Promise<void>;
+  updatePackagePrice: (
+    profileIdOrName: string,
+    newPrice: number,
+    volumeQuotaGb?: number | null
+  ) => Promise<{ ok: boolean; error?: string; monthlyRate: number }>;
   profilePriceMap: Record<string, number>;
   // Historical Usage & Rolling Session Log
   sessionHistory: HistoricalSessionRecord[];
@@ -654,16 +659,20 @@ export const ISPProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     } catch {}
   }, [profilePriceMap]);
 
-  // Hydrate authoritative Package Tariffs from Supabase `system_settings` / `package_tariffs`
+  // Hydrate authoritative Package Tariffs from Supabase `package_tariffs` on startup + Realtime sync
   useEffect(() => {
     let active = true;
-    loadPackageTariffsFromSupabase()
-      .then((loaded) => {
-        if (active && loaded && Object.keys(loaded).length > 0) {
-          setProfilePriceMap(loaded);
-        }
-      })
-      .catch(() => {});
+    const hydrateTariffs = () => {
+      loadPackageTariffsFromSupabase()
+        .then((loaded) => {
+          if (active && loaded && Object.keys(loaded).length > 0) {
+            setProfilePriceMap(loaded);
+          }
+        })
+        .catch(() => {});
+    };
+
+    hydrateTariffs();
 
     const onTariffsUpdated = (evt: Event) => {
       const detail = (evt as CustomEvent<Record<string, number>>).detail;
@@ -672,9 +681,22 @@ export const ISPProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       }
     };
     window.addEventListener(PACKAGE_TARIFFS_UPDATED_EVENT, onTariffsUpdated as EventListener);
+
+    const channel = supabase
+      .channel('isp-context-package-tariffs-realtime')
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'package_tariffs' },
+        () => {
+          hydrateTariffs();
+        }
+      )
+      .subscribe();
+
     return () => {
       active = false;
       window.removeEventListener(PACKAGE_TARIFFS_UPDATED_EVENT, onTariffsUpdated as EventListener);
+      void supabase.removeChannel(channel);
     };
   }, []);
 
@@ -1178,7 +1200,13 @@ export const ISPProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       const targetRouter =
         routersRef.current.find((r) => r.id === selectedRouterId) ||
         routersRef.current[0];
-      const res = await fetchMikrotikPppProfiles(targetRouter);
+      const [res, savedTariffs] = await Promise.all([
+        fetchMikrotikPppProfiles(targetRouter),
+        loadPackageTariffsFromSupabase().catch(() => null),
+      ]);
+      if (savedTariffs && Object.keys(savedTariffs).length > 0) {
+        setProfilePriceMap(savedTariffs);
+      }
       if (res.success && res.profiles.length > 0) {
         setBandwidthProfiles(res.profiles);
         setDynamicPppProfiles(res.profiles);
@@ -1273,7 +1301,7 @@ export const ISPProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
       try {
         // 1. Parallel Fetching exclusively through /api/mikrotik proxy
-        const [telemetryResult, secretsResult, profilesResult] = await Promise.all([
+        const [telemetryResult, secretsResult, profilesResult, savedTariffs] = await Promise.all([
           fetchMikrotikLiveTelemetry(targetRouter).catch(
             (err): FetchRouterLiveResult => ({
               success: false,
@@ -1292,7 +1320,12 @@ export const ISPProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
             profiles: bandwidthProfiles,
             error: err.message,
           })),
+          loadPackageTariffsFromSupabase().catch(() => null),
         ]);
+
+      if (savedTariffs && Object.keys(savedTariffs).length > 0) {
+        setProfilePriceMap(savedTariffs);
+      }
 
       if (secretsResult.success && Array.isArray(secretsResult.secrets) && secretsResult.secrets.length > 0) {
         setProvisionedSecrets(secretsResult.secrets);
@@ -1663,7 +1696,11 @@ export const ISPProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
             Promise.all([
               fetchMikrotikPppSecrets(targetRouter).catch(() => ({ success: false, secrets: [] })),
               fetchMikrotikPppProfiles(targetRouter).catch(() => ({ success: false, profiles: [] })),
-            ]).then(([secRes, profRes]) => {
+              loadPackageTariffsFromSupabase().catch(() => null),
+            ]).then(([secRes, profRes, savedTariffs]) => {
+              if (savedTariffs && Object.keys(savedTariffs).length > 0) {
+                setProfilePriceMap(savedTariffs);
+              }
               if (secRes.success && Array.isArray(secRes.secrets) && secRes.secrets.length > 0) {
                 setProvisionedSecrets(secRes.secrets);
               }
@@ -4035,13 +4072,32 @@ export const ISPProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
   };
 
   // -------------------------------------------------------------------------
-  // Bandwidth Profile Custom Pricing Rate Card
+  // Bandwidth Profile Custom Pricing Rate Card (Persisted to Supabase package_tariffs)
   // -------------------------------------------------------------------------
-  const updatePackagePrice = async (profileIdOrName: string, newPrice: number): Promise<void> => {
+  const updatePackagePrice = async (
+    profileIdOrName: string,
+    newPrice: number,
+    volumeQuotaGb?: number | null
+  ): Promise<{ ok: boolean; error?: string; monthlyRate: number }> => {
     const cleanKey = profileIdOrName.trim();
-    const numPrice = Number(newPrice) || 0;
+    const numPrice = Math.round(Number(newPrice) || 0);
 
-    // 1. Update in packages array
+    // 1. Upsert directly into Supabase `package_tariffs` (`onConflict: 'profile_name'`)
+    const saveRes = await upsertSinglePackageTariffToSupabase({
+      profileName: cleanKey,
+      monthlyRate: numPrice,
+      volumeQuotaGb,
+    });
+
+    if (!saveRes.ok) {
+      return {
+        ok: false,
+        error: saveRes.error || 'Failed to save rate to Supabase package_tariffs.',
+        monthlyRate: numPrice,
+      };
+    }
+
+    // 2. Update in packages array immediately after DB confirmation
     setPackages((prev) => {
       const updated = prev.map((p) => {
         if (p.id === cleanKey || p.name === cleanKey || p.mikrotikProfile === cleanKey) {
@@ -4055,19 +4111,16 @@ export const ISPProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       return updated;
     });
 
-    // 2. Update in profilePriceMap and persist durably to Supabase system_settings
-    let nextTariffsSnapshot: Record<string, number> = {};
+    // 3. Update profilePriceMap state immediately
     setProfilePriceMap((prev) => {
       const nextMap = { ...prev, [cleanKey]: numPrice };
-      nextTariffsSnapshot = nextMap;
       try {
         localStorage.setItem(STORAGE_KEY_PROFILE_PRICING, JSON.stringify(nextMap));
       } catch {}
       return nextMap;
     });
-    if (Object.keys(nextTariffsSnapshot).length > 0) {
-      void savePackageTariffsToSupabase(nextTariffsSnapshot);
-    }
+
+    return { ok: true, monthlyRate: numPrice };
   };
 
   // Run Automated Monthly Anniversary Billing CRON Job

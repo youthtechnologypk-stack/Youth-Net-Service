@@ -10,6 +10,7 @@ import { parseFlexibleDate } from './dateFilter';
 import {
   resolveSubscriberAnniversaryNextDue,
 } from './anniversaryBilling';
+import { getActiveTenantProfile } from './tenantState';
 
 export const DEFAULT_SUPPORT_WHATSAPP = '+923234193599';
 export const WHATSAPP_CONFIG_STORAGE_KEY = 'youthnet_whatsapp_billing_config';
@@ -291,10 +292,13 @@ export function buildPreExpiryReminderMessage(params: {
   activePaymentAccounts: SupabasePaymentAccount[];
   supportWhatsapp?: string | null;
 }): string {
-  const supportNo = (params.supportWhatsapp || '').trim() || DEFAULT_SUPPORT_WHATSAPP;
+  const tenant = getActiveTenantProfile();
+  const brandName = tenant.company_name || 'Youth Net Service';
+  const supportNo =
+    (params.supportWhatsapp || '').trim() || tenant.helpline_phone || DEFAULT_SUPPORT_WHATSAPP;
   const accountsBlock = formatPaymentAccountsBulletList(params.activePaymentAccounts);
 
-  return `*YOUTH NET SERVICE — Billing & Expiry Reminder* 🌐
+  return `*${brandName.toUpperCase()} — Billing & Expiry Reminder* 🌐
 Dear *${params.fullName}* (\`${params.username}\`),
 Your *${params.packageSpeed}* internet package will expire in *${params.daysRemaining} day(s)* on *${params.expiryDate}*.
 
@@ -305,7 +309,7 @@ Your *${params.packageSpeed}* internet package will expire in *${params.daysRema
 ${accountsBlock}
 
 Please share payment screenshot on *${supportNo}* after transfer to avoid service interruption.
-— *Youth Net Service NOC* (\`${supportNo}\`)`;
+— *${brandName} NOC* (\`${supportNo}\`)`;
 }
 
 export function buildInstantPaymentReceiptMessage(params: {
@@ -321,7 +325,10 @@ export function buildInstantPaymentReceiptMessage(params: {
   activePaymentAccounts: SupabasePaymentAccount[];
   supportWhatsapp?: string | null;
 }): string {
-  const supportNo = (params.supportWhatsapp || '').trim() || DEFAULT_SUPPORT_WHATSAPP;
+  const tenant = getActiveTenantProfile();
+  const brandName = tenant.company_name || 'Youth Net Service';
+  const supportNo =
+    (params.supportWhatsapp || '').trim() || tenant.helpline_phone || DEFAULT_SUPPORT_WHATSAPP;
   const isSettled = params.remainingBalance <= 0;
   const statusLabel = isSettled ? 'PAID IN FULL (ACTIVE)' : 'PARTIAL PAYMENT RECEIVED';
   const accountsBlock = formatPaymentAccountsBulletList(params.activePaymentAccounts);
@@ -333,7 +340,7 @@ export function buildInstantPaymentReceiptMessage(params: {
 *Online Payment Accounts (For Remaining Balance):*
 ${accountsBlock}`;
 
-  return `*YOUTH NET SERVICE — Official Payment Receipt* ✅
+  return `*${brandName.toUpperCase()} — Official Payment Receipt* ✅
 Dear *${params.fullName}* (\`${params.username}\`),
 Thank you! Your broadband payment has been recorded.
 
@@ -342,11 +349,11 @@ Thank you! Your broadband payment has been recorded.
 *Total Billed:* Rs. ${Number(params.totalAmount || 0).toLocaleString()}
 *Status:* ${statusLabel}
 *Method:* ${params.paymentMethod || 'Cash Handover'}
-*Collector:* ${params.collectorName || 'Youth Net NOC'}
+*Collector:* ${params.collectorName || `${brandName} NOC`}
 ${renewalOrBalanceSection}
 
 For billing queries or screenshots, contact WhatsApp *${supportNo}*.
-— *Youth Net Service NOC* (\`${supportNo}\`)`;
+— *${brandName} NOC* (\`${supportNo}\`)`;
 }
 
 export interface PreExpiryReminderItem {

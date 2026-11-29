@@ -40,6 +40,8 @@ import {
 } from '../lib/mikrotikAutoImport';
 import { getStoredUser } from '../lib/auth';
 import { isResellerUser } from '../lib/resellerEngine';
+import { emitGlobalToast } from '../lib/whatsappRouting';
+import { checkTenantSubscriberLimit } from '../lib/tenantContext';
 import { UserAccount } from '../types/auth';
 
 export interface MikrotikAutoImportModalProps {
@@ -215,9 +217,21 @@ export const MikrotikAutoImportModal: React.FC<MikrotikAutoImportModalProps> = (
     const toImport = scanResult.candidates.filter((c) => selectedUsernames.has(c.username));
     if (toImport.length === 0) return;
 
+    // Enforce SaaS Tenant Subscriber Plan Limit (max_subscribers)
+    const limitCheck = await checkTenantSubscriberLimit(toImport.length);
+    if (!limitCheck.allowed) {
+      const limitMsg =
+        limitCheck.error ||
+        `Auto-import blocked: adding ${toImport.length} subscriber(s) exceeds your plan limit (${limitCheck.currentCount}/${limitCheck.maxSubscribers}). Contact Super Admin to upgrade.`;
+      setScanError(limitMsg);
+      emitGlobalToast(limitMsg, 'error');
+      return;
+    }
+
     cancelRef.current = false;
     setIsImporting(true);
     setImportDone(false);
+    setScanError(null);
     setProgressTotal(toImport.length);
     setProgressCurrent(0);
     setExecutionResults([]);

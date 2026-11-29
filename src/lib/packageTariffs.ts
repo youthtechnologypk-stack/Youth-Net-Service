@@ -95,37 +95,38 @@ export function mirrorPackageTariffsLocally(tariffs: Record<string, number>): vo
   }
 }
 
+export interface PackageTariffRow {
+  profile_name: string;
+  monthly_rate: number;
+  volume_quota_gb?: number | null;
+  updated_at?: string | null;
+}
+
+/**
+ * Extracts numeric monthly rate from a `package_tariffs` table row,
+ * supporting the canonical `monthly_rate` column and legacy fallbacks.
+ */
+export function extractTariffRowRate(row: Record<string, any>): number | null {
+  const raw = row?.monthly_rate ?? row?.monthly_price ?? row?.price_pkr;
+  const num = Math.round(Number(raw));
+  if (Number.isFinite(num) && num > 0 && num <= 1_000_000) {
+    return num;
+  }
+  return null;
+}
+
 /**
  * Loads authoritative Package Tariffs from Supabase:
- * 1. `package_tariffs` table (if present)
- * 2. `system_settings` (`id = 'global'` -> `config.package_tariffs` / `config.packageTariffs`)
- * 3. `app_settings` (`key = 'package_tariffs'`)
- * Merged cleanly over `DEFAULT_PACKAGE_TARIFFS`.
+ * 1. Starts with `DEFAULT_PACKAGE_TARIFFS` (fallback only for profiles never saved yet)
+ * 2. Merges legacy `system_settings` / `app_settings` if present
+ * 3. Merges ALL rows from `public.package_tariffs` (`profile_name`, `monthly_rate`, `volume_quota_gb`, `updated_at`)
+ *    ON TOP so saved database rates always take highest priority.
  */
 export async function loadPackageTariffsFromSupabase(): Promise<Record<string, number>> {
-  const merged = getCachedPackageTariffs();
-  let updatedFromRemote = false;
+  const merged: Record<string, number> = { ...DEFAULT_PACKAGE_TARIFFS };
+  let loadedAnyRemote = false;
 
-  // 1. Optional dedicated `package_tariffs` table
-  try {
-    const { data, error } = await supabase
-      .from('package_tariffs')
-      .select('profile_name, monthly_price, price_pkr');
-    if (!error && Array.isArray(data) && data.length > 0) {
-      for (const row of data as Array<Record<string, any>>) {
-        const name = String(row.profile_name || '').trim();
-        const price = Math.round(Number(row.monthly_price ?? row.price_pkr));
-        if (name && Number.isFinite(price) && price > 0) {
-          merged[name] = price;
-          updatedFromRemote = true;
-        }
-      }
-    }
-  } catch {
-    // optional table may not exist
-  }
-
-  // 2. Primary store: `system_settings` (`id = 'global'`)
+  // 1. Legacy fallback stores: `system_settings` (`id = 'global'`) and `app_settings`
   try {
     const { data, error } = await supabase
       .from('system_settings')
@@ -137,15 +138,14 @@ export async function loadPackageTariffsFromSupabase(): Promise<Record<string, n
       const remoteMap = cfg.package_tariffs || cfg.packageTariffs;
       if (remoteMap && typeof remoteMap === 'object') {
         Object.assign(merged, sanitizePackageTariffs(remoteMap, false));
-        updatedFromRemote = true;
+        loadedAnyRemote = true;
       }
     }
   } catch {
-    // ignore fallback
+    // ignore optional fallback
   }
 
-  // 3. Auxiliary store: `app_settings` (`key = 'package_tariffs'`)
-  if (!updatedFromRemote) {
+  if (!loadedAnyRemote) {
     try {
       const { data, error } = await supabase
         .from('app_settings')
@@ -156,11 +156,35 @@ export async function loadPackageTariffsFromSupabase(): Promise<Record<string, n
         const parsed = typeof data.value === 'string' ? JSON.parse(data.value) : data.value;
         if (parsed && typeof parsed === 'object') {
           Object.assign(merged, sanitizePackageTariffs(parsed, false));
+          loadedAnyRemote = true;
         }
       }
     } catch {
-      // ignore
+      // ignore optional fallback
     }
+  }
+
+  // 2. Authoritative Primary Table: `package_tariffs` (`profile_name`, `monthly_rate`, `volume_quota_gb`, `updated_at`)
+  try {
+    const { data, error } = await supabase
+      .from('package_tariffs')
+      .select('*');
+    if (!error && Array.isArray(data)) {
+      for (const row of data as Array<Record<string, any>>) {
+        const name = String(row.profile_name || '').trim();
+        const rate = extractTariffRowRate(row);
+        if (name && rate !== null) {
+          merged[name] = rate;
+          loadedAnyRemote = true;
+        }
+      }
+    }
+  } catch {
+    // if table query fails transiently, keep cached/default fallback
+  }
+
+  if (!loadedAnyRemote) {
+    Object.assign(merged, getCachedPackageTariffs());
   }
 
   mirrorPackageTariffsLocally(merged);
@@ -168,8 +192,122 @@ export async function loadPackageTariffsFromSupabase(): Promise<Record<string, n
 }
 
 /**
- * Persists Package Tariffs durably into Supabase `system_settings` (`config.package_tariffs`),
- * plus best-effort mirrors into `app_settings` and `package_tariffs` table if present.
+ * Directly upserts a single MikroTik PPPoE profile's monthly rate into Supabase `package_tariffs`
+ * (`onConflict: 'profile_name'`). Returns explicit `{ ok: false, error }` if Supabase rejects the write.
+ */
+export async function upsertSinglePackageTariffToSupabase(params: {
+  profileName: string;
+  monthlyRate: number;
+  volumeQuotaGb?: number | null;
+}): Promise<{
+  ok: boolean;
+  error?: string;
+  tariff?: PackageTariffRow;
+  tariffs?: Record<string, number>;
+}> {
+  const cleanName = String(params.profileName || '').trim();
+  const cleanRate = Math.round(Number(params.monthlyRate));
+  if (!cleanName) {
+    return { ok: false, error: 'Profile name is required.' };
+  }
+  if (!Number.isFinite(cleanRate) || cleanRate <= 0 || cleanRate > 1_000_000) {
+    return { ok: false, error: 'Monthly rate must be a positive PKR amount.' };
+  }
+
+  const nowIso = new Date().toISOString();
+  const payload: Record<string, any> = {
+    profile_name: cleanName,
+    monthly_rate: cleanRate,
+    updated_at: nowIso,
+  };
+  if (
+    params.volumeQuotaGb !== undefined &&
+    params.volumeQuotaGb !== null &&
+    Number.isFinite(Number(params.volumeQuotaGb))
+  ) {
+    payload.volume_quota_gb = Math.max(0, Math.round(Number(params.volumeQuotaGb)));
+  }
+
+  const { error: upsertErr } = await supabase
+    .from('package_tariffs')
+    .upsert(payload, { onConflict: 'profile_name' });
+
+  if (upsertErr) {
+    return {
+      ok: false,
+      error: upsertErr.message || 'Failed to save profile rate to Supabase package_tariffs.',
+    };
+  }
+
+  // Merge into local cache & notify all open views/modals immediately
+  const nextTariffs: Record<string, number> = {
+    ...getCachedPackageTariffs(),
+    [cleanName]: cleanRate,
+  };
+  mirrorPackageTariffsLocally(nextTariffs);
+
+  // Best-effort mirror to system_settings (`config.package_tariffs`) & app_settings
+  void (async () => {
+    try {
+      const { data } = await supabase
+        .from('system_settings')
+        .select('config')
+        .eq('id', 'global')
+        .maybeSingle();
+      const existingConfig =
+        data?.config && typeof data.config === 'object'
+          ? { ...(data.config as Record<string, any>) }
+          : {};
+      const mergedConfigTariffs = {
+        ...sanitizePackageTariffs(existingConfig.package_tariffs || existingConfig.packageTariffs, false),
+        [cleanName]: cleanRate,
+      };
+      await Promise.allSettled([
+        Promise.resolve(
+          supabase.from('system_settings').upsert(
+            {
+              id: 'global',
+              config: {
+                ...existingConfig,
+                packageTariffs: mergedConfigTariffs,
+                package_tariffs: mergedConfigTariffs,
+              },
+              updated_at: nowIso,
+            },
+            { onConflict: 'id' }
+          )
+        ),
+        Promise.resolve(
+          supabase.from('app_settings').upsert(
+            {
+              key: 'package_tariffs',
+              value: JSON.stringify(mergedConfigTariffs),
+              updated_at: nowIso,
+            },
+            { onConflict: 'key' }
+          )
+        ),
+      ]);
+    } catch {
+      // ignore non-critical mirror errors
+    }
+  })();
+
+  return {
+    ok: true,
+    tariff: {
+      profile_name: cleanName,
+      monthly_rate: cleanRate,
+      volume_quota_gb: payload.volume_quota_gb ?? null,
+      updated_at: nowIso,
+    },
+    tariffs: nextTariffs,
+  };
+}
+
+/**
+ * Persists a full map of Package Tariffs durably into Supabase `package_tariffs`
+ * (`profile_name`, `monthly_rate`, `updated_at`), and mirrors into `system_settings` and `app_settings`.
  */
 export async function savePackageTariffsToSupabase(
   tariffs: Record<string, number>
@@ -177,7 +315,22 @@ export async function savePackageTariffsToSupabase(
   const cleanTariffs = sanitizePackageTariffs(tariffs, false);
   const nowIso = new Date().toISOString();
 
-  // Read existing global config first so we never clobber other system settings
+  // 1. Primary write: Supabase `package_tariffs` table (`onConflict: 'profile_name'`)
+  const rows = Object.entries(cleanTariffs).map(([profile_name, monthly_rate]) => ({
+    profile_name,
+    monthly_rate,
+    updated_at: nowIso,
+  }));
+
+  let tableErr: { message?: string } | null = null;
+  if (rows.length > 0) {
+    const { error } = await supabase
+      .from('package_tariffs')
+      .upsert(rows, { onConflict: 'profile_name' });
+    if (error) tableErr = error;
+  }
+
+  // 2. Mirror into `system_settings` (`config.package_tariffs`) & `app_settings`
   let existingConfig: Record<string, any> = {};
   try {
     const { data } = await supabase
@@ -198,49 +351,38 @@ export async function savePackageTariffsToSupabase(
     package_tariffs: cleanTariffs,
   };
 
-  const { error: sysErr } = await supabase
-    .from('system_settings')
-    .upsert(
+  const [sysRes] = await Promise.all([
+    supabase.from('system_settings').upsert(
       {
         id: 'global',
         config: nextConfig,
         updated_at: nowIso,
       },
       { onConflict: 'id' }
-    );
-
-  // Best-effort sync to `app_settings` & `package_tariffs` table
-  await Promise.allSettled([
-    Promise.resolve(
-      supabase.from('app_settings').upsert(
-        {
-          key: 'package_tariffs',
-          value: JSON.stringify(cleanTariffs),
-          updated_at: nowIso,
-        },
-        { onConflict: 'key' }
-      )
     ),
-    Promise.resolve(
-      supabase.from('package_tariffs').upsert(
-        Object.entries(cleanTariffs).map(([profile_name, monthly_price]) => ({
-          profile_name,
-          monthly_price,
-          updated_at: nowIso,
-        })),
-        { onConflict: 'profile_name' }
-      )
+    supabase.from('app_settings').upsert(
+      {
+        key: 'package_tariffs',
+        value: JSON.stringify(cleanTariffs),
+        updated_at: nowIso,
+      },
+      { onConflict: 'key' }
     ),
   ]);
 
-  mirrorPackageTariffsLocally(cleanTariffs);
-
-  if (sysErr) {
+  if (tableErr) {
     return {
       ok: false,
       tariffs: cleanTariffs,
-      error: sysErr.message || 'Failed to save package tariffs to Supabase system_settings',
+      error: tableErr.message || 'Failed to save package tariffs to Supabase package_tariffs table.',
     };
+  }
+
+  mirrorPackageTariffsLocally(cleanTariffs);
+
+  if (sysRes?.error) {
+    // Primary package_tariffs table succeeded; still report success since DB table is updated
+    console.warn('system_settings mirror warning (package_tariffs saved):', sysRes.error.message);
   }
 
   return { ok: true, tariffs: cleanTariffs };

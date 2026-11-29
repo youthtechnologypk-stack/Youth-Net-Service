@@ -441,9 +441,7 @@ export const CreateInvoiceModal: React.FC<CreateInvoiceModalProps> = ({
     );
   }, [secretOptions, searchQuery]);
 
-  const [freshTariffMap, setFreshTariffMap] = useState<Record<string, number>>(() =>
-    getCachedPackageTariffs()
-  );
+  const [freshTariffMap, setFreshTariffMap] = useState<Record<string, number>>({});
 
   useEffect(() => {
     if (!isOpen) return;
@@ -461,8 +459,8 @@ export const CreateInvoiceModal: React.FC<CreateInvoiceModalProps> = ({
   }, [isOpen]);
 
   const effectiveTariffMap = useMemo(
-    () => ({ ...freshTariffMap, ...(profilePriceMap || {}) }),
-    [freshTariffMap, profilePriceMap]
+    () => ({ ...(profilePriceMap || {}), ...freshTariffMap }),
+    [profilePriceMap, freshTariffMap]
   );
 
   const planOptions = useMemo(() => {

@@ -12,12 +12,14 @@ import {
 import { apiLogin } from '../lib/auth';
 import { UserAccount } from '../types/auth';
 import { ThemeToggle } from './ThemeToggle';
+import { useTenant } from '../context/TenantContext';
 
 interface LoginPageProps {
   onLoginSuccess: (user: UserAccount, targetTab?: string) => void;
 }
 
 export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
+  const { tenant } = useTenant();
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [rememberMe, setRememberMe] = useState(true);
@@ -62,16 +64,24 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
 
       {/* Main Login Card */}
       <div className="w-full max-w-md bg-white dark:bg-[#111A2E] border border-slate-200 dark:border-slate-800 rounded-2xl shadow-xl dark:shadow-2xl backdrop-blur-xl p-6 sm:p-8 space-y-6 relative z-10">
-        {/* Header / Brand */}
+        {/* Header / Brand (Dynamic White-Label Tenant) */}
         <div className="text-center space-y-2">
-          <div className="inline-flex p-3 rounded-2xl bg-gradient-to-tr from-cyan-600 to-indigo-600 text-white shadow-lg shadow-cyan-500/20 mb-1">
-            <Radio className="w-7 h-7 animate-pulse" />
-          </div>
+          {tenant.logo_url ? (
+            <img
+              src={tenant.logo_url}
+              alt={tenant.company_name}
+              className="w-14 h-14 mx-auto rounded-2xl object-cover border border-slate-200 dark:border-slate-700 bg-white shadow-lg mb-1"
+            />
+          ) : (
+            <div className="inline-flex p-3 rounded-2xl bg-gradient-to-tr from-cyan-600 to-indigo-600 text-white shadow-lg shadow-cyan-500/20 mb-1">
+              <Radio className="w-7 h-7 animate-pulse" />
+            </div>
+          )}
           <h1 className="text-xl sm:text-2xl font-black text-slate-900 dark:text-white tracking-tight">
-            Youth Net <span className="text-cyan-600 dark:text-cyan-400">Carrier NOC</span>
+            {tenant.company_name}
           </h1>
           <p className="text-xs text-slate-500 dark:text-slate-400">
-            Secure Role-Based Access Control (RBAC) &amp; Telecom Operations Portal
+            {tenant.tagline || 'Secure Role-Based Access Control (RBAC) & Telecom Operations Portal'}
           </p>
         </div>
 

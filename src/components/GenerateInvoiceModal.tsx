@@ -213,13 +213,21 @@ export const GenerateInvoiceModal: React.FC<GenerateInvoiceModalProps> = ({
           'id, username, full_name, phone, original_package_profile, package_name, package_profile_name, package_speed, monthly_fee'
         )
         .eq('role', 'CLIENT'),
+      loadPackageTariffsFromSupabase().catch(() => null),
     ])
-      .then(([mk, usersRes]) => {
+      .then(([mk, usersRes, loadedTariffs]) => {
         if (cancelled) return;
         const clients = Array.isArray(usersRes?.data)
           ? (usersRes.data as Array<Record<string, any>>)
           : [];
         setPortalClients(clients);
+        if (loadedTariffs && Object.keys(loadedTariffs).length > 0) {
+          setFreshTariffMap(loadedTariffs);
+        }
+        const mergedOpenTariffs = {
+          ...(profilePriceMap || {}),
+          ...(loadedTariffs || {}),
+        };
         if (mk.profiles.length > 0) setLiveMikrotikProfiles(mk.profiles);
         if (mk.secrets.length > 0) setLiveMikrotikSecrets(mk.secrets);
 
@@ -242,7 +250,7 @@ export const GenerateInvoiceModal: React.FC<GenerateInvoiceModalProps> = ({
           setPackageName(preselected.selectedProfile);
           if (!(clientMatch?.monthly_fee && Number(clientMatch.monthly_fee) > 0)) {
             const tariff = resolvePkrTariffForProfile(preselected.selectedProfile, {
-              profilePriceMap,
+              profilePriceMap: mergedOpenTariffs,
               packages,
               portalClients: clients,
             });
@@ -272,9 +280,7 @@ export const GenerateInvoiceModal: React.FC<GenerateInvoiceModalProps> = ({
     return () => document.removeEventListener('mousedown', handleClickOutside);
   }, []);
 
-  const [freshTariffMap, setFreshTariffMap] = useState<Record<string, number>>(() =>
-    getCachedPackageTariffs()
-  );
+  const [freshTariffMap, setFreshTariffMap] = useState<Record<string, number>>({});
 
   useEffect(() => {
     if (!isOpen) return;
@@ -292,8 +298,8 @@ export const GenerateInvoiceModal: React.FC<GenerateInvoiceModalProps> = ({
   }, [isOpen]);
 
   const effectiveTariffMap = useMemo(
-    () => ({ ...freshTariffMap, ...(profilePriceMap || {}) }),
-    [freshTariffMap, profilePriceMap]
+    () => ({ ...(profilePriceMap || {}), ...freshTariffMap }),
+    [profilePriceMap, freshTariffMap]
   );
 
   // Live MikroTik plan options
@@ -374,7 +380,7 @@ export const GenerateInvoiceModal: React.FC<GenerateInvoiceModalProps> = ({
     let recommendedPrice = clientFee > 0 ? clientFee : Number(sub.priceMonthly) || 0;
     if (!recommendedPrice || recommendedPrice <= 0 || recommendedPrice < 100) {
       const tariff = resolvePkrTariffForProfile(resolvedProfile || sub.profile, {
-        profilePriceMap,
+        profilePriceMap: effectiveTariffMap,
         packages,
         portalClients,
       });

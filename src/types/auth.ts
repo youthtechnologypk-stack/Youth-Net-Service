@@ -1,6 +1,13 @@
 // Authentication & RBAC (Role-Based Access Control) Types
 
-export type SystemRole = 'ADMIN' | 'MANAGER' | 'AGENT' | 'CLIENT' | 'DEALER' | 'SUB_DEALER';
+export type SystemRole =
+  | 'SUPER_ADMIN'
+  | 'ADMIN'
+  | 'MANAGER'
+  | 'AGENT'
+  | 'CLIENT'
+  | 'DEALER'
+  | 'SUB_DEALER';
 export type ResellerTierLevel = 'MASTER' | 'DEALER' | 'SUB_DEALER';
 export type GisMapPermissionLevel = 'none' | 'view' | 'edit';
 
@@ -11,6 +18,7 @@ export interface UserAccount {
   displayName?: string;
   email?: string;
   role: SystemRole;
+  tenant_id?: string | null; // Multi-Tenant Commercial SaaS ISP slug (default 'youth-net')
   passwordHash?: string; // bcrypt hash ($2b$12$...)
   password?: string; // Stored plain/temporary credential for portal access
   phone: string;
@@ -60,6 +68,7 @@ export interface JwtTokenPayload {
   username: string;
   email: string;
   role: SystemRole;
+  tenant_id?: string;
   linkedAgentId?: string;
   linkedCustomerId?: string;
   iat: number;

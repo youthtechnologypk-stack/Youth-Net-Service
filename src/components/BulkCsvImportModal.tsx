@@ -42,7 +42,8 @@ import {
 } from '../lib/resellerEngine';
 import { getStoredUser } from '../lib/auth';
 import { getPortalUrlForRole } from '../services/authUtils';
-import { sendWhatsAppCredentialsViaGateway } from '../lib/whatsappRouting';
+import { emitGlobalToast, sendWhatsAppCredentialsViaGateway } from '../lib/whatsappRouting';
+import { checkTenantSubscriberLimit } from '../lib/tenantContext';
 import { UserAccount } from '../types/auth';
 
 export interface BulkCsvImportModalProps {
@@ -332,12 +333,38 @@ export const BulkCsvImportModal: React.FC<BulkCsvImportModalProps> = ({
 
   const handleRunBulkImport = async () => {
     if (isImporting || counts.importable === 0) return;
+
+    const importableRows = parsedRows.filter((r) => r.validationStatus !== 'INVALID');
+
+    // Enforce SaaS Tenant Subscriber Plan Limit (max_subscribers) for net-new CLIENT rows
+    const { data: existingPortalRows } = await supabase
+      .from('portal_users')
+      .select('username')
+      .eq('role', 'CLIENT');
+    const existingSet = new Set(
+      (existingPortalRows || []).map((u: any) => String(u?.username || '').trim().toLowerCase())
+    );
+    const netNewCount = importableRows.filter(
+      (r) => !existingSet.has(String(r.pppoe_username || '').trim().toLowerCase())
+    ).length;
+
+    if (netNewCount > 0) {
+      const limitCheck = await checkTenantSubscriberLimit(netNewCount);
+      if (!limitCheck.allowed) {
+        const limitMsg =
+          limitCheck.error ||
+          `Bulk import blocked: importing ${netNewCount} new subscriber(s) exceeds your plan limit (${limitCheck.currentCount}/${limitCheck.maxSubscribers}). Contact Super Admin to upgrade.`;
+        setParseError(limitMsg);
+        emitGlobalToast(limitMsg, 'error');
+        return;
+      }
+    }
+
     cancelRequestedRef.current = false;
     setIsImporting(true);
     setImportCompleted(false);
     setExecutionResults([]);
-
-    const importableRows = parsedRows.filter((r) => r.validationStatus !== 'INVALID');
+    setParseError(null);
     const invalidResults: BulkImportExecutionResultRow[] = parsedRows
       .filter((r) => r.validationStatus === 'INVALID')
       .map((r) => ({

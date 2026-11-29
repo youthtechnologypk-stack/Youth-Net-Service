@@ -24,6 +24,7 @@ import {
   formatPaymentAccountsBulletList,
   openWhatsAppLink,
 } from '../lib/whatsappBilling';
+import { useTenant } from '../context/TenantContext';
 
 interface ReceiptModalProps {
   invoice: Invoice | null;
@@ -32,9 +33,12 @@ interface ReceiptModalProps {
 
 export const ReceiptModal: React.FC<ReceiptModalProps> = ({ invoice, onClose }) => {
   const { formatCurrency, currencySymbol } = useCurrency();
+  const { tenant } = useTenant();
   const [copied, setCopied] = useState(false);
   const [activeAccounts, setActiveAccounts] = useState<SupabasePaymentAccount[]>([]);
-  const [supportWhatsapp, setSupportWhatsapp] = useState<string>(DEFAULT_SUPPORT_WHATSAPP);
+  const [supportWhatsapp, setSupportWhatsapp] = useState<string>(
+    tenant.helpline_phone || DEFAULT_SUPPORT_WHATSAPP
+  );
 
   useEffect(() => {
     if (!invoice) return;
@@ -69,8 +73,12 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ invoice, onClose }) 
       ? `\n\n*Online Payment Accounts:*\n${formatPaymentAccountsBulletList(activeAccounts)}`
       : '';
 
+  const brandName = tenant.company_name || 'Youth Net Service';
+  const brandTagline = tenant.tagline || 'Carrier-Grade Ultra Fast Fiber Network';
+  const brandSupport = tenant.helpline_phone || supportWhatsapp || DEFAULT_SUPPORT_WHATSAPP;
+
   // WhatsApp shareable text
-  const shareText = `*YOUTH NET SERVICE - OFFICIAL DIGITAL RECEIPT*
+  const shareText = `*${brandName.toUpperCase()} - OFFICIAL DIGITAL RECEIPT*
 Receipt #: ${invoice.receiptNumber || `RCPT-${invoice.invoiceNumber}`}
 Invoice Ref: ${invoice.invoiceNumber}
 Customer: ${invoice.customerName}
@@ -95,8 +103,8 @@ Status: ${invoice.status.toUpperCase()}
 Collector: ${invoice.agentName || 'Authorized Field Staff'}
 Verification: ROS-7-${invoice.id.slice(-6)}${accountsBlock}
 
-For support or billing queries, WhatsApp *${supportWhatsapp}*.
-_Thank you for choosing Youth Net Service NOC!_`;
+For support or billing queries, WhatsApp *${brandSupport}*.
+_Thank you for choosing ${brandName}!_`;
 
   const handleShareWhatsApp = () => {
     openWhatsAppLink(invoice.customerPhone, shareText);
@@ -120,16 +128,29 @@ _Thank you for choosing Youth Net Service NOC!_`;
             <X className="w-4 h-4" />
           </button>
 
-          <div className="flex items-center gap-2 mb-1">
-            <ShieldCheck className="w-5 h-5 text-emerald-400" />
-            <span className="font-mono text-xs uppercase tracking-wider text-emerald-400 font-bold">
-              Official Digital Cash Receipt &amp; Breakdown
-            </span>
+          <div className="flex items-center gap-3">
+            {tenant.logo_url && (
+              <img
+                src={tenant.logo_url}
+                alt={brandName}
+                className="w-11 h-11 rounded-xl object-cover border border-slate-700 bg-white shrink-0"
+              />
+            )}
+            <div>
+              <div className="flex items-center gap-2 mb-1">
+                <ShieldCheck className="w-4 h-4 text-emerald-400" />
+                <span className="font-mono text-[11px] uppercase tracking-wider text-emerald-400 font-bold">
+                  Official Digital Cash Receipt &amp; Breakdown
+                </span>
+              </div>
+              <h3 className="text-xl font-black text-white uppercase tracking-wider">
+                {brandName}
+              </h3>
+              <p className="text-xs text-slate-400">
+                {brandTagline} &bull; Helpline: {brandSupport}
+              </p>
+            </div>
           </div>
-          <h3 className="text-xl font-black text-white uppercase tracking-wider">
-            Youth Net Service
-          </h3>
-          <p className="text-xs text-slate-400">Carrier-Grade Ultra Fast Fiber Network &bull; Markaz Islamabad</p>
         </div>
 
         {/* Receipt Details Body */}

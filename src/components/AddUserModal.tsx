@@ -103,9 +103,7 @@ export const AddUserModal: React.FC<AddUserModalProps> = ({ isOpen, onClose, onS
   } = useISP();
   const { provisionSubscriber } = useSubscribers();
 
-  const [freshTariffMap, setFreshTariffMap] = useState<Record<string, number>>(() =>
-    getCachedPackageTariffs()
-  );
+  const [freshTariffMap, setFreshTariffMap] = useState<Record<string, number>>({});
 
   useEffect(() => {
     if (!isOpen) return;
@@ -123,8 +121,8 @@ export const AddUserModal: React.FC<AddUserModalProps> = ({ isOpen, onClose, onS
   }, [isOpen]);
 
   const effectiveTariffMap = React.useMemo(
-    () => ({ ...freshTariffMap, ...(profilePriceMap || {}) }),
-    [freshTariffMap, profilePriceMap]
+    () => ({ ...(profilePriceMap || {}), ...freshTariffMap }),
+    [profilePriceMap, freshTariffMap]
   );
 
   const [routerId, setRouterId] = useState(selectedRouterId || (routers[0]?.id || ''));

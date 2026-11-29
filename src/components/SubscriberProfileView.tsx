@@ -260,9 +260,7 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
   const [isPurgingOldLogs, setIsPurgingOldLogs] = useState<boolean>(false);
   const [isPushingToMikrotik, setIsPushingToMikrotik] = useState<boolean>(false);
   const [liveMkProfiles, setLiveMkProfiles] = useState<Array<{ name: string; rateLimit?: string }>>([]);
-  const [freshTariffMap, setFreshTariffMap] = useState<Record<string, number>>(() =>
-    getCachedPackageTariffs()
-  );
+  const [freshTariffMap, setFreshTariffMap] = useState<Record<string, number>>({});
   const [isManualRecharging, setIsManualRecharging] = useState<boolean>(false);
   const [isManualRechargeModalOpen, setIsManualRechargeModalOpen] = useState<boolean>(false);
   const [manualRechargeCustomDate, setManualRechargeCustomDate] = useState<string>('');
@@ -491,7 +489,7 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
           userData.package_name ||
           userData.package_speed ||
           '';
-        const mergedTariffs = { ...freshTariffMap, ...(profilePriceMap || {}) };
+        const mergedTariffs = { ...(profilePriceMap || {}), ...freshTariffMap };
         const initialMonthlyFee =
           userData.monthly_fee !== undefined &&
           userData.monthly_fee !== null &&
@@ -3775,8 +3773,8 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
                   </label>
                   {(() => {
                     const effectiveTariffMap = {
-                      ...freshTariffMap,
                       ...(profilePriceMap || {}),
+                      ...freshTariffMap,
                     };
                     const mkSrc =
                       liveMkProfiles.length > 0

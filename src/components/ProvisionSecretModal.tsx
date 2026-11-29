@@ -39,7 +39,8 @@ import {
   WalletGatePreviewResult,
 } from '../lib/resellerEngine';
 import { ResellerWalletGatePreview } from './ResellerWalletGatePreview';
-import { triggerAutoWhatsAppNotification } from '../lib/whatsappRouting';
+import { emitGlobalToast, triggerAutoWhatsAppNotification } from '../lib/whatsappRouting';
+import { checkTenantSubscriberLimit } from '../lib/tenantContext';
 
 interface ProvisionSecretModalProps {
   isOpen: boolean;
@@ -115,9 +116,7 @@ export const ProvisionSecretModal: React.FC<ProvisionSecretModalProps> = ({ isOp
     return [];
   }, [liveMkProfiles, dynamicPppProfiles, contextProfiles, storedProfiles]);
 
-  const [freshTariffMap, setFreshTariffMap] = useState<Record<string, number>>(() =>
-    getCachedPackageTariffs()
-  );
+  const [freshTariffMap, setFreshTariffMap] = useState<Record<string, number>>({});
 
   useEffect(() => {
     if (!isOpen) return;
@@ -135,8 +134,8 @@ export const ProvisionSecretModal: React.FC<ProvisionSecretModalProps> = ({ isOp
   }, [isOpen]);
 
   const effectiveTariffMap = useMemo(
-    () => ({ ...freshTariffMap, ...(profilePriceMap || {}) }),
-    [freshTariffMap, profilePriceMap]
+    () => ({ ...(profilePriceMap || {}), ...freshTariffMap }),
+    [profilePriceMap, freshTariffMap]
   );
 
   const planOptions = useMemo(
@@ -358,6 +357,18 @@ export const ProvisionSecretModal: React.FC<ProvisionSecretModalProps> = ({ isOp
 
     setIsSubmitting(true);
     setWalletError(null);
+
+    // Enforce SaaS Tenant Subscriber Plan Limit (max_subscribers)
+    const limitCheck = await checkTenantSubscriberLimit(1);
+    if (!limitCheck.allowed) {
+      const limitMsg =
+        limitCheck.error ||
+        `Subscriber plan limit reached (${limitCheck.currentCount}/${limitCheck.maxSubscribers}). Contact Super Admin to upgrade your SaaS plan.`;
+      setWalletError(limitMsg);
+      emitGlobalToast(limitMsg, 'error');
+      setIsSubmitting(false);
+      return;
+    }
 
     // New subscribers start on the Expiry Pool (PENDING_RECHARGE) by default.
     // Reseller wallet deduction runs atomically when an invoice is marked PAID or Manual Recharge is executed.

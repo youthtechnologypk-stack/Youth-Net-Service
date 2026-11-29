@@ -35,6 +35,8 @@ import { useCurrency } from '../context/CurrencyContext';
 import { isOriginalAdminSession } from '../lib/auth';
 import { ThemeToggle } from './ThemeToggle';
 import { StaffPermissions, resolveStaffPermissions } from '../lib/staffPermissions';
+import { useTenant } from '../context/TenantContext';
+import { isSuperAdminUser } from '../lib/tenantContext';
 
 export interface SidebarProps {
   isOpen: boolean;
@@ -72,6 +74,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
     canAccessGisMap !== undefined ? canAccessGisMap : perms.gis_map !== 'none';
   const { complaints, customers, onus, activeSessions, outages } = useISP();
   const { currencySymbol } = useCurrency();
+  const { tenant } = useTenant();
+  const canSeeSuperAdminConsole = isSuperAdminUser(currentUser) || currentRole === 'SUPER_ADMIN';
 
   // Strict Production Role Guard: Internal NOC Sidebar is never rendered for Client accounts
   if (currentRole === 'CLIENT' || currentUser?.role === 'CLIENT') {
@@ -85,6 +89,19 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
   // Full item dictionary
   const allMenuItems = [
+    ...(canSeeSuperAdminConsole
+      ? [
+          {
+            id: 'saas_tenants' as ActiveTab,
+            label: 'SaaS Tenants (Super Admin)',
+            subtitle: 'ISP Onboarding, Quotas & Billing',
+            icon: Building2,
+            badge: 'SaaS',
+            badgeColor: 'bg-indigo-950 text-indigo-300 border-indigo-800',
+            roles: ['SUPER_ADMIN', 'ADMIN'],
+          },
+        ]
+      : []),
     {
       id: 'noc' as ActiveTab,
       label: 'Dashboard / Overview',
@@ -289,8 +306,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
   ];
 
   // Filter menu strictly by role + granular RBAC feature switches
+  const effectiveMenuRole = currentRole === 'SUPER_ADMIN' ? 'ADMIN' : currentRole;
   const menuItems = allMenuItems.filter((item) => {
-    if (!item.roles.includes(currentRole)) return false;
+    if (!item.roles.includes(effectiveMenuRole) && !item.roles.includes(currentRole)) return false;
     if (item.id === 'fiber_gis' && !effectiveCanAccessGisMap) return false;
     if (item.id === 'mikrotik' && !perms.mikrotik_panel) return false;
     if (item.id === 'olt' && !perms.olt_panel) return false;
@@ -321,21 +339,28 @@ export const Sidebar: React.FC<SidebarProps> = ({
         }`}
         aria-label="Main Navigation Drawer"
       >
-        {/* Top Header with Carrier Branding & Close Button */}
+        {/* Top Header with Dynamic White-Label Branding & Close Button */}
         <div className="p-4 border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 flex items-center justify-between">
-          <div className="flex items-center gap-2.5">
-            <div className="w-8 h-8 rounded-xl bg-gradient-to-tr from-cyan-600 via-blue-600 to-indigo-600 flex items-center justify-center text-white shadow-md shadow-cyan-500/25">
-              <Wifi className="w-4 h-4" />
-            </div>
-            <div>
-              <div className="flex items-center gap-1.5">
-                <h1 className="font-black text-sm text-slate-900 dark:text-white tracking-tight">YOUTH NET</h1>
-                <span className="text-[9px] px-1.5 py-0.2 rounded bg-cyan-50 dark:bg-cyan-950 text-cyan-700 dark:text-cyan-300 border border-cyan-200 dark:border-cyan-800 font-mono font-bold">
-                  FIBER
-                </span>
+          <div className="flex items-center gap-2.5 min-w-0">
+            {tenant.logo_url ? (
+              <img
+                src={tenant.logo_url}
+                alt={tenant.company_name}
+                className="w-8 h-8 rounded-xl object-cover border border-slate-200 dark:border-slate-700 bg-white shrink-0"
+              />
+            ) : (
+              <div className="w-8 h-8 rounded-xl bg-gradient-to-tr from-cyan-600 via-blue-600 to-indigo-600 flex items-center justify-center text-white shadow-md shadow-cyan-500/25 shrink-0">
+                <Wifi className="w-4 h-4" />
               </div>
-              <p className="text-[10px] text-slate-500 dark:text-slate-400 font-mono uppercase tracking-wider">
-                Carrier NOC v4.2
+            )}
+            <div className="min-w-0">
+              <div className="flex items-center gap-1.5">
+                <h1 className="font-black text-sm text-slate-900 dark:text-white tracking-tight uppercase truncate">
+                  {tenant.company_name}
+                </h1>
+              </div>
+              <p className="text-[10px] text-slate-500 dark:text-slate-400 font-mono uppercase tracking-wider truncate">
+                @{tenant.id} &bull; {tenant.plan_name}
               </p>
             </div>
           </div>

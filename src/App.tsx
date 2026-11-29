@@ -4,8 +4,11 @@ import { CurrencyProvider } from './context/CurrencyContext';
 import { AuthProvider } from './context/AuthContext';
 import { ISPProvider, useISP } from './context/ISPContext';
 import { PermissionProvider } from './context/PermissionContext';
+import { TenantProvider, useTenant } from './context/TenantContext';
 import { Sidebar } from './components/Sidebar';
 import { Header, ActiveTab } from './components/Header';
+import { SuperAdminConsole } from './components/SuperAdminConsole';
+import { SubscriptionLockScreen } from './components/SubscriptionLockScreen';
 import { NocCommandCenter } from './components/NocCommandCenter';
 import { CapacityPlannerView } from './components/CapacityPlannerView';
 import { MikrotikStudio } from './components/MikrotikStudio';
@@ -73,7 +76,7 @@ import {
 } from './lib/resellerEngine';
 import { supabase } from './services/supabaseClient';
 import { GLOBAL_TOAST_EVENT } from './lib/whatsappRouting';
-import { Radio, ShieldCheck, Database, ShieldAlert, ArrowLeft, WifiOff, RefreshCw, CheckCircle2, AlertTriangle, X } from 'lucide-react';
+import { Radio, ShieldCheck, Database, ShieldAlert, ArrowLeft, WifiOff, RefreshCw, CheckCircle2, AlertTriangle, X, Building2 } from 'lucide-react';
 import {
   QueuedApiRequest,
   SyncQueueProgress,
@@ -106,6 +109,8 @@ import { offlineSyncManager } from './services/OfflineSyncManager';
 
 function getLandingTabForRole(role: SystemRole): ActiveTab {
   switch (role) {
+    case 'SUPER_ADMIN':
+      return 'saas_tenants';
     case 'ADMIN':
       return 'noc';
     case 'MANAGER':
@@ -123,15 +128,33 @@ function getLandingTabForRole(role: SystemRole): ActiveTab {
   }
 }
 
-function ISPAppContent() {
-  const [currentUser, setCurrentUser] = useState<UserAccount | null>(() => getStoredUser());
+interface ISPAppContentProps {
+  currentUser: UserAccount | null;
+  setCurrentUser: React.Dispatch<React.SetStateAction<UserAccount | null>>;
+}
+
+function ISPAppContent({ currentUser, setCurrentUser }: ISPAppContentProps) {
+  const {
+    tenant,
+    isLoadingTenant,
+    isImpersonating,
+    subscriptionGate,
+    refreshTenant,
+    exitImpersonation,
+  } = useTenant();
   const [currentRole, setCurrentRole] = useState<SystemRole>(() => {
-    const user = getStoredUser();
+    const user = currentUser || getStoredUser();
     return user?.role || 'ADMIN';
   });
 
+  useEffect(() => {
+    if (currentUser?.role && currentUser.role !== currentRole) {
+      setCurrentRole(currentUser.role);
+    }
+  }, [currentUser?.role]);
+
   const [activeTab, setActiveTab] = useState<ActiveTab>(() => {
-    const user = getStoredUser();
+    const user = currentUser || getStoredUser();
     if (!user) return 'noc';
     const pathTab = typeof window !== 'undefined' ? getTabFromPath(window.location.pathname) : null;
     if (user.role === 'AGENT') {
@@ -185,7 +208,12 @@ function ISPAppContent() {
 
   // Live-sync logged-in user's full RBAC permissions JSONB & GIS access from Supabase portal_users + realtime
   useEffect(() => {
-    if (!currentUser || currentUser.role === 'ADMIN' || currentUser.role === 'CLIENT') {
+    if (
+      !currentUser ||
+      currentUser.role === 'ADMIN' ||
+      currentUser.role === 'SUPER_ADMIN' ||
+      currentUser.role === 'CLIENT'
+    ) {
       return;
     }
 
@@ -717,9 +745,23 @@ function ISPAppContent() {
     setSelectedReceiptInvoice({ ...invoice, receiptNumber: receiptNum });
   };
 
-  // If unauthenticated, display sleek Login Page
+  // If unauthenticated, display sleek White-Label Login Page
   if (!currentUser) {
     return <LoginPage onLoginSuccess={handleLoginSuccess} />;
+  }
+
+  // Commercial SaaS Subscription Gate (Locks SUSPENDED or EXPIRED ISP tenants; never locks SUPER_ADMIN)
+  if (subscriptionGate.isLocked) {
+    return (
+      <SubscriptionLockScreen
+        tenant={tenant}
+        gate={subscriptionGate}
+        currentUser={currentUser}
+        onRefresh={() => void refreshTenant()}
+        onLogout={() => void handleLogout()}
+        isRefreshing={isLoadingTenant}
+      />
+    );
   }
 
   // Route permission validation + complete granular per-user RBAC enforcement
@@ -831,8 +873,34 @@ function ISPAppContent() {
           }
         />
 
+        {/* Super Admin Impersonation Banner */}
+        {isImpersonating && (
+          <div className="bg-gradient-to-r from-indigo-950 via-indigo-900 to-cyan-950 border-b border-indigo-500/40 text-white text-xs px-4 py-2 font-mono flex flex-wrap items-center justify-between gap-2 shrink-0 shadow-md">
+            <div className="flex items-center gap-2 min-w-0">
+              <Building2 className="w-4 h-4 text-cyan-300 shrink-0" />
+              <span className="truncate">
+                Super Admin Impersonation Active: Viewing ISP Workspace{' '}
+                <strong className="text-cyan-200">{tenant.company_name}</strong>{' '}
+                <span className="text-indigo-200">(@{tenant.id})</span>
+              </span>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  exitImpersonation();
+                  setActiveTab('saas_tenants');
+                }}
+                className="px-3 py-1 rounded-lg bg-white text-indigo-950 hover:bg-cyan-50 font-bold text-[11px] cursor-pointer transition shadow-sm"
+              >
+                Exit Impersonation &rarr; Super Admin
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* RBAC Role Indicator Banner (Strictly hidden for logged-in CLIENT, AGENT, and MANAGER) */}
-        {currentRole !== 'ADMIN' && isOriginalAdmin && currentUser.role === 'ADMIN' && (
+        {currentRole !== 'ADMIN' && currentRole !== 'SUPER_ADMIN' && isOriginalAdmin && (currentUser.role === 'ADMIN' || currentUser.role === 'SUPER_ADMIN') && (
           <div className="bg-white dark:bg-slate-900 border-b border-indigo-200 dark:border-indigo-900/60 text-slate-700 dark:text-slate-300 text-xs px-4 py-2 font-mono flex items-center justify-between shrink-0">
             <div className="flex items-center gap-2">
               <ShieldAlert className="w-4 h-4 text-sky-600 dark:text-cyan-400 shrink-0" />
@@ -999,6 +1067,13 @@ function ISPAppContent() {
               />
             ) : (
               <>
+                {/* 0. Super Admin SaaS Tenants Master Console */}
+                {activeTab === 'saas_tenants' && (
+                  <SuperAdminConsole
+                    onImpersonatedWorkspace={() => setActiveTab('noc')}
+                  />
+                )}
+
                 {/* 1. Admin NOC Command Center */}
                 {activeTab === 'noc' && (
                   <NocCommandCenter
@@ -1232,13 +1307,13 @@ function ISPAppContent() {
           </div>
         </main>
 
-        {/* Compact Footer Strip */}
+        {/* Compact White-Label Footer Strip */}
         <footer className="border-t border-slate-200 dark:border-slate-800/80 bg-white/95 dark:bg-[#0B111E]/90 py-2.5 px-4 sm:px-6 text-[11px] text-slate-500 dark:text-slate-400 shrink-0 transition-colors duration-200">
           <div className="max-w-7xl mx-auto flex flex-col sm:flex-row items-center justify-between gap-2 font-mono">
             {isClient ? (
               <>
                 <div className="flex items-center gap-2">
-                  <span className="font-bold text-slate-800 dark:text-slate-200">Youth Net</span>
+                  <span className="font-bold text-slate-800 dark:text-slate-200">{tenant.company_name}</span>
                   <span>&bull; Subscriber Self-Care Portal</span>
                 </div>
                 <div className="flex items-center gap-3">
@@ -1246,24 +1321,26 @@ function ISPAppContent() {
                     <ShieldCheck className="w-3.5 h-3.5" /> 256-bit TLS Encrypted
                   </span>
                   <span>&bull;</span>
-                  <span className="text-slate-500 dark:text-slate-400">24/7 Helpline: +92 51 111-968-846</span>
+                  <span className="text-slate-500 dark:text-slate-400">
+                    24/7 Helpline: {tenant.helpline_phone || '+92 51 111-968-846'}
+                  </span>
                 </div>
               </>
             ) : (
               <>
                 <div className="flex items-center gap-2">
                   <Radio className="w-3.5 h-3.5 text-cyan-600 dark:text-cyan-400" />
-                  <span className="text-slate-800 dark:text-slate-200 font-bold">Youth Net Carrier NOC v4.2</span>
-                  <span>&bull; RBAC Tier [{currentRole}] Active</span>
+                  <span className="text-slate-800 dark:text-slate-200 font-bold">{tenant.company_name}</span>
+                  <span>&bull; Tenant [@{tenant.id}] &bull; RBAC [{currentRole}]</span>
                 </div>
 
                 <div className="flex items-center gap-3">
                   <span className="flex items-center gap-1 text-emerald-600 dark:text-emerald-400">
-                    <ShieldCheck className="w-3 h-3" /> Secure Auth Active
+                    <ShieldCheck className="w-3 h-3" /> Multi-Tenant Guard Active
                   </span>
                   <span>&bull;</span>
                   <span className="flex items-center gap-1 text-cyan-600 dark:text-cyan-400">
-                    <Database className="w-3 h-3" /> PostgreSQL 16 `users` Table
+                    <Database className="w-3 h-3" /> Helpline: {tenant.helpline_phone || '+92 51 111-968-846'}
                   </span>
                 </div>
               </>
@@ -1352,17 +1429,36 @@ function ISPAppContent() {
   );
 }
 
+function TenantScopedWorkspace({
+  currentUser,
+  setCurrentUser,
+}: ISPAppContentProps) {
+  const { activeTenantId } = useTenant();
+  return (
+    <ISPProvider key={activeTenantId}>
+      <PermissionProvider>
+        <ISPAppContent currentUser={currentUser} setCurrentUser={setCurrentUser} />
+      </PermissionProvider>
+    </ISPProvider>
+  );
+}
+
+function MultiTenantAppRoot() {
+  const [currentUser, setCurrentUser] = useState<UserAccount | null>(() => getStoredUser());
+  return (
+    <TenantProvider currentUser={currentUser}>
+      <TenantScopedWorkspace currentUser={currentUser} setCurrentUser={setCurrentUser} />
+    </TenantProvider>
+  );
+}
+
 export default function App() {
   return (
     <ErrorBoundary>
       <ThemeProvider>
         <CurrencyProvider>
           <AuthProvider>
-            <ISPProvider>
-              <PermissionProvider>
-                <ISPAppContent />
-              </PermissionProvider>
-            </ISPProvider>
+            <MultiTenantAppRoot />
           </AuthProvider>
         </CurrencyProvider>
       </ThemeProvider>

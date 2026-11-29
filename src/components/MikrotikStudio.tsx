@@ -31,6 +31,7 @@ import {
   Calendar,
   Clock,
   Hourglass,
+  Loader2,
 } from 'lucide-react';
 import { useISP } from '../context/ISPContext';
 import { useCurrency } from '../context/CurrencyContext';
@@ -66,6 +67,11 @@ import {
   StaffPermissions,
   resolveStaffPermissions,
 } from '../lib/staffPermissions';
+import {
+  loadPackageTariffsFromSupabase,
+  lookupPackageTariffPrice,
+} from '../lib/packageTariffs';
+import { emitGlobalToast } from '../lib/whatsappRouting';
 
 interface MikrotikStudioProps {
   onOpenProvisionModal: () => void;
@@ -125,6 +131,8 @@ export const MikrotikStudio: React.FC<MikrotikStudioProps> = ({
   // Profile Price Quick Edit State
   const [priceEditTarget, setPriceEditTarget] = useState<{ profileName: string; currentPrice: number } | null>(null);
   const [newPriceValue, setNewPriceValue] = useState<number>(2500);
+  const [isSavingPrice, setIsSavingPrice] = useState(false);
+  const [priceEditError, setPriceEditError] = useState<string | null>(null);
 
   // User Deletion state
   const [userToDelete, setUserToDelete] = useState<{ username: string; name: string } | null>(null);
@@ -169,9 +177,16 @@ export const MikrotikStudio: React.FC<MikrotikStudioProps> = ({
 
   useEffect(() => {
     if (!syncToast) return;
-    const timer = setTimeout(() => setSyncToast(null), 4500);
+    const timer = setTimeout(() => setSyncToast(null), 5000);
     return () => clearTimeout(timer);
   }, [syncToast]);
+
+  // Refresh saved profile rates from Supabase `package_tariffs` whenever PPPoE Profiles tab opens
+  useEffect(() => {
+    if (activeSubTab === 'profiles') {
+      void loadPackageTariffsFromSupabase();
+    }
+  }, [activeSubTab]);
 
   // Listen for programmatic router auth errors to display custom toast instead of native browser popup
   useEffect(() => {
@@ -1098,7 +1113,10 @@ export const MikrotikStudio: React.FC<MikrotikStudioProps> = ({
                     const remoteAddr = prof['remote-address'] || '-';
                     const onlyOne = prof['only-one'] ? String(prof['only-one']) : 'default';
                     const isDefault = prof.name === 'default' || prof.name === 'default-encryption';
-                    const currentProfPrice = profilePriceMap[prof.name] || 2500;
+                    const currentProfPrice = lookupPackageTariffPrice(
+                      prof.name,
+                      profilePriceMap
+                    ).pricePkr;
 
                     return (
                       <tr key={prof['.id'] || prof.name} className="hover:bg-slate-800/60 transition">
@@ -1140,6 +1158,7 @@ export const MikrotikStudio: React.FC<MikrotikStudioProps> = ({
                           <div className="flex items-center justify-end gap-1.5">
                             <button
                               onClick={() => {
+                                setPriceEditError(null);
                                 setPriceEditTarget({ profileName: prof.name, currentPrice: currentProfPrice });
                                 setNewPriceValue(currentProfPrice);
                               }}
@@ -1219,7 +1238,10 @@ export const MikrotikStudio: React.FC<MikrotikStudioProps> = ({
 
                       <div className="text-right shrink-0">
                         <div className="text-lg font-bold text-emerald-400 font-mono">
-                          {formatCurrency(pkg.priceMonthly)}
+                          {formatCurrency(
+                            lookupPackageTariffPrice(pkg.mikrotikProfile, profilePriceMap).pricePkr ||
+                              pkg.priceMonthly
+                          )}
                         </div>
                         <span className="text-[10px] text-slate-500">/ month</span>
                       </div>
@@ -1300,7 +1322,10 @@ export const MikrotikStudio: React.FC<MikrotikStudioProps> = ({
 
                       <button
                         onClick={() => {
-                          const cur = profilePriceMap[pkg.mikrotikProfile] || pkg.priceMonthly;
+                          const cur =
+                            lookupPackageTariffPrice(pkg.mikrotikProfile, profilePriceMap).pricePkr ||
+                            pkg.priceMonthly;
+                          setPriceEditError(null);
                           setPriceEditTarget({ profileName: pkg.mikrotikProfile, currentPrice: cur });
                           setNewPriceValue(cur);
                         }}
@@ -1463,27 +1488,66 @@ export const MikrotikStudio: React.FC<MikrotikStudioProps> = ({
               </div>
             </div>
 
+            {priceEditError && (
+              <div className="p-2.5 rounded-lg bg-rose-950/80 border border-rose-700 text-rose-200 text-xs flex items-start gap-2">
+                <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+                <span>{priceEditError}</span>
+              </div>
+            )}
+
             <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-800">
               <button
                 type="button"
-                onClick={() => setPriceEditTarget(null)}
-                className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-medium cursor-pointer"
+                disabled={isSavingPrice}
+                onClick={() => {
+                  setPriceEditError(null);
+                  setPriceEditTarget(null);
+                }}
+                className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-medium cursor-pointer disabled:opacity-50"
               >
                 Cancel
               </button>
               <button
                 type="button"
-                onClick={() => {
-                  updatePackagePrice(priceEditTarget.profileName, newPriceValue);
-                  setSyncToast({
-                    type: 'success',
-                    message: `Profile "${priceEditTarget.profileName}" updated to ${formatCurrency(newPriceValue)}/month.`,
-                  });
-                  setPriceEditTarget(null);
+                disabled={isSavingPrice}
+                onClick={async () => {
+                  if (!priceEditTarget) return;
+                  const cleanRate = Math.round(Number(newPriceValue) || 0);
+                  if (cleanRate <= 0) {
+                    const errMsg = 'Please enter a valid positive monthly rate (Rs.).';
+                    setPriceEditError(errMsg);
+                    setSyncToast({ type: 'error', message: errMsg });
+                    emitGlobalToast(errMsg, 'error');
+                    return;
+                  }
+                  setIsSavingPrice(true);
+                  setPriceEditError(null);
+                  try {
+                    const res = await updatePackagePrice(priceEditTarget.profileName, cleanRate);
+                    if (!res.ok) {
+                      const errMsg = `Failed to save rate for ${priceEditTarget.profileName}: ${res.error || 'Supabase error'}`;
+                      setPriceEditError(errMsg);
+                      setSyncToast({ type: 'error', message: errMsg });
+                      emitGlobalToast(errMsg, 'error');
+                      return;
+                    }
+                    const okMsg = `Rate for ${priceEditTarget.profileName} saved to database (Rs. ${cleanRate.toLocaleString()}/mo).`;
+                    setSyncToast({ type: 'success', message: okMsg });
+                    emitGlobalToast(okMsg, 'success');
+                    setPriceEditTarget(null);
+                  } catch (err: any) {
+                    const errMsg = `Failed to save rate for ${priceEditTarget.profileName}: ${err?.message || 'Unexpected error'}`;
+                    setPriceEditError(errMsg);
+                    setSyncToast({ type: 'error', message: errMsg });
+                    emitGlobalToast(errMsg, 'error');
+                  } finally {
+                    setIsSavingPrice(false);
+                  }
                 }}
-                className="px-4 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-bold transition cursor-pointer shadow-sm"
+                className="px-4 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-bold transition cursor-pointer shadow-sm inline-flex items-center gap-1.5 disabled:opacity-60"
               >
-                Save Price
+                {isSavingPrice && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                <span>{isSavingPrice ? 'Saving...' : 'Save Price'}</span>
               </button>
             </div>
           </div>

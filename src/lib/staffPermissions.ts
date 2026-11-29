@@ -263,7 +263,7 @@ export function isStaffRoleEligibleForPermissions(role?: string | null): boolean
 
 export function getDefaultPermissionsForRole(role?: string | null): StaffPermissions {
   const r = String(role || '').trim().toUpperCase();
-  if (r === 'ADMIN') return { ...ADMIN_FULL_PERMISSIONS };
+  if (r === 'ADMIN' || r === 'SUPER_ADMIN') return { ...ADMIN_FULL_PERMISSIONS };
   if (r === 'CLIENT') return { ...CLIENT_NO_PERMISSIONS };
   if (r === 'DEALER') {
     return {
@@ -319,7 +319,7 @@ export function hasExplicitAdminGracePermission(
   if (!user) return false;
   const role = String(user.role || '').trim().toUpperCase();
   const tier = String(user.tier_level || '').trim().toUpperCase();
-  if (role === 'ADMIN' || tier === 'ADMIN' || tier === 'MASTER_ISP') return true;
+  if (role === 'ADMIN' || role === 'SUPER_ADMIN' || tier === 'ADMIN' || tier === 'MASTER_ISP') return true;
 
   const isResellerOrResellerStaff =
     role === 'DEALER' ||
@@ -507,7 +507,7 @@ export function resolveStaffPermissions(
   effectiveRole?: string | null
 ): StaffPermissions {
   const role = String(effectiveRole || user?.role || '').trim().toUpperCase();
-  if (role === 'ADMIN') return { ...ADMIN_FULL_PERMISSIONS };
+  if (role === 'ADMIN' || role === 'SUPER_ADMIN') return { ...ADMIN_FULL_PERMISSIONS };
   if (role === 'CLIENT' || !role) return { ...CLIENT_NO_PERMISSIONS };
 
   const dbPerms =
