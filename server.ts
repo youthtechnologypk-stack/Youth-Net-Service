@@ -79,6 +79,7 @@ import {
   unscopedSupabase as defaultUnscopedSupabaseClient,
 } from './src/services/supabaseClient.ts';
 import { registerTenantUsersApi } from './src/server/tenantUsersApi.ts';
+import { registerOltBridgeApi } from './src/server/oltBridgeApi.ts';
 import {
   evaluateStrictPrepaidWalletGate,
   formatInsufficientWalletError,
@@ -110,7 +111,7 @@ const app = express();
 // Environment constraint: Must listen on port 3000 to prevent EADDRINUSE collisions with reverse proxy on 8080
 const PORT = 3000;
 
-app.use(express.json());
+app.use(express.json({ limit: '5mb' }));
 app.use(express.urlencoded({ extended: false }));
 
 // Open CORS & OPTIONS preflight support for /api/* routes
@@ -151,6 +152,9 @@ registerTenantUsersApi(app, serverSupabase, {
   getLocalUserByUsername: getUserByUsernameFromDb,
   hashLegacyPassword: hashPassword,
 });
+
+// Register Universal Zero-Reboot OLT Bridge Cloud Receiver & Pairing APIs
+registerOltBridgeApi(app, serverSupabase);
 
 /**
  * Authoritatively resolves the caller's multi-tier Dealer / Sub-Dealer isolation scope

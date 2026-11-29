@@ -29,6 +29,7 @@ import { getSignalColorClass } from '../services/oltUtils';
 import { AddEditOltModal } from './AddEditOltModal';
 import { OltFleetManagerModal } from './OltFleetManagerModal';
 import { openWhatsAppLink } from '../lib/whatsappBilling';
+import { OltBridgePanel } from './OltBridgePanel';
 
 export const VsolOltStudio: React.FC = () => {
   const {
@@ -137,6 +138,9 @@ export const VsolOltStudio: React.FC = () => {
 
   return (
     <div className="space-y-6 text-xs font-sans">
+      {/* Windows Zero-Reboot OLT Bridge Setup Bar & Live Multi-OLT Sync */}
+      <OltBridgePanel />
+
       {/* Top Header & VSOL OLT Hardware Overview */}
       <div className="bg-slate-900 border border-slate-800 rounded-xl p-5 shadow-lg space-y-4">
         <div className="flex flex-col md:flex-row items-start md:items-center justify-between gap-4">

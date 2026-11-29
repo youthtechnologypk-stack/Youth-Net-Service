@@ -1699,7 +1699,7 @@ app.use((req, res, next) => {
   }
   return next();
 });
-app.use(express.json({ limit: '2mb' }));
+app.use(express.json({ limit: '5mb' }));
 
 // Strict Multi-Tenant Guard Middleware: validates x-tenant-id & verified Bearer JWT tenant claim
 function tenantGuardMiddleware(req, res, next) {
@@ -2761,6 +2761,825 @@ app.post('/api/sessions/purge-old-logs', async (req, res) => {
   }
 });
 
+// ============================================================================
+// UNIVERSAL ZERO-REBOOT OLT BRIDGE CLOUD RECEIVER & PAIRING CODE MANAGER
+// ============================================================================
+
+const OLT_PAIRING_CODE_REGEX = /^[A-Z0-9]{2,6}-[A-Z0-9]{4,8}$/;
+const OLT_MAX_OLTS_PER_SYNC = 32;
+const OLT_MAX_ONUS_PER_OLT = 4096;
+
+function buildOltTenantPairingPrefix(companyName, tenantId) {
+  const words = String(companyName || '')
+    .replace(/[^a-zA-Z0-9\s]/g, ' ')
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+  if (words.length >= 2) {
+    const initials = words
+      .slice(0, 3)
+      .map((w) => w[0])
+      .join('')
+      .toUpperCase();
+    if (initials.length >= 2) return initials;
+  }
+  const fallback = String(tenantId || companyName || 'YNS')
+    .replace(/[^a-zA-Z0-9]/g, '')
+    .toUpperCase()
+    .slice(0, 3);
+  return fallback.length >= 2 ? fallback : 'YNS';
+}
+
+function generateOltBridgePairingCode(prefix = 'YNS') {
+  const cleanPrefix =
+    String(prefix || 'YNS')
+      .replace(/[^A-Z0-9]/gi, '')
+      .toUpperCase()
+      .slice(0, 4) || 'YNS';
+  const digits = String(crypto.randomInt(100000, 1000000));
+  return `${cleanPrefix}-${digits}`;
+}
+
+function sanitizeOltPairingCode(raw) {
+  const clean = String(raw || '').trim().toUpperCase();
+  if (!clean || !OLT_PAIRING_CODE_REGEX.test(clean)) return null;
+  return clean;
+}
+
+function oltTimingSafeEqual(a, b) {
+  const bufA = Buffer.from(String(a || ''));
+  const bufB = Buffer.from(String(b || ''));
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function extractOltLast10Digits(raw) {
+  const digits = String(raw || '').replace(/[^\d]/g, '');
+  if (digits.length < 10) return '';
+  return digits.slice(-10);
+}
+
+function normalizeOltOnuStatus(rawStatus, rxPowerDbm) {
+  const s = String(rawStatus || '').trim().toLowerCase();
+  if (
+    s === 'online' ||
+    s === 'up' ||
+    s === 'working' ||
+    s === 'active' ||
+    s === 'registered' ||
+    s === '1'
+  ) {
+    if (typeof rxPowerDbm === 'number' && Number.isFinite(rxPowerDbm) && rxPowerDbm <= -40) {
+      return 'OFFLINE_LOS';
+    }
+    return 'ONLINE';
+  }
+  if (
+    s.includes('los') ||
+    s.includes('off') ||
+    s.includes('down') ||
+    s.includes('dying') ||
+    s.includes('fail') ||
+    s === '0'
+  ) {
+    return 'OFFLINE_LOS';
+  }
+  return typeof rxPowerDbm === 'number' && Number.isFinite(rxPowerDbm) && rxPowerDbm > -38
+    ? 'ONLINE'
+    : 'OFFLINE_LOS';
+}
+
+function formatOltPortLabel(oltName, ponPort, onuId) {
+  const cleanOlt = String(oltName || 'OLT').trim().slice(0, 40);
+  const cleanPon = String(ponPort || 'PON 1').trim().slice(0, 32);
+  const cleanOnu = String(onuId || '1').trim().replace(/^onu\s*#?\s*/i, '').slice(0, 24);
+  return `${cleanOlt} ${cleanPon} / ONU ${cleanOnu}`.replace(/\s+/g, ' ').trim();
+}
+
+function normalizeOltMatchText(raw) {
+  return String(raw || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[_/\\|,:;()[\]]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function matchOltOnuDescriptionToSubscriber(rawDescription, subscribers) {
+  const raw = String(rawDescription || '').trim();
+  if (!raw || raw.length < 2 || !Array.isArray(subscribers) || subscribers.length === 0) {
+    return null;
+  }
+
+  const descLower = raw.toLowerCase();
+  const descNormalized = normalizeOltMatchText(raw);
+  const descTokens = descNormalized.split(' ').filter((t) => t.length >= 2);
+  const descTokenSet = new Set(descTokens);
+  const descDigitsMatches = raw.match(/\d[\d\s-]{8,16}\d/g) || [];
+  const descPhoneCandidates = new Set();
+  const fullDescLast10 = extractOltLast10Digits(raw);
+  if (fullDescLast10) descPhoneCandidates.add(fullDescLast10);
+  for (const m of descDigitsMatches) {
+    const last10 = extractOltLast10Digits(m);
+    if (last10) descPhoneCandidates.add(last10);
+  }
+
+  // Priority 1: `pppoe_username` exact, token, or bounded match
+  let bestUsernameMatch = null;
+  for (const sub of subscribers) {
+    const uname = String(sub.pppoe_username || '').trim().toLowerCase();
+    if (!uname || uname.length < 3) continue;
+    const unameNorm = normalizeOltMatchText(uname);
+    if (descLower === uname || descNormalized === unameNorm) {
+      return { subscriber: sub, method: 'pppoe_username' };
+    }
+    if (descTokenSet.has(uname) || (unameNorm && descTokenSet.has(unameNorm))) {
+      const score = uname.length * 10;
+      if (!bestUsernameMatch || score > bestUsernameMatch.score) {
+        bestUsernameMatch = { sub, score };
+      }
+      continue;
+    }
+    if (uname.length >= 4) {
+      const escaped = uname.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const boundaryRegex = new RegExp(`(^|[^a-z0-9])${escaped}($|[^a-z0-9])`, 'i');
+      if (boundaryRegex.test(descLower)) {
+        const score = uname.length * 5;
+        if (!bestUsernameMatch || score > bestUsernameMatch.score) {
+          bestUsernameMatch = { sub, score };
+        }
+      }
+    }
+  }
+  if (bestUsernameMatch) {
+    return { subscriber: bestUsernameMatch.sub, method: 'pppoe_username' };
+  }
+
+  // Priority 2: Phone match on last 10 digits
+  if (descPhoneCandidates.size > 0) {
+    for (const sub of subscribers) {
+      if (sub.phone_last10 && descPhoneCandidates.has(sub.phone_last10)) {
+        return { subscriber: sub, method: 'phone' };
+      }
+    }
+  }
+
+  // Priority 3: `full_name` exact or multi-token partial match
+  let bestNameMatch = null;
+  for (const sub of subscribers) {
+    const nameNorm = normalizeOltMatchText(sub.full_name);
+    if (!nameNorm || nameNorm.length < 3) continue;
+    if (descNormalized === nameNorm || descNormalized.includes(nameNorm)) {
+      const score = 1000 + nameNorm.length;
+      if (!bestNameMatch || score > bestNameMatch.score) {
+        bestNameMatch = { sub, score };
+      }
+      continue;
+    }
+    const nameTokens = nameNorm.split(' ').filter((t) => t.length >= 3);
+    if (nameTokens.length === 0) continue;
+    let matchedTokens = 0;
+    let matchedChars = 0;
+    for (const nt of nameTokens) {
+      if (descTokenSet.has(nt)) {
+        matchedTokens += 1;
+        matchedChars += nt.length;
+      }
+    }
+    if (matchedTokens >= 2 || (nameTokens.length === 1 && matchedTokens === 1 && matchedChars >= 4)) {
+      const ratio = matchedTokens / nameTokens.length;
+      const score = Math.round(ratio * 100) + matchedTokens * 30 + matchedChars;
+      if (!bestNameMatch || score > bestNameMatch.score) {
+        bestNameMatch = { sub, score };
+      }
+    }
+  }
+
+  if (bestNameMatch) {
+    return { subscriber: bestNameMatch.sub, method: 'full_name' };
+  }
+  return null;
+}
+
+function isMissingOltBridgeTableError(err) {
+  const code = String(err?.code || '').toUpperCase();
+  const msg = String(err?.message || err?.details || '').toLowerCase();
+  return (
+    code === '42P01' ||
+    code === 'PGRST205' ||
+    msg.includes('olt_bridges') ||
+    msg.includes('olt_onus') ||
+    msg.includes('schema cache')
+  );
+}
+
+async function loadTenantSubscribersForOltMatching(tenantId) {
+  if (!supabase) return [];
+  const candidates = [];
+  const seenKeys = new Set();
+
+  const pushCandidate = (table, row) => {
+    const id = String(row.id || '').trim();
+    if (!id) return;
+    const roleUpper = String(row.role || 'CLIENT').toUpperCase();
+    if (table === 'portal_users' && roleUpper !== 'CLIENT' && roleUpper !== 'SUBSCRIBER') {
+      return;
+    }
+    const rowTenant = row.tenant_id ? sanitizeTenantId(row.tenant_id) : null;
+    if (rowTenant ? rowTenant !== tenantId : tenantId !== DEFAULT_TENANT_ID) {
+      return;
+    }
+    const uname = String(row.pppoe_username || row.username || '').trim();
+    const fullName = String(row.full_name || row.name || '').trim();
+    const phone = String(row.phone || row.phone_whatsapp || row.whatsapp_phone || '').trim();
+    const key = `${table}:${id}`;
+    if (seenKeys.has(key)) return;
+    seenKeys.add(key);
+    candidates.push({
+      id,
+      table,
+      pppoe_username: uname,
+      full_name: fullName,
+      phone,
+      phone_last10: extractOltLast10Digits(phone),
+    });
+  };
+
+  try {
+    let res = await supabase
+      .from('portal_users')
+      .select('id, username, full_name, phone, role, tenant_id')
+      .eq('tenant_id', tenantId);
+    if (res.error && String(res.error.code || '') === '42703') {
+      res = await supabase.from('portal_users').select('id, username, full_name, phone, role');
+    }
+    if (!res.error && Array.isArray(res.data)) {
+      for (const row of res.data) pushCandidate('portal_users', row);
+    }
+    if (tenantId === DEFAULT_TENANT_ID) {
+      const legacyRes = await supabase
+        .from('portal_users')
+        .select('id, username, full_name, phone, role, tenant_id')
+        .is('tenant_id', null);
+      if (!legacyRes.error && Array.isArray(legacyRes.data)) {
+        for (const row of legacyRes.data) pushCandidate('portal_users', row);
+      }
+    }
+  } catch {
+    // ignore
+  }
+
+  try {
+    let subRes = await supabase
+      .from('subscribers')
+      .select('id, pppoe_username, username, full_name, name, phone, phone_whatsapp, tenant_id')
+      .eq('tenant_id', tenantId);
+    if (subRes.error && String(subRes.error.code || '') === '42703') {
+      subRes = await supabase
+        .from('subscribers')
+        .select('id, pppoe_username, full_name, phone');
+    }
+    if (!subRes.error && Array.isArray(subRes.data)) {
+      for (const row of subRes.data) pushCandidate('subscribers', row);
+    }
+  } catch {
+    // subscribers table may not exist
+  }
+
+  return candidates;
+}
+
+async function resolveOltBridgeCaller(req) {
+  if (!supabase) {
+    return { ok: false, status: 503, error: 'Supabase service client is not configured on gateway.' };
+  }
+  const rawAuth = String(req.headers['x-portal-auth-token'] || req.headers['authorization'] || '').trim();
+  const bearerToken = rawAuth.startsWith('Bearer ') ? rawAuth.slice(7).trim() : '';
+  const verifiedJwt = bearerToken ? verifySaasJwt(bearerToken) : null;
+
+  const callerId = verifiedJwt?.userId
+    ? String(verifiedJwt.userId)
+    : String(req.headers['x-portal-user-id'] || '').trim();
+  const callerUsername = verifiedJwt?.username
+    ? String(verifiedJwt.username).trim().toLowerCase()
+    : String(req.headers['x-portal-username'] || '').trim().toLowerCase();
+
+  if (!verifiedJwt && !callerId && !callerUsername) {
+    return { ok: false, status: 401, error: 'Authentication required to access OLT Bridge controls.' };
+  }
+
+  const pickTenantScope = (homeTenant, isSuper) => {
+    if (!isSuper) return homeTenant;
+    const requested = sanitizeTenantId(
+      String(req.query?.tenantId || req.headers['x-tenant-id'] || req.body?.tenant_id || '')
+    );
+    return requested || homeTenant;
+  };
+
+  try {
+    let tuRow = null;
+    if (callerId) {
+      const { data } = await supabase
+        .from('tenant_users')
+        .select('id, tenant_id, username, role, is_active')
+        .eq('id', callerId)
+        .maybeSingle();
+      tuRow = data;
+    }
+    if (!tuRow && callerUsername) {
+      const { data } = await supabase
+        .from('tenant_users')
+        .select('id, tenant_id, username, role, is_active')
+        .ilike('username', callerUsername)
+        .maybeSingle();
+      tuRow = data;
+    }
+    if (tuRow) {
+      if (tuRow.is_active === false) {
+        return { ok: false, status: 403, error: 'Account disabled.' };
+      }
+      const role = String(tuRow.role || '').toUpperCase();
+      const homeTenant = sanitizeTenantId(tuRow.tenant_id) || DEFAULT_TENANT_ID;
+      return {
+        ok: true,
+        tenantId: homeTenant,
+        canRotatePairing: role === 'OWNER' || role === 'MANAGER',
+        isSuperAdmin: false,
+        username: String(tuRow.username),
+      };
+    }
+  } catch {
+    // tenant_users may not exist
+  }
+
+  try {
+    let puRow = null;
+    if (callerId) {
+      const { data } = await supabase
+        .from('portal_users')
+        .select('id, username, role, tenant_id, account_status')
+        .eq('id', callerId)
+        .maybeSingle();
+      puRow = data;
+    }
+    if (!puRow && callerUsername) {
+      const { data } = await supabase
+        .from('portal_users')
+        .select('id, username, role, tenant_id, account_status')
+        .ilike('username', callerUsername)
+        .maybeSingle();
+      puRow = data;
+    }
+    if (puRow) {
+      if (String(puRow.account_status || 'ACTIVE').toUpperCase() === 'SUSPENDED') {
+        return { ok: false, status: 403, error: 'Account suspended.' };
+      }
+      const role = String(puRow.role || '').toUpperCase();
+      const homeTenant = sanitizeTenantId(puRow.tenant_id) || DEFAULT_TENANT_ID;
+      const isSuper = isSuperAdminRecord(puRow);
+      return {
+        ok: true,
+        tenantId: pickTenantScope(homeTenant, isSuper),
+        canRotatePairing: isSuper || role === 'ADMIN' || role === 'MANAGER',
+        isSuperAdmin: isSuper,
+        username: String(puRow.username),
+      };
+    }
+  } catch {
+    // ignore
+  }
+
+  if (verifiedJwt) {
+    const role = String(verifiedJwt.role || '').toUpperCase();
+    const tRole = String(verifiedJwt.tenantRole || '').toUpperCase();
+    const homeTenant = sanitizeTenantId(verifiedJwt.tenantId || verifiedJwt.tenant_id) || DEFAULT_TENANT_ID;
+    const isSuper = isSuperAdminRecord({
+      role: verifiedJwt.role,
+      username: verifiedJwt.username,
+      tenant_id: homeTenant,
+    });
+    return {
+      ok: true,
+      tenantId: pickTenantScope(homeTenant, isSuper),
+      canRotatePairing: isSuper || role === 'ADMIN' || role === 'MANAGER' || tRole === 'OWNER' || tRole === 'MANAGER',
+      isSuperAdmin: isSuper,
+      username: String(verifiedJwt.username || 'admin'),
+    };
+  }
+
+  return { ok: false, status: 401, error: 'Invalid or expired session.' };
+}
+
+// 1. Friendly GET status probe for Windows Bridge Connectivity Check
+app.get('/api/olt/bridge-sync', (_req, res) => {
+  return res.json({
+    ok: true,
+    message: 'YouthNet OLT Bridge Receiver Ready',
+  });
+});
+
+// 2. Cloud Receiver: POST /api/olt/bridge-sync
+app.post('/api/olt/bridge-sync', async (req, res) => {
+  try {
+    const rawCode = String(
+      req.headers['x-pairing-code'] || req.body?.pairingCode || req.body?.pairing_code || ''
+    ).trim();
+    const pairingCode = sanitizeOltPairingCode(rawCode);
+    if (!pairingCode) {
+      return res.status(401).json({
+        ok: false,
+        error: 'Unauthorized: Missing or malformed x-pairing-code.',
+      });
+    }
+
+    if (!supabase) {
+      return res.status(503).json({
+        ok: false,
+        error: 'Supabase backend client is not configured on gateway.',
+      });
+    }
+
+    const { data: bridgeRow, error: bridgeErr } = await supabase
+      .from('olt_bridges')
+      .select('id, tenant_id, pairing_code, status')
+      .eq('pairing_code', pairingCode)
+      .maybeSingle();
+
+    if (bridgeErr) {
+      if (isMissingOltBridgeTableError(bridgeErr)) {
+        return res.status(503).json({
+          ok: false,
+          schemaMissing: true,
+          error: 'OLT Bridge tables (olt_bridges, olts, olt_onus) have not been migrated yet.',
+        });
+      }
+      return res.status(500).json({ ok: false, error: bridgeErr.message || 'Database lookup failed.' });
+    }
+
+    if (!bridgeRow || !oltTimingSafeEqual(String(bridgeRow.pairing_code || '').toUpperCase(), pairingCode)) {
+      return res.status(401).json({
+        ok: false,
+        error: 'Unauthorized: Invalid pairing code.',
+      });
+    }
+
+    const tenantId = sanitizeTenantId(bridgeRow.tenant_id) || DEFAULT_TENANT_ID;
+    const nowIso = new Date().toISOString();
+
+    await supabase
+      .from('olt_bridges')
+      .update({
+        status: 'ONLINE',
+        last_seen_at: nowIso,
+        updated_at: nowIso,
+        agent_hostname: req.body?.hostname ? String(req.body.hostname).trim().slice(0, 120) : undefined,
+        agent_version: req.body?.agentVersion
+          ? String(req.body.agentVersion).trim().slice(0, 40)
+          : undefined,
+      })
+      .eq('id', bridgeRow.id);
+
+    const incomingOlts = Array.isArray(req.body?.olts)
+      ? req.body.olts.slice(0, OLT_MAX_OLTS_PER_SYNC)
+      : [];
+
+    const subscribers = await loadTenantSubscribersForOltMatching(tenantId);
+
+    let totalOnus = 0;
+    let oltsSynced = 0;
+    const matchedSubscriberIds = new Set();
+    const subscriberUpdates = new Map();
+
+    for (let i = 0; i < incomingOlts.length; i++) {
+      const rawOlt = incomingOlts[i];
+      if (!rawOlt || typeof rawOlt !== 'object') continue;
+
+      const oltName = String(rawOlt.name || rawOlt.oltName || `OLT ${i + 1}`).trim().slice(0, 100);
+      const ipAddress =
+        rawOlt.ip || rawOlt.ip_address || rawOlt.host
+          ? String(rawOlt.ip || rawOlt.ip_address || rawOlt.host).trim().slice(0, 64)
+          : null;
+      const oltKey =
+        sanitizeTenantId(rawOlt.olt_key || rawOlt.id || ipAddress || oltName) || `olt-${i + 1}`;
+      const reachable = rawOlt.reachable !== false;
+      const rawOnus = Array.isArray(rawOlt.onus) ? rawOlt.onus.slice(0, OLT_MAX_ONUS_PER_OLT) : [];
+
+      let computedOnline = 0;
+      let computedOffline = 0;
+      const normalizedOnus = rawOnus
+        .filter((o) => o && typeof o === 'object')
+        .map((o, idx) => {
+          const ponPort = String(o.pon_port || o.ponPort || o.pon || 'PON 1').trim().slice(0, 40);
+          const onuId = String(o.onu_id ?? o.onuId ?? o.onuIndex ?? idx + 1).trim().slice(0, 32);
+          const macOrSerial =
+            o.mac_or_serial || o.mac || o.serial || o.macAddress
+              ? String(o.mac_or_serial || o.mac || o.serial || o.macAddress).trim().slice(0, 64)
+              : null;
+          const description =
+            o.description || o.desc || o.name
+              ? String(o.description || o.desc || o.name).trim().slice(0, 160)
+              : '';
+          const rawRx = o.rx_power_dbm ?? o.rxPowerDbm ?? o.rxPower ?? o.rx_dbm;
+          const rxNum =
+            rawRx !== undefined && rawRx !== null && rawRx !== '' && Number.isFinite(Number(rawRx))
+              ? Math.max(-60, Math.min(20, Number(Number(rawRx).toFixed(2))))
+              : null;
+          const rawDist = o.distance_meters ?? o.distanceMeters ?? o.distance;
+          const distNum =
+            rawDist !== undefined && rawDist !== null && rawDist !== '' && Number.isFinite(Number(rawDist))
+              ? Math.max(0, Math.min(100000, Math.round(Number(rawDist))))
+              : null;
+          const status = normalizeOltOnuStatus(o.status, rxNum);
+          if (status === 'ONLINE') computedOnline += 1;
+          else computedOffline += 1;
+
+          const match = description ? matchOltOnuDescriptionToSubscriber(description, subscribers) : null;
+          return {
+            pon_port: ponPort,
+            onu_id: onuId,
+            mac_or_serial: macOrSerial,
+            description,
+            status,
+            rx_power_dbm: rxNum,
+            distance_meters: distNum,
+            match,
+          };
+        });
+
+      const totalForOlt = Number.isFinite(Number(rawOlt.total_onus))
+        ? Math.max(normalizedOnus.length, Math.round(Number(rawOlt.total_onus)))
+        : normalizedOnus.length;
+      const onlineForOlt =
+        normalizedOnus.length > 0
+          ? computedOnline
+          : Number.isFinite(Number(rawOlt.online_onus))
+          ? Math.max(0, Math.round(Number(rawOlt.online_onus)))
+          : 0;
+      const offlineForOlt =
+        normalizedOnus.length > 0
+          ? computedOffline
+          : Number.isFinite(Number(rawOlt.offline_onus))
+          ? Math.max(0, Math.round(Number(rawOlt.offline_onus)))
+          : Math.max(0, totalForOlt - onlineForOlt);
+
+      const { data: upsertedOlt, error: oltErr } = await supabase
+        .from('olts')
+        .upsert(
+          {
+            tenant_id: tenantId,
+            olt_key: oltKey,
+            name: oltName,
+            ip_address: ipAddress,
+            vendor: String(rawOlt.vendor || 'V-SOL').trim().slice(0, 48),
+            model: String(rawOlt.model || 'V1600D').trim().slice(0, 64),
+            reachable,
+            total_onus: totalForOlt,
+            online_onus: onlineForOlt,
+            offline_onus: offlineForOlt,
+            last_synced_at: nowIso,
+          },
+          { onConflict: 'tenant_id,olt_key' }
+        )
+        .select('id, name')
+        .single();
+
+      if (oltErr || !upsertedOlt) {
+        console.warn(`[OLT-Bridge] Failed to upsert OLT "${oltName}":`, oltErr?.message);
+        continue;
+      }
+      oltsSynced += 1;
+
+      if (normalizedOnus.length > 0) {
+        const onuPayload = normalizedOnus.map((onu) => {
+          if (onu.match) {
+            const sub = onu.match.subscriber;
+            matchedSubscriberIds.add(`${sub.table}:${sub.id}`);
+            subscriberUpdates.set(`${sub.table}:${sub.id}`, {
+              table: sub.table,
+              id: sub.id,
+              onu_rx_power: onu.rx_power_dbm,
+              onu_status: onu.status,
+              onu_mac: onu.mac_or_serial,
+              onu_olt_port: formatOltPortLabel(oltName, onu.pon_port, onu.onu_id),
+            });
+          }
+          return {
+            tenant_id: tenantId,
+            olt_id: upsertedOlt.id,
+            olt_name: oltName,
+            pon_port: onu.pon_port,
+            onu_id: onu.onu_id,
+            mac_or_serial: onu.mac_or_serial,
+            description: onu.description || null,
+            status: onu.status,
+            rx_power_dbm: onu.rx_power_dbm,
+            distance_meters: onu.distance_meters,
+            matched_subscriber_id: onu.match ? onu.match.subscriber.id : null,
+            matched_username: onu.match
+              ? onu.match.subscriber.pppoe_username || onu.match.subscriber.full_name || null
+              : null,
+            match_method: onu.match ? onu.match.method : null,
+            updated_at: nowIso,
+          };
+        });
+
+        for (let c = 0; c < onuPayload.length; c += 250) {
+          const chunk = onuPayload.slice(c, c + 250);
+          const { error: onuErr } = await supabase
+            .from('olt_onus')
+            .upsert(chunk, { onConflict: 'olt_id,pon_port,onu_id' });
+          if (onuErr) {
+            console.warn(`[OLT-Bridge] ONU upsert chunk error on "${oltName}":`, onuErr.message);
+          }
+        }
+        totalOnus += normalizedOnus.length;
+      }
+    }
+
+    const matchedUsers = matchedSubscriberIds.size;
+    for (const upd of subscriberUpdates.values()) {
+      try {
+        await supabase
+          .from(upd.table)
+          .update({
+            onu_rx_power: upd.onu_rx_power,
+            onu_status: upd.onu_status,
+            onu_mac: upd.onu_mac,
+            onu_olt_port: upd.onu_olt_port,
+            onu_updated_at: nowIso,
+          })
+          .eq('id', upd.id);
+      } catch {
+        // ignore if optional optical columns haven't been migrated yet
+      }
+    }
+
+    return res.json({
+      ok: true,
+      tenantId,
+      oltsSynced,
+      matchedUsers,
+      totalOnus,
+      syncedAt: nowIso,
+    });
+  } catch (err) {
+    return res.status(500).json({
+      ok: false,
+      error: err?.message || 'Failed to process OLT bridge sync payload.',
+    });
+  }
+});
+
+// 3. Tenant Bridge Status & Live Telemetry: GET /api/olt/bridge-status
+app.get('/api/olt/bridge-status', async (req, res) => {
+  try {
+    const caller = await resolveOltBridgeCaller(req);
+    if (!caller.ok) {
+      return res.status(caller.status).json({ ok: false, error: caller.error });
+    }
+    const tenantId = caller.tenantId;
+
+    const { data: bridgeRow, error: bridgeErr } = await supabase
+      .from('olt_bridges')
+      .select('id, tenant_id, pairing_code, status, agent_hostname, agent_version, last_seen_at, created_at, updated_at')
+      .eq('tenant_id', tenantId)
+      .maybeSingle();
+
+    if (bridgeErr) {
+      if (isMissingOltBridgeTableError(bridgeErr)) {
+        return res.json({
+          ok: true,
+          schemaMissing: true,
+          tenantId,
+          canRotatePairing: caller.canRotatePairing,
+          bridge: null,
+          olts: [],
+          onus: [],
+          stats: { totalOlts: 0, totalOnus: 0, onlineOnus: 0, offlineOnus: 0, matchedUsers: 0 },
+        });
+      }
+      return res.status(500).json({ ok: false, error: bridgeErr.message || 'Failed to load OLT bridge status.' });
+    }
+
+    const [oltsRes, onusRes] = await Promise.all([
+      supabase.from('olts').select('*').eq('tenant_id', tenantId).order('name', { ascending: true }),
+      supabase
+        .from('olt_onus')
+        .select('*')
+        .eq('tenant_id', tenantId)
+        .order('updated_at', { ascending: false })
+        .limit(2000),
+    ]);
+
+    const oltsList = !oltsRes.error && Array.isArray(oltsRes.data) ? oltsRes.data : [];
+    const onusList = !onusRes.error && Array.isArray(onusRes.data) ? onusRes.data : [];
+
+    let computedBridge = bridgeRow;
+    if (bridgeRow && bridgeRow.last_seen_at) {
+      const ageMs = Date.now() - Date.parse(bridgeRow.last_seen_at);
+      if (Number.isFinite(ageMs) && ageMs > 5 * 60 * 1000 && bridgeRow.status === 'ONLINE') {
+        computedBridge = { ...bridgeRow, status: 'STALE' };
+      }
+    }
+
+    const onlineOnus = onusList.filter((o) => String(o.status || '').toUpperCase() === 'ONLINE').length;
+    const offlineOnus = onusList.length - onlineOnus;
+    const matchedUsers = onusList.filter((o) => Boolean(o.matched_subscriber_id)).length;
+
+    return res.json({
+      ok: true,
+      tenantId,
+      canRotatePairing: caller.canRotatePairing,
+      bridge: computedBridge || null,
+      olts: oltsList,
+      onus: onusList,
+      stats: {
+        totalOlts: oltsList.length,
+        totalOnus: onusList.length,
+        onlineOnus,
+        offlineOnus,
+        matchedUsers,
+      },
+    });
+  } catch (err) {
+    return res.status(500).json({ ok: false, error: err?.message || 'Failed to load OLT bridge status.' });
+  }
+});
+
+// 4. Generate / Rotate Tenant 6-Digit Pairing Code: POST /api/olt/generate-pairing
+app.post('/api/olt/generate-pairing', async (req, res) => {
+  try {
+    const caller = await resolveOltBridgeCaller(req);
+    if (!caller.ok) {
+      return res.status(caller.status).json({ ok: false, error: caller.error });
+    }
+    if (!caller.canRotatePairing) {
+      return res.status(403).json({
+        ok: false,
+        error: 'Forbidden: Only ISP Owner, Manager, or Super Admin can generate or rotate the OLT Bridge pairing code.',
+      });
+    }
+
+    const tenantId = caller.tenantId;
+    const { data: tenantRow } = await supabase
+      .from('tenants')
+      .select('id, company_name')
+      .eq('id', tenantId)
+      .maybeSingle();
+
+    const prefix = buildOltTenantPairingPrefix(tenantRow?.company_name, tenantId);
+    const nowIso = new Date().toISOString();
+
+    let savedBridge = null;
+    let lastErr = null;
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const pairingCode = generateOltBridgePairingCode(prefix);
+      const { data, error } = await supabase
+        .from('olt_bridges')
+        .upsert(
+          {
+            tenant_id: tenantId,
+            pairing_code: pairingCode,
+            status: 'PENDING',
+            updated_at: nowIso,
+          },
+          { onConflict: 'tenant_id' }
+        )
+        .select('id, tenant_id, pairing_code, status, agent_hostname, agent_version, last_seen_at, created_at, updated_at')
+        .single();
+
+      if (!error && data) {
+        savedBridge = data;
+        break;
+      }
+      lastErr = error;
+      if (String(error?.code || '') !== '23505') break;
+    }
+
+    if (!savedBridge) {
+      if (isMissingOltBridgeTableError(lastErr)) {
+        return res.status(503).json({
+          ok: false,
+          schemaMissing: true,
+          error: 'Table public.olt_bridges does not exist yet. Run the OLT Bridge SQL migration in Supabase.',
+        });
+      }
+      return res.status(500).json({
+        ok: false,
+        error: lastErr?.message || 'Failed to generate pairing code.',
+      });
+    }
+
+    return res.json({
+      ok: true,
+      tenantId,
+      bridge: savedBridge,
+    });
+  } catch (err) {
+    return res.status(500).json({ ok: false, error: err?.message || 'Failed to generate pairing code.' });
+  }
+});
+
 // JSON catch-all so clients NEVER receive HTML <!doctype html>
 app.use((req, res) => {
   res.status(404).json({
@@ -2886,6 +3705,7 @@ function startGatewayServer(targetPort, allowFallbackTo3001 = true) {
     console.log(`[Baileys-Gateway] Auth persistence: Supabase PostgreSQL (${WHATSAPP_AUTH_SESSIONS_TABLE})`);
     console.log(`[Baileys-Gateway] Health check: http://localhost:${targetPort}/api/health`);
     console.log(`[Baileys-Gateway] WhatsApp health: http://localhost:${targetPort}/api/whatsapp/health`);
+    console.log(`[Baileys-Gateway] OLT Bridge Receiver: http://localhost:${targetPort}/api/olt/bridge-sync`);
     restorePersistedSessions().catch((err) => {
       console.warn('[Baileys-Gateway] Startup restore error:', err?.message);
     });
