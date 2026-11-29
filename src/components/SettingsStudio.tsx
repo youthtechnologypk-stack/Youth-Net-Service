@@ -19,12 +19,16 @@ import {
   PlugZap,
   RefreshCw,
   DollarSign,
+  ShieldCheck,
 } from 'lucide-react';
 import { useISP } from '../context/ISPContext';
 import { useCurrency } from '../context/CurrencyContext';
 import { MikrotikRouter } from '../types/isp';
 import { AddMikrotikDeviceModal } from './AddMikrotikDeviceModal';
 import { DeleteConfirmDialog } from './DeleteConfirmDialog';
+import { TeamLoginsPanel } from './TeamLoginsPanel';
+import { getStoredUser } from '../lib/auth';
+import { isSuperAdminUser } from '../lib/tenantContext';
 import {
   DEFAULT_GLOBAL_SYSTEM_SETTINGS,
   getCachedGlobalSystemSettings,
@@ -56,6 +60,19 @@ export const SettingsStudio: React.FC = () => {
     supportedCurrencies,
     formatCurrency,
   } = useCurrency();
+
+  const activeUser = getStoredUser();
+  const activeRoleUpper = String(activeUser?.role || '').toUpperCase();
+  const activeTenantRoleUpper = String(activeUser?.tenant_role || '').toUpperCase();
+  const isOwnerOrAdmin =
+    activeRoleUpper === 'ADMIN' ||
+    activeRoleUpper === 'SUPER_ADMIN' ||
+    activeTenantRoleUpper === 'OWNER' ||
+    isSuperAdminUser(activeUser);
+
+  const [settingsSubTab, setSettingsSubTab] = useState<'general' | 'team_logins'>(() =>
+    isOwnerOrAdmin ? 'general' : 'team_logins'
+  );
 
   const initialCached = getCachedGlobalSystemSettings();
 
@@ -310,60 +327,107 @@ export const SettingsStudio: React.FC = () => {
       <div className="bg-slate-900 border border-slate-800 rounded-xl p-5 shadow-lg flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
         <div className="flex items-center gap-3">
           <div className="p-2.5 rounded-xl bg-gradient-to-tr from-cyan-600 to-indigo-600 text-white shadow-lg shadow-cyan-500/20">
-            <SettingsIcon className="w-5 h-5" />
+            {settingsSubTab === 'team_logins' ? (
+              <Users className="w-5 h-5" />
+            ) : (
+              <SettingsIcon className="w-5 h-5" />
+            )}
           </div>
           <div>
             <h3 className="text-base font-bold text-white flex items-center gap-2">
-              System Settings &amp; Carrier Configuration
+              {settingsSubTab === 'team_logins'
+                ? 'Team & Staff Logins'
+                : 'System Settings & Carrier Configuration'}
             </h3>
             <p className="text-xs text-slate-400 mt-0.5">
-              Persisted globally in Supabase PostgreSQL (<code className="text-cyan-300">system_settings</code>) for all Admins, Dealers, and browser sessions.
+              {settingsSubTab === 'team_logins'
+                ? 'Create ISP staff accounts, assign Manager / Billing Agent / Field Tech roles, and issue secure one-time passwords.'
+                : 'Persisted globally in Supabase PostgreSQL (system_settings) for all Admins, Dealers, and browser sessions.'}
             </p>
           </div>
         </div>
 
         <div className="flex items-center gap-2.5">
-          {lastSyncedAt && !isLoadingSettings && (
+          {settingsSubTab === 'general' && lastSyncedAt && !isLoadingSettings && (
             <span className="text-[11px] font-mono text-emerald-400 bg-emerald-950/60 border border-emerald-800/60 px-2.5 py-1 rounded-lg">
               Synced: {new Date(lastSyncedAt).toLocaleTimeString()}
             </span>
           )}
-          <button
-            type="button"
-            onClick={hydrateFromDatabase}
-            disabled={isLoadingSettings}
-            className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 font-semibold flex items-center gap-1.5 transition cursor-pointer disabled:opacity-50"
-          >
-            <RefreshCw className={`w-3.5 h-3.5 ${isLoadingSettings ? 'animate-spin' : ''}`} />
-            <span>Reload DB</span>
-          </button>
+          {settingsSubTab === 'general' && isOwnerOrAdmin && (
+            <button
+              type="button"
+              onClick={hydrateFromDatabase}
+              disabled={isLoadingSettings}
+              className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 font-semibold flex items-center gap-1.5 transition cursor-pointer disabled:opacity-50"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${isLoadingSettings ? 'animate-spin' : ''}`} />
+              <span>Reload DB</span>
+            </button>
+          )}
         </div>
       </div>
 
-      {/* Missing Table / RLS Warning Banner with 1-Click SQL */}
-      {tableMissingWarning && (
-        <div className="bg-amber-950/60 border border-amber-500/40 rounded-xl p-4 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
-          <div className="flex items-start gap-2.5">
-            <AlertTriangle className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
-            <div className="space-y-1">
-              <p className="text-xs font-bold text-amber-200">
-                Supabase Table Migration Needed: public.system_settings
-              </p>
-              <p className="text-[11px] text-amber-200/80">{tableMissingWarning}</p>
-            </div>
-          </div>
+      {/* Settings Sub-Tab Bar: System & Carrier Settings vs. Team & Logins */}
+      <div className="flex flex-wrap items-center gap-2 bg-slate-900/90 border border-slate-800 rounded-xl p-1.5">
+        {isOwnerOrAdmin && (
           <button
             type="button"
-            onClick={handleCopySql}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-100 text-xs font-bold shrink-0 cursor-pointer"
+            onClick={() => setSettingsSubTab('general')}
+            className={`flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-bold transition cursor-pointer ${
+              settingsSubTab === 'general'
+                ? 'bg-gradient-to-r from-cyan-600 to-indigo-600 text-white shadow-md shadow-cyan-950/40'
+                : 'text-slate-400 hover:text-white hover:bg-slate-800/70'
+            }`}
           >
-            {copiedSql ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-            {copiedSql ? 'SQL Copied!' : 'Copy system_settings SQL'}
+            <SettingsIcon className="w-3.5 h-3.5" />
+            <span>System &amp; Carrier Settings</span>
           </button>
-        </div>
-      )}
+        )}
+        <button
+          type="button"
+          onClick={() => setSettingsSubTab('team_logins')}
+          className={`flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-bold transition cursor-pointer ${
+            settingsSubTab === 'team_logins'
+              ? 'bg-gradient-to-r from-indigo-600 to-cyan-600 text-white shadow-md shadow-indigo-950/40'
+              : 'text-slate-400 hover:text-white hover:bg-slate-800/70'
+          }`}
+        >
+          <ShieldCheck className="w-3.5 h-3.5" />
+          <span>Team &amp; Logins</span>
+          <span className="text-[10px] px-1.5 py-0.5 rounded bg-white/10 text-cyan-100 font-mono">
+            Staff RBAC
+          </span>
+        </button>
+      </div>
 
-      <form onSubmit={handleSave} className="space-y-6">
+      {settingsSubTab === 'team_logins' ? (
+        <TeamLoginsPanel />
+      ) : (
+        <>
+          {/* Missing Table / RLS Warning Banner with 1-Click SQL */}
+          {tableMissingWarning && (
+            <div className="bg-amber-950/60 border border-amber-500/40 rounded-xl p-4 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
+              <div className="flex items-start gap-2.5">
+                <AlertTriangle className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
+                <div className="space-y-1">
+                  <p className="text-xs font-bold text-amber-200">
+                    Supabase Table Migration Needed: public.system_settings
+                  </p>
+                  <p className="text-[11px] text-amber-200/80">{tableMissingWarning}</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={handleCopySql}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-100 text-xs font-bold shrink-0 cursor-pointer"
+              >
+                {copiedSql ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                {copiedSql ? 'SQL Copied!' : 'Copy system_settings SQL'}
+              </button>
+            </div>
+          )}
+
+          <form onSubmit={handleSave} className="space-y-6">
         {/* Section 1: Company Branding, WhatsApp Gateway & Team Group */}
         <div className="bg-slate-900 border border-slate-800 rounded-xl p-5 shadow-lg space-y-4">
           <div className="flex items-center justify-between pb-2 border-b border-slate-800">
@@ -1215,6 +1279,8 @@ export const SettingsStudio: React.FC = () => {
           </button>
         </div>
       </form>
+        </>
+      )}
 
       {/* Add MikroTik Router Modal */}
       <AddMikrotikDeviceModal

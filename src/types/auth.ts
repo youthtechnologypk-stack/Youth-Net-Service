@@ -10,6 +10,7 @@ export type SystemRole =
   | 'SUB_DEALER';
 export type ResellerTierLevel = 'MASTER' | 'DEALER' | 'SUB_DEALER';
 export type GisMapPermissionLevel = 'none' | 'view' | 'edit';
+export type TenantStaffRole = 'OWNER' | 'MANAGER' | 'BILLING_AGENT' | 'FIELD_TECH';
 
 export interface UserAccount {
   id: string;
@@ -19,7 +20,8 @@ export interface UserAccount {
   email?: string;
   role: SystemRole;
   tenant_id?: string | null; // Multi-Tenant Commercial SaaS ISP slug (default 'youth-net')
-  passwordHash?: string; // bcrypt hash ($2b$12$...)
+  tenant_role?: TenantStaffRole | null; // Two-Tier SaaS staff role (OWNER, MANAGER, BILLING_AGENT, FIELD_TECH)
+  passwordHash?: string; // scrypt / bcrypt hash
   password?: string; // Stored plain/temporary credential for portal access
   phone: string;
   isActive: boolean;
@@ -66,9 +68,13 @@ export interface UserAccount {
 export interface JwtTokenPayload {
   userId: string;
   username: string;
+  fullName?: string;
   email: string;
   role: SystemRole;
   tenant_id?: string;
+  tenantId?: string;
+  tenantSlug?: string;
+  tenantRole?: TenantStaffRole | 'SUPER_ADMIN' | string;
   linkedAgentId?: string;
   linkedCustomerId?: string;
   iat: number;

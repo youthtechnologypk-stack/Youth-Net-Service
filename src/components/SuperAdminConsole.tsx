@@ -30,13 +30,19 @@ import {
   TenantRecord,
   TenantWithStats,
   fetchAllTenantsWithStats,
+  generateStrongClientPassword,
   isUnlimitedPlan,
-  onboardNewIspTenant,
   renewTenantSubscription,
   sanitizeTenantSlug,
   toggleTenantSubscriptionStatus,
   updateTenantPlanAndBranding,
 } from '../lib/tenantContext';
+import {
+  IssuedLoginCredentials,
+  apiOnboardIspTenantWithOwner,
+  apiResetTenantOwnerPassword,
+} from '../lib/tenantUsersClient';
+import { WhatsAppCredentialsModal } from './WhatsAppCredentialsModal';
 import { useTenant } from '../context/TenantContext';
 import { emitGlobalToast } from '../lib/whatsappRouting';
 
@@ -84,8 +90,20 @@ export const SuperAdminConsole: React.FC<SuperAdminConsoleProps> = ({
     return d.toISOString().slice(0, 10);
   });
   const [newAdminUsername, setNewAdminUsername] = useState<string>('');
-  const [newAdminPassword, setNewAdminPassword] = useState<string>('');
+  const [ownerUsernameTouched, setOwnerUsernameTouched] = useState<boolean>(false);
+  const [newAdminPassword, setNewAdminPassword] = useState<string>(() =>
+    generateStrongClientPassword(12)
+  );
   const [newAdminFullName, setNewAdminFullName] = useState<string>('');
+
+  // Reset Owner Password Modal & WhatsApp Credentials Modal state
+  const [resetOwnerTenant, setResetOwnerTenant] = useState<TenantWithStats | null>(null);
+  const [resetOwnerPasswordVal, setResetOwnerPasswordVal] = useState<string>('');
+  const [resetOwnerUsernameVal, setResetOwnerUsernameVal] = useState<string>('');
+  const [isResettingOwner, setIsResettingOwner] = useState<boolean>(false);
+  const [resetOwnerError, setResetOwnerError] = useState<string | null>(null);
+  const [issuedCredentials, setIssuedCredentials] = useState<IssuedLoginCredentials | null>(null);
+  const [issuedCredsTitle, setIssuedCredsTitle] = useState<string>('Copy WhatsApp Login Credentials');
 
   // Edit Plan & Branding Modal state
   const [editingTenant, setEditingTenant] = useState<TenantWithStats | null>(null);
@@ -176,6 +194,7 @@ export const SuperAdminConsole: React.FC<SuperAdminConsoleProps> = ({
     setNewCompanyName('');
     setNewSlug('');
     setSlugTouched(false);
+    setOwnerUsernameTouched(false);
     setNewOwnerName('');
     setNewHelpline('+92 ');
     setNewTagline('Carrier-Grade ISP Operations & MikroTik Automation');
@@ -187,9 +206,20 @@ export const SuperAdminConsole: React.FC<SuperAdminConsoleProps> = ({
     d.setMonth(d.getMonth() + 1);
     setNewExpiryDate(d.toISOString().slice(0, 10));
     setNewAdminUsername('');
-    setNewAdminPassword('');
+    setNewAdminPassword(generateStrongClientPassword(12));
     setNewAdminFullName('');
     setOnboardError(null);
+  };
+
+  const suggestOwnerLoginId = (ownerNameVal: string, slugVal: string) => {
+    const cleanSlug = sanitizeTenantSlug(slugVal) || '';
+    if (!cleanSlug) return '';
+    const firstPart = ownerNameVal
+      .trim()
+      .toLowerCase()
+      .split(/\s+/)[0]
+      ?.replace(/[^a-z0-9._-]/g, '');
+    return `${firstPart || 'owner'}@${cleanSlug}`;
   };
 
   const handleCompanyNameChange = (val: string) => {
@@ -197,9 +227,16 @@ export const SuperAdminConsole: React.FC<SuperAdminConsoleProps> = ({
     if (!slugTouched) {
       const autoSlug = sanitizeTenantSlug(val) || '';
       setNewSlug(autoSlug);
-      if (autoSlug && !newAdminUsername) {
-        setNewAdminUsername(`admin_${autoSlug.replace(/-/g, '_')}`);
+      if (autoSlug && !ownerUsernameTouched) {
+        setNewAdminUsername(suggestOwnerLoginId(newOwnerName, autoSlug));
       }
+    }
+  };
+
+  const handleOwnerNameChange = (val: string) => {
+    setNewOwnerName(val);
+    if (!ownerUsernameTouched && newSlug) {
+      setNewAdminUsername(suggestOwnerLoginId(val, newSlug));
     }
   };
 
@@ -208,10 +245,10 @@ export const SuperAdminConsole: React.FC<SuperAdminConsoleProps> = ({
     setOnboardSubmitting(true);
     setOnboardError(null);
     try {
-      const res = await onboardNewIspTenant({
+      const res = await apiOnboardIspTenantWithOwner({
         id: newSlug,
         company_name: newCompanyName,
-        owner_name: newOwnerName,
+        owner_name: newOwnerName || newAdminFullName || `${newCompanyName} Owner`,
         tagline: newTagline,
         logo_url: newLogoUrl,
         helpline_phone: newHelpline,
@@ -219,23 +256,63 @@ export const SuperAdminConsole: React.FC<SuperAdminConsoleProps> = ({
         max_subscribers: newMaxSubs,
         monthly_saas_fee: newMonthlyFee,
         expiry_date: newExpiryDate,
-        admin_username: newAdminUsername,
-        admin_password: newAdminPassword,
-        admin_full_name: newAdminFullName || newOwnerName || `${newCompanyName} Admin`,
+        owner_username: newAdminUsername.trim().toLowerCase(),
+        owner_password: newAdminPassword.trim(),
       });
       if (!res.ok) {
         setOnboardError(res.error || 'Failed to onboard new ISP tenant.');
+        if (res.tableMissing) setShowSqlDrawer(true);
         return;
       }
       emitGlobalToast(
-        `ISP Tenant "${res.tenant?.company_name}" (@${res.tenant?.id}) onboarded! Admin @${newAdminUsername.trim().toLowerCase()} can sign in immediately.`,
+        `ISP Tenant "${res.tenant?.company_name}" (@${res.tenant?.id}) onboarded with hashed Owner credentials!`,
         'success'
       );
       setIsOnboardOpen(false);
       resetOnboardForm();
+      if (res.credentials) {
+        setIssuedCredsTitle('ISP Onboarded — Copy WhatsApp Owner Credentials');
+        setIssuedCredentials(res.credentials);
+      }
       await loadTenants();
     } finally {
       setOnboardSubmitting(false);
+    }
+  };
+
+  const handleOpenResetOwnerPassword = (t: TenantWithStats) => {
+    setResetOwnerTenant(t);
+    setResetOwnerError(null);
+    setResetOwnerPasswordVal(generateStrongClientPassword(12));
+    setResetOwnerUsernameVal(suggestOwnerLoginId(t.owner_name || 'owner', t.id));
+  };
+
+  const handleConfirmResetOwnerPassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!resetOwnerTenant) return;
+    setIsResettingOwner(true);
+    setResetOwnerError(null);
+    try {
+      const res = await apiResetTenantOwnerPassword(resetOwnerTenant.id, {
+        new_password: resetOwnerPasswordVal.trim() || undefined,
+        owner_username: resetOwnerUsernameVal.trim().toLowerCase() || undefined,
+      });
+      if (!res.ok) {
+        setResetOwnerError(res.error || 'Failed to reset Owner password.');
+        if (res.tableMissing) setShowSqlDrawer(true);
+        return;
+      }
+      emitGlobalToast(
+        `Owner password reset & securely hashed for ${resetOwnerTenant.company_name}.`,
+        'success'
+      );
+      setResetOwnerTenant(null);
+      if (res.credentials) {
+        setIssuedCredsTitle('Owner Password Reset — Copy WhatsApp Credentials');
+        setIssuedCredentials(res.credentials);
+      }
+    } finally {
+      setIsResettingOwner(false);
     }
   };
 
@@ -749,6 +826,17 @@ export const SuperAdminConsole: React.FC<SuperAdminConsoleProps> = ({
 
                           <button
                             type="button"
+                            onClick={() => handleOpenResetOwnerPassword(t)}
+                            disabled={isBusy}
+                            className="px-2.5 py-1.5 rounded-lg bg-amber-600/15 hover:bg-amber-600/25 text-amber-700 dark:text-amber-300 border border-amber-500/40 text-[11px] font-bold flex items-center gap-1 transition cursor-pointer"
+                            title="Reset ISP Owner Password & Copy WhatsApp Login Credentials"
+                          >
+                            <KeyRound className="w-3 h-3" />
+                            <span>Reset Owner Password</span>
+                          </button>
+
+                          <button
+                            type="button"
                             onClick={() => handleOpenEdit(t)}
                             disabled={isBusy}
                             className="px-2.5 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 border border-slate-300 dark:border-slate-700 text-[11px] font-bold flex items-center gap-1 transition cursor-pointer"
@@ -843,8 +931,8 @@ export const SuperAdminConsole: React.FC<SuperAdminConsoleProps> = ({
                       type="text"
                       required
                       value={newOwnerName}
-                      onChange={(e) => setNewOwnerName(e.target.value)}
-                      placeholder="e.g. Salman Tariq"
+                      onChange={(e) => handleOwnerNameChange(e.target.value)}
+                      placeholder="e.g. Ali Raza"
                       className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-white focus:outline-none focus:border-cyan-500"
                     />
                   </div>
@@ -963,53 +1051,57 @@ export const SuperAdminConsole: React.FC<SuperAdminConsoleProps> = ({
                 </div>
               </div>
 
-              {/* Section 3: Initial ISP Master Admin Account */}
+              {/* Section 3: Initial ISP Owner Account (`tenant_users`, hashed password) */}
               <div className="space-y-3 pt-3 border-t border-slate-200 dark:border-slate-800">
-                <div className="text-[11px] font-mono font-bold uppercase text-emerald-600 dark:text-emerald-400 flex items-center gap-1.5">
-                  <KeyRound className="w-3.5 h-3.5" />
-                  <span>3. Initial ISP Master Admin Login (`portal_users`)</span>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="text-[11px] font-mono font-bold uppercase text-emerald-600 dark:text-emerald-400 flex items-center gap-1.5">
+                    <KeyRound className="w-3.5 h-3.5" />
+                    <span>3. ISP Owner Credentials (Hashed via scrypt in `tenant_users`)</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setNewAdminPassword(generateStrongClientPassword(12))}
+                    className="px-2.5 py-1 rounded-lg bg-emerald-600/15 hover:bg-emerald-600/25 border border-emerald-500/40 text-emerald-700 dark:text-emerald-300 text-[11px] font-bold flex items-center gap-1 cursor-pointer transition"
+                  >
+                    <Sparkles className="w-3 h-3" />
+                    <span>Auto-Generate Strong Password</span>
+                  </button>
                 </div>
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div>
                     <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                      Admin Username *
+                      Owner Username / Login ID *
                     </label>
                     <input
                       type="text"
                       required
                       value={newAdminUsername}
-                      onChange={(e) => setNewAdminUsername(e.target.value.toLowerCase().replace(/\s+/g, ''))}
-                      placeholder="admin_fast_fiber"
+                      onChange={(e) => {
+                        setOwnerUsernameTouched(true);
+                        setNewAdminUsername(e.target.value.toLowerCase().replace(/\s+/g, ''));
+                      }}
+                      placeholder="e.g. ali@almadina"
                       className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 font-mono text-slate-900 dark:text-white focus:outline-none focus:border-cyan-500"
                     />
                   </div>
                   <div>
                     <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                      Admin Password *
+                      Initial Password *
                     </label>
                     <input
                       type="text"
                       required
-                      minLength={6}
+                      minLength={8}
                       value={newAdminPassword}
                       onChange={(e) => setNewAdminPassword(e.target.value)}
-                      placeholder="Min 6 characters"
-                      className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 font-mono text-slate-900 dark:text-white focus:outline-none focus:border-cyan-500"
-                    />
-                  </div>
-                  <div>
-                    <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                      Admin Display Name
-                    </label>
-                    <input
-                      type="text"
-                      value={newAdminFullName}
-                      onChange={(e) => setNewAdminFullName(e.target.value)}
-                      placeholder="Defaults to Owner Name"
-                      className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-white focus:outline-none focus:border-cyan-500"
+                      placeholder="Min 8 characters"
+                      className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 font-mono text-emerald-700 dark:text-emerald-300 focus:outline-none focus:border-cyan-500"
                     />
                   </div>
                 </div>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                  After creating the tenant, a <strong>Copy WhatsApp Login Credentials</strong> modal will open immediately for 1-click delivery.
+                </p>
               </div>
 
               <div className="flex items-center justify-end gap-2 pt-3 border-t border-slate-200 dark:border-slate-800">
@@ -1196,6 +1288,106 @@ export const SuperAdminConsole: React.FC<SuperAdminConsoleProps> = ({
           </div>
         </div>
       )}
+
+      {/* RESET ISP OWNER PASSWORD MODAL */}
+      {resetOwnerTenant && (
+        <div className="fixed inset-0 z-[9999] flex items-center justify-center bg-black/75 backdrop-blur-sm p-3">
+          <div className="w-full max-w-md bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-2xl overflow-hidden">
+            <div className="px-5 py-4 bg-slate-950 border-b border-slate-800 flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <KeyRound className="w-4 h-4 text-amber-400" />
+                <div>
+                  <h2 className="text-sm font-black text-white">
+                    Reset Owner Password — {resetOwnerTenant.company_name}
+                  </h2>
+                  <p className="text-[11px] font-mono text-slate-400">
+                    Tenant: @{resetOwnerTenant.id}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setResetOwnerTenant(null)}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleConfirmResetOwnerPassword} className="p-5 space-y-4 text-xs">
+              {resetOwnerError && (
+                <div className="p-3 rounded-xl bg-rose-950/70 border border-rose-700 text-rose-200 flex items-start gap-2">
+                  <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+                  <span>{resetOwnerError}</span>
+                </div>
+              )}
+
+              <div>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="font-semibold text-slate-700 dark:text-slate-300">
+                    New Owner Password *
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => setResetOwnerPasswordVal(generateStrongClientPassword(12))}
+                    className="text-[11px] font-bold text-cyan-600 dark:text-cyan-400 hover:underline flex items-center gap-1 cursor-pointer"
+                  >
+                    <Sparkles className="w-3 h-3" />
+                    <span>Auto-Generate Strong</span>
+                  </button>
+                </div>
+                <input
+                  type="text"
+                  required
+                  minLength={8}
+                  value={resetOwnerPasswordVal}
+                  onChange={(e) => setResetOwnerPasswordVal(e.target.value)}
+                  className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 font-mono text-emerald-700 dark:text-emerald-300 focus:outline-none focus:border-cyan-500"
+                />
+              </div>
+
+              <div>
+                <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  Fallback Owner Login ID (if provisioning first time)
+                </label>
+                <input
+                  type="text"
+                  value={resetOwnerUsernameVal}
+                  onChange={(e) =>
+                    setResetOwnerUsernameVal(e.target.value.toLowerCase().replace(/\s+/g, ''))
+                  }
+                  placeholder={`owner@${resetOwnerTenant.id}`}
+                  className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 font-mono text-slate-900 dark:text-white focus:outline-none focus:border-cyan-500"
+                />
+              </div>
+
+              <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-200 dark:border-slate-800">
+                <button
+                  type="button"
+                  onClick={() => setResetOwnerTenant(null)}
+                  className="px-4 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 font-bold cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={isResettingOwner}
+                  className="px-4 py-2 rounded-xl bg-amber-600 hover:bg-amber-500 disabled:opacity-50 text-white font-bold cursor-pointer"
+                >
+                  {isResettingOwner ? 'Hashing Password...' : 'Reset & Copy Credentials'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* ONE-TIME COPY WHATSAPP LOGIN CREDENTIALS MODAL */}
+      <WhatsAppCredentialsModal
+        credentials={issuedCredentials}
+        title={issuedCredsTitle}
+        onClose={() => setIssuedCredentials(null)}
+      />
     </div>
   );
 };

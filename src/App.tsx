@@ -107,10 +107,19 @@ import {
 } from './lib/offlineFieldQueue';
 import { offlineSyncManager } from './services/OfflineSyncManager';
 
-function getLandingTabForRole(role: SystemRole): ActiveTab {
+function getLandingTabForRole(
+  role: SystemRole,
+  user?: Pick<UserAccount, 'tenant_role'> | null
+): ActiveTab {
+  const tenantRole = String(user?.tenant_role || '').trim().toUpperCase();
+  if (role === 'AGENT') {
+    if (tenantRole === 'BILLING_AGENT') return 'billing';
+    if (tenantRole === 'FIELD_TECH') return 'olt';
+    return 'agent_portal';
+  }
   switch (role) {
     case 'SUPER_ADMIN':
-      return 'saas_tenants';
+      return 'noc'; // Main Dashboard with Super Admin Console switch enabled in Header & Sidebar
     case 'ADMIN':
       return 'noc';
     case 'MANAGER':
@@ -119,8 +128,6 @@ function getLandingTabForRole(role: SystemRole): ActiveTab {
       return 'dealers';
     case 'SUB_DEALER':
       return 'billing';
-    case 'AGENT':
-      return 'agent_portal';
     case 'CLIENT':
       return 'client_portal';
     default:
@@ -158,22 +165,16 @@ function ISPAppContent({ currentUser, setCurrentUser }: ISPAppContentProps) {
     if (!user) return 'noc';
     const pathTab = typeof window !== 'undefined' ? getTabFromPath(window.location.pathname) : null;
     if (user.role === 'AGENT') {
-      if (
-        pathTab === 'fiber_gis' ||
-        pathTab === 'field_materials' ||
-        pathTab === 'mikrotik' ||
-        pathTab === 'olt' ||
-        pathTab === 'profit_expenses'
-      ) {
+      if (pathTab && isRouteAllowedForRole('AGENT', pathTab, user)) {
         return pathTab as ActiveTab;
       }
-      return 'agent_portal';
+      return getLandingTabForRole('AGENT', user);
     }
     if (user.role === 'CLIENT') return 'client_portal';
     if (pathTab && isRouteAllowedForRole(user.role, pathTab, user)) {
       return pathTab as ActiveTab;
     }
-    return getLandingTabForRole(user.role);
+    return getLandingTabForRole(user.role, user);
   });
 
   const [globalToast, setGlobalToast] = useState<{
@@ -671,19 +672,19 @@ function ISPAppContent({ currentUser, setCurrentUser }: ISPAppContentProps) {
     };
   }, [activeAgentId, isAgentSession, refreshOfflineQueue, runOfflineQueueSync]);
 
-  // Handle Login success
+  // Handle Login success — route immediately to role-specific isolated workspace
   const handleLoginSuccess = (user: UserAccount) => {
     setCurrentUser(user);
     setCurrentRole(user.role);
-    const landingTab = getLandingTabForRole(user.role);
+    const landingTab = getLandingTabForRole(user.role, user);
     setActiveTab(landingTab);
-    const landingPath = getLandingRouteForRole(user.role);
+    const landingPath = getLandingRouteForRole(user.role, user);
     if (typeof window !== 'undefined') {
       window.history.replaceState(null, '', landingPath);
     }
   };
 
-  // Handle Logout
+  // Handle Logout — completely clears JWT, tenant profile, and all cached subscriber/ISP data
   const handleLogout = async () => {
     if (currentUser && (currentUser.role === 'AGENT' || currentRole === 'AGENT')) {
       const agentId = currentUser.linkedAgentId || currentUser.id || currentUser.username;
@@ -692,16 +693,12 @@ function ISPAppContent({ currentUser, setCurrentUser }: ISPAppContentProps) {
     try {
       await apiLogout();
     } catch {}
-    try {
-      sessionStorage.clear();
-      localStorage.removeItem('netpulse_active_user');
-      localStorage.removeItem('youthnet_active_session');
-      localStorage.removeItem('auth_token');
-      localStorage.removeItem('auth_user');
-    } catch {}
+    setIsSidebarOpen(false);
+    setSelectedReceiptInvoice(null);
+    setSelectedPaymentInvoice(null);
     setCurrentUser(null);
     if (typeof window !== 'undefined') {
-      window.location.href = '/login';
+      window.history.replaceState(null, '', '/login');
     }
   };
 
@@ -1218,13 +1215,25 @@ function ISPAppContent({ currentUser, setCurrentUser }: ISPAppContentProps) {
 
                 {/* Billing & Invoices */}
                 {activeTab === 'billing' && (
-                  <BillingStudio
-                    currentRole={currentRole}
-                    currentUser={currentUser}
-                    staffPermissions={staffPerms}
-                    onOpenReceiptModal={handleOpenReceipt}
-                    onOpenPaymentModal={handleGuardedOpenPayment}
-                  />
+                  <div className="space-y-3">
+                    {isAgent && (
+                      <button
+                        type="button"
+                        onClick={() => setActiveTab('agent_portal')}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-xs font-mono text-cyan-300 cursor-pointer transition"
+                      >
+                        <ArrowLeft className="w-3.5 h-3.5" />
+                        <span>Back to Field Recovery Portal</span>
+                      </button>
+                    )}
+                    <BillingStudio
+                      currentRole={currentRole}
+                      currentUser={currentUser}
+                      staffPermissions={staffPerms}
+                      onOpenReceiptModal={handleOpenReceipt}
+                      onOpenPaymentModal={handleGuardedOpenPayment}
+                    />
+                  </div>
                 )}
 
                 {/* Daily Payment, Expense & Collection Report */}
@@ -1261,12 +1270,24 @@ function ISPAppContent({ currentUser, setCurrentUser }: ISPAppContentProps) {
 
                 {/* Complaints & SLA Ticketing */}
                 {activeTab === 'complaints' && (
-                  <ComplaintsStudio
-                    onOpenTicketModal={() => setIsTicketOpen(true)}
-                    onOpenOutageModal={handleGuardedOpenOutage}
-                    staffPermissions={staffPerms}
-                    currentUser={currentUser}
-                  />
+                  <div className="space-y-3">
+                    {isAgent && (
+                      <button
+                        type="button"
+                        onClick={() => setActiveTab('agent_portal')}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-xs font-mono text-cyan-300 cursor-pointer transition"
+                      >
+                        <ArrowLeft className="w-3.5 h-3.5" />
+                        <span>Back to Field Recovery Portal</span>
+                      </button>
+                    )}
+                    <ComplaintsStudio
+                      onOpenTicketModal={() => setIsTicketOpen(true)}
+                      onOpenOutageModal={handleGuardedOpenOutage}
+                      staffPermissions={staffPerms}
+                      currentUser={currentUser}
+                    />
+                  </div>
                 )}
 
                 {/* Mobile Simulator */}
@@ -1434,8 +1455,10 @@ function TenantScopedWorkspace({
   setCurrentUser,
 }: ISPAppContentProps) {
   const { activeTenantId } = useTenant();
+  // Key on both tenant ID and logged-in user ID so switching ISP accounts always mounts a clean isolated provider
+  const workspaceKey = `${activeTenantId}:${currentUser?.id || 'guest'}`;
   return (
-    <ISPProvider key={activeTenantId}>
+    <ISPProvider key={workspaceKey}>
       <PermissionProvider>
         <ISPAppContent currentUser={currentUser} setCurrentUser={setCurrentUser} />
       </PermissionProvider>

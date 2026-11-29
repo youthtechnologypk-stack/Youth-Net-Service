@@ -300,6 +300,20 @@ export const Header: React.FC<HeaderProps> = ({
   // No router selector, no telemetry controls, no backend admin crons
   // ==========================================================================
   if (isAgent) {
+    const agentTenantRole = String(activeUser?.tenant_role || '').trim().toUpperCase();
+    const isBillingAgent = agentTenantRole === 'BILLING_AGENT';
+    const isFieldTech = agentTenantRole === 'FIELD_TECH';
+    const agentBadgeLabel = isBillingAgent
+      ? 'Billing Agent'
+      : isFieldTech
+      ? 'Field Technician'
+      : 'Field Agent Portal';
+    const agentSubtitle = isBillingAgent
+      ? 'Fee Collection, Billing Ledger & WhatsApp Receipts'
+      : isFieldTech
+      ? 'VSOL OLT Optical Signal, Complaints & FTTH Field Logs'
+      : 'Cash Recovery, Invoice Collection & Support Dispatch';
+
     return (
       <header className="bg-white/95 dark:bg-slate-950 border-b border-slate-200 dark:border-slate-800 text-slate-900 dark:text-slate-100 sticky top-0 z-40 backdrop-blur-md shadow-sm dark:shadow-lg select-none transition-colors duration-200">
         <div className="max-w-7xl mx-auto px-3 sm:px-6 lg:px-8 pt-[max(0.75rem,env(safe-area-inset-top))] pb-2.5 flex flex-wrap items-center justify-between gap-2.5 min-w-0">
@@ -321,11 +335,11 @@ export const Header: React.FC<HeaderProps> = ({
                   {brandName}
                 </span>
                 <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-50 dark:bg-emerald-950 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 font-mono font-bold shrink-0">
-                  Field Agent Portal
+                  {agentBadgeLabel}
                 </span>
               </div>
               <p className="text-[11px] text-slate-500 dark:text-slate-400 font-sans truncate">
-                Cash Recovery, Invoice Collection &amp; Support Dispatch
+                {agentSubtitle}
               </p>
             </div>
           </div>
@@ -359,7 +373,9 @@ export const Header: React.FC<HeaderProps> = ({
 
             <div className="flex items-center gap-1.5 bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 px-2.5 py-1.5 rounded-xl font-mono text-xs min-w-0 max-w-full">
               <User className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
-              <span className="text-slate-500 dark:text-slate-400 text-[10px] hidden sm:inline">Agent:</span>
+              <span className="text-slate-500 dark:text-slate-400 text-[10px] hidden sm:inline">
+                {isFieldTech ? 'Tech:' : 'Agent:'}
+              </span>
               <span className="text-slate-900 dark:text-white font-bold font-sans truncate">
                 {activeUser?.fullName || activeUser?.username || 'Field Agent'}
               </span>
@@ -378,6 +394,113 @@ export const Header: React.FC<HeaderProps> = ({
             )}
           </div>
         </div>
+
+        {/* Role-Restricted Quick Tabs for BILLING_AGENT & FIELD_TECH */}
+        {(isBillingAgent || isFieldTech) && (
+          <div className="border-t border-slate-200/70 dark:border-slate-800/70 bg-slate-50/70 dark:bg-slate-900/50">
+            <div className="max-w-7xl mx-auto px-3 sm:px-6 lg:px-8 py-1.5 flex items-center gap-1.5 overflow-x-auto no-scrollbar">
+              <button
+                type="button"
+                onClick={() => setActiveTab('agent_portal')}
+                className={`shrink-0 flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer ${
+                  activeTab === 'agent_portal'
+                    ? 'bg-emerald-600 text-white shadow-sm'
+                    : 'text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800'
+                }`}
+              >
+                <Smartphone className="w-3.5 h-3.5" />
+                <span>{isFieldTech ? 'Field Dispatch' : 'Field Recovery'}</span>
+              </button>
+
+              {isBillingAgent && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('billing')}
+                    className={`shrink-0 flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer ${
+                      activeTab === 'billing'
+                        ? 'bg-indigo-600 text-white shadow-sm'
+                        : 'text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800'
+                    }`}
+                  >
+                    <CreditCard className="w-3.5 h-3.5" />
+                    <span>Fee Collection &amp; WhatsApp Receipts</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('users')}
+                    className={`shrink-0 flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer ${
+                      activeTab === 'users'
+                        ? 'bg-cyan-600 text-white shadow-sm'
+                        : 'text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800'
+                    }`}
+                  >
+                    <Users className="w-3.5 h-3.5" />
+                    <span>Subscriber Directory</span>
+                  </button>
+                </>
+              )}
+
+              {isFieldTech && perms.olt_panel && (
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('olt')}
+                  className={`shrink-0 flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer ${
+                    activeTab === 'olt'
+                      ? 'bg-cyan-600 text-white shadow-sm'
+                      : 'text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800'
+                  }`}
+                >
+                  <Layers className="w-3.5 h-3.5" />
+                  <span>VSOL OLT Optical Power</span>
+                </button>
+              )}
+
+              {isFieldTech && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('complaints')}
+                    className={`shrink-0 flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer ${
+                      activeTab === 'complaints'
+                        ? 'bg-amber-600 text-white shadow-sm'
+                        : 'text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800'
+                    }`}
+                  >
+                    <AlertTriangle className="w-3.5 h-3.5" />
+                    <span>Complaints</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('field_materials')}
+                    className={`shrink-0 flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer ${
+                      activeTab === 'field_materials'
+                        ? 'bg-emerald-600 text-white shadow-sm'
+                        : 'text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800'
+                    }`}
+                  >
+                    <Wrench className="w-3.5 h-3.5" />
+                    <span>Field Material Log</span>
+                  </button>
+                  {effectiveCanAccessGisMap && (
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab('fiber_gis')}
+                      className={`shrink-0 flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer ${
+                        activeTab === 'fiber_gis'
+                          ? 'bg-sky-600 text-white shadow-sm'
+                          : 'text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800'
+                      }`}
+                    >
+                      <MapPin className="w-3.5 h-3.5" />
+                      <span>Fiber GIS Map</span>
+                    </button>
+                  )}
+                </>
+              )}
+            </div>
+          </div>
+        )}
       </header>
     );
   }
@@ -959,6 +1082,14 @@ export const Header: React.FC<HeaderProps> = ({
               >
                 <Package className={`w-4 h-4 shrink-0 ${activeTab === 'inventory' ? 'text-white dark:text-indigo-300' : 'text-amber-500 dark:text-amber-400'}`} />
                 <span>Inventory &amp; Hardware</span>
+              </button>
+
+              <button
+                onClick={() => setActiveTab('settings')}
+                className={`shrink-0 whitespace-nowrap snap-start flex items-center gap-2 px-3 py-2 text-xs sm:text-sm font-medium rounded-xl transition cursor-pointer ${getTabClassName('settings', 'indigo')}`}
+              >
+                <Users className={`w-4 h-4 shrink-0 ${activeTab === 'settings' ? 'text-white dark:text-indigo-300' : 'text-cyan-500 dark:text-cyan-400'}`} />
+                <span>Team &amp; Logins</span>
               </button>
             </>
           )}

@@ -154,7 +154,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
       icon: CreditCard,
       badge: `${currencySymbol} Recv`,
       badgeColor: 'bg-indigo-950 text-indigo-300 border-indigo-800',
-      roles: ['ADMIN', 'MANAGER', 'DEALER', 'SUB_DEALER'],
+      roles: ['ADMIN', 'MANAGER', 'DEALER', 'SUB_DEALER', 'AGENT'],
     },
     {
       id: 'daily_cash_report' as ActiveTab,
@@ -199,7 +199,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
       icon: Layers,
       badge: `${onus.length} ONUs`,
       badgeColor: 'bg-emerald-950 text-emerald-300 border-emerald-800',
-      roles: ['ADMIN', 'MANAGER'],
+      roles: ['ADMIN', 'MANAGER', 'AGENT'],
     },
     {
       id: 'fiber_gis' as ActiveTab,
@@ -229,7 +229,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         criticalTickets.length > 0
           ? 'bg-rose-950 text-rose-300 border-rose-800 animate-pulse'
           : 'bg-slate-800 text-slate-300 border-slate-700',
-      roles: ['ADMIN', 'MANAGER', 'DEALER', 'SUB_DEALER'],
+      roles: ['ADMIN', 'MANAGER', 'DEALER', 'SUB_DEALER', 'AGENT'],
     },
     {
       id: 'agent_portal' as ActiveTab,
@@ -251,12 +251,22 @@ export const Sidebar: React.FC<SidebarProps> = ({
     },
     {
       id: 'users' as ActiveTab,
-      label: currentRole === 'DEALER' || currentRole === 'SUB_DEALER' ? 'My Subscribers' : 'User & Access Management',
-      subtitle: currentRole === 'DEALER' || currentRole === 'SUB_DEALER' ? 'Scoped PPPoE Directory' : 'Clients, Agents & Managers',
+      label:
+        currentRole === 'DEALER' || currentRole === 'SUB_DEALER'
+          ? 'My Subscribers'
+          : currentRole === 'AGENT'
+          ? 'Subscriber Directory'
+          : 'User & Access Management',
+      subtitle:
+        currentRole === 'DEALER' || currentRole === 'SUB_DEALER'
+          ? 'Scoped PPPoE Directory'
+          : currentRole === 'AGENT'
+          ? 'Accounts & Fee Lookup'
+          : 'Clients, Agents & Managers',
       icon: Users,
-      badge: 'Portal Passwords',
+      badge: currentRole === 'AGENT' ? 'Directory' : 'Portal Passwords',
       badgeColor: 'bg-cyan-950 text-cyan-300 border-cyan-800',
-      roles: ['ADMIN', 'DEALER', 'SUB_DEALER'],
+      roles: ['ADMIN', 'DEALER', 'SUB_DEALER', 'AGENT'],
     },
     {
       id: 'permissions' as ActiveTab,
@@ -296,23 +306,30 @@ export const Sidebar: React.FC<SidebarProps> = ({
     },
     {
       id: 'settings' as ActiveTab,
-      label: 'Settings',
-      subtitle: 'Carrier & SNMP Preferences',
+      label: currentRole === 'MANAGER' ? 'Team & Logins' : 'Settings',
+      subtitle: currentRole === 'MANAGER' ? 'Staff Accounts & Roles' : 'Carrier, Team & SNMP',
       icon: Settings,
-      badge: null,
-      badgeColor: '',
-      roles: ['ADMIN'], // Strictly hidden for Manager, Agent, Client
+      badge: currentRole === 'MANAGER' ? 'Staff' : null,
+      badgeColor: 'bg-indigo-950 text-indigo-300 border-indigo-800',
+      roles: ['ADMIN', 'MANAGER'],
     },
   ];
 
-  // Filter menu strictly by role + granular RBAC feature switches
+  // Filter menu strictly by role + tenant_role + granular RBAC feature switches
   const effectiveMenuRole = currentRole === 'SUPER_ADMIN' ? 'ADMIN' : currentRole;
+  const tenantRoleUpper = String(currentUser?.tenant_role || '').trim().toUpperCase();
   const menuItems = allMenuItems.filter((item) => {
     if (!item.roles.includes(effectiveMenuRole) && !item.roles.includes(currentRole)) return false;
     if (item.id === 'fiber_gis' && !effectiveCanAccessGisMap) return false;
     if (item.id === 'mikrotik' && !perms.mikrotik_panel) return false;
     if (item.id === 'olt' && !perms.olt_panel) return false;
     if (item.id === 'profit_expenses' && !perms.expenses_ledger) return false;
+    if (currentRole === 'AGENT') {
+      if (item.id === 'billing' && tenantRoleUpper !== 'BILLING_AGENT') return false;
+      if (item.id === 'users' && tenantRoleUpper !== 'BILLING_AGENT') return false;
+      if (item.id === 'complaints' && tenantRoleUpper !== 'FIELD_TECH') return false;
+      if (item.id === 'field_materials' && tenantRoleUpper === 'BILLING_AGENT') return false;
+    }
     return true;
   });
 

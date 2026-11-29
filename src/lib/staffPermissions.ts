@@ -32,6 +32,7 @@ export interface StaffPermissionSubject {
   id?: string | null;
   username?: string | null;
   role?: string | null;
+  tenant_role?: string | null;
   permissions?: Partial<StaffPermissions> | Record<string, any> | null;
   can_access_gis_map?: boolean | null;
   gis_map_permission?: string | null;
@@ -249,7 +250,10 @@ export const PERMISSION_CATEGORIES: PermissionCategoryMeta[] = [
 export function isStaffRoleEligibleForPermissions(role?: string | null): boolean {
   const r = String(role || '').trim().toUpperCase();
   return (
+    r === 'OWNER' ||
     r === 'MANAGER' ||
+    r === 'BILLING_AGENT' ||
+    r === 'FIELD_TECH' ||
     r === 'AGENT' ||
     r === 'FIELD_AGENT' ||
     r === 'TECHNICIAN' ||
@@ -263,8 +267,40 @@ export function isStaffRoleEligibleForPermissions(role?: string | null): boolean
 
 export function getDefaultPermissionsForRole(role?: string | null): StaffPermissions {
   const r = String(role || '').trim().toUpperCase();
-  if (r === 'ADMIN' || r === 'SUPER_ADMIN') return { ...ADMIN_FULL_PERMISSIONS };
+  if (r === 'ADMIN' || r === 'SUPER_ADMIN' || r === 'OWNER') return { ...ADMIN_FULL_PERMISSIONS };
   if (r === 'CLIENT') return { ...CLIENT_NO_PERMISSIONS };
+  if (r === 'BILLING_AGENT') {
+    return {
+      gis_map: 'none',
+      mikrotik_panel: false,
+      olt_panel: false,
+      outage_broadcast: false,
+      collect_fee: true,
+      edit_delete_invoice: false,
+      grace_and_shift: false,
+      bulk_billing: false,
+      expenses_ledger: false,
+      provision_pppoe: false,
+      view_passwords: false,
+      export_reports: true,
+    };
+  }
+  if (r === 'FIELD_TECH') {
+    return {
+      gis_map: 'view',
+      mikrotik_panel: false,
+      olt_panel: true,
+      outage_broadcast: false,
+      collect_fee: false,
+      edit_delete_invoice: false,
+      grace_and_shift: false,
+      bulk_billing: false,
+      expenses_ledger: false,
+      provision_pppoe: false,
+      view_passwords: false,
+      export_reports: false,
+    };
+  }
   if (r === 'DEALER') {
     return {
       gis_map: 'view',
@@ -507,7 +543,10 @@ export function resolveStaffPermissions(
   effectiveRole?: string | null
 ): StaffPermissions {
   const role = String(effectiveRole || user?.role || '').trim().toUpperCase();
-  if (role === 'ADMIN' || role === 'SUPER_ADMIN') return { ...ADMIN_FULL_PERMISSIONS };
+  const tenantRole = String(user?.tenant_role || '').trim().toUpperCase();
+  if (role === 'ADMIN' || role === 'SUPER_ADMIN' || tenantRole === 'OWNER') {
+    return { ...ADMIN_FULL_PERMISSIONS };
+  }
   if (role === 'CLIENT' || !role) return { ...CLIENT_NO_PERMISSIONS };
 
   const dbPerms =
@@ -516,7 +555,12 @@ export function resolveStaffPermissions(
   const localOverride = !hasDbKeys ? readLocalStaffPermissionsOverride(user) : null;
   const sourcePerms = hasDbKeys ? dbPerms : localOverride;
 
-  return normalizePermissionsObject(sourcePerms, role, {
+  const fallbackPermissionRole =
+    tenantRole === 'BILLING_AGENT' || tenantRole === 'FIELD_TECH' || tenantRole === 'MANAGER'
+      ? tenantRole
+      : role;
+
+  return normalizePermissionsObject(sourcePerms, fallbackPermissionRole, {
     can_access_gis_map: user?.can_access_gis_map,
     gis_map_permission: user?.gis_map_permission,
   });

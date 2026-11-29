@@ -17,12 +17,14 @@ export type TenantSubscriptionStatus = 'ACTIVE' | 'SUSPENDED';
 
 export interface TenantRecord {
   id: string;
+  slug?: string | null;
   company_name: string;
   owner_name?: string | null;
   tagline?: string | null;
   logo_url?: string | null;
   helpline_phone?: string | null;
   plan_name: SaasPlanKey | string;
+  plan_tier?: SaasPlanKey | string | null;
   max_subscribers: number;
   monthly_saas_fee: number;
   subscription_status: TenantSubscriptionStatus | string;
@@ -261,30 +263,41 @@ export function setActiveTenantProfile(profile: TenantRecord | null): void {
   }
 }
 
+export type TenantStaffRole = 'OWNER' | 'MANAGER' | 'BILLING_AGENT' | 'FIELD_TECH';
+
+export interface TenantUserRecord {
+  id: string;
+  tenant_id: string;
+  full_name: string;
+  username: string;
+  role: TenantStaffRole;
+  phone?: string | null;
+  is_active: boolean;
+  last_login_at?: string | null;
+  created_at?: string;
+}
+
+// Keep server-signed SaaS Bearer JWT strictly in JS memory (never persisted in localStorage)
+let inMemorySaasJwt: string | null = null;
+
 export function getStoredSaasJwt(): string | null {
-  if (typeof window === 'undefined') return null;
-  try {
-    const token = window.localStorage.getItem(SAAS_JWT_STORAGE_KEY);
-    return token && token.trim() ? token.trim() : null;
-  } catch {
-    return null;
-  }
+  return inMemorySaasJwt;
 }
 
 export function setStoredSaasJwt(token: string | null): void {
-  if (typeof window === 'undefined') return;
-  try {
-    if (!token) {
+  inMemorySaasJwt = token && token.trim() ? token.trim() : null;
+  if (typeof window !== 'undefined') {
+    try {
+      // Remove any legacy localStorage copy so Bearer JWTs never live in web storage
       window.localStorage.removeItem(SAAS_JWT_STORAGE_KEY);
-    } else {
-      window.localStorage.setItem(SAAS_JWT_STORAGE_KEY, token.trim());
+    } catch {
+      // ignore
     }
-  } catch {
-    // ignore
   }
 }
 
 export function clearTenantSessionState(): void {
+  inMemorySaasJwt = null;
   if (typeof window === 'undefined') return;
   try {
     window.sessionStorage.removeItem(IMPERSONATED_TENANT_STORAGE_KEY);
@@ -295,6 +308,90 @@ export function clearTenantSessionState(): void {
   } catch {
     // ignore
   }
+}
+
+/**
+ * Completely clears all tenant-scoped cached subscriber, billing, router, and session data
+ * from browser storage while preserving purely cosmetic UI preferences (theme).
+ * Guarantees zero data leakage when switching between two ISP accounts on the same browser.
+ */
+export function clearAllTenantCachedData(): void {
+  clearTenantSessionState();
+  resetTableTenantColumnCache();
+  if (typeof window === 'undefined') return;
+
+  const PRESERVE_KEYS = new Set(['theme', 'youthnet_theme', 'color-theme']);
+  const TENANT_CACHE_PREFIXES = [
+    'registered_',
+    'isp_',
+    'deleted_',
+    'youthnet_',
+    'netpulse_',
+    'mikrotik_',
+    'saas_',
+    'auth_',
+    'offline_',
+    'olt_',
+    'gis_',
+  ];
+
+  try {
+    const keysToRemove: string[] = [];
+    for (let i = 0; i < window.localStorage.length; i++) {
+      const k = window.localStorage.key(i);
+      if (!k || PRESERVE_KEYS.has(k)) continue;
+      if (TENANT_CACHE_PREFIXES.some((prefix) => k.startsWith(prefix))) {
+        keysToRemove.push(k);
+      }
+    }
+    keysToRemove.forEach((k) => window.localStorage.removeItem(k));
+  } catch {
+    // ignore storage errors
+  }
+
+  try {
+    window.sessionStorage.clear();
+  } catch {
+    // ignore
+  }
+}
+
+/**
+ * Generates a cryptographically strong, easy-to-read password (no ambiguous 0/O/1/l/I).
+ */
+export function generateStrongClientPassword(length = 12): string {
+  const upper = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
+  const lower = 'abcdefghijkmnopqrstuvwxyz';
+  const digits = '23456789';
+  const symbols = '@#$%&*!';
+  const all = upper + lower + digits + symbols;
+  const safeLen = Math.max(10, Math.min(24, length));
+
+  const pickIndex = (max: number): number => {
+    if (typeof window !== 'undefined' && window.crypto?.getRandomValues) {
+      const arr = new Uint32Array(1);
+      window.crypto.getRandomValues(arr);
+      return arr[0] % max;
+    }
+    return Math.floor(Math.random() * max);
+  };
+
+  const chars = [
+    upper[pickIndex(upper.length)],
+    lower[pickIndex(lower.length)],
+    digits[pickIndex(digits.length)],
+    symbols[pickIndex(symbols.length)],
+  ];
+  while (chars.length < safeLen) {
+    chars.push(all[pickIndex(all.length)]);
+  }
+  for (let i = chars.length - 1; i > 0; i--) {
+    const j = pickIndex(i + 1);
+    const tmp = chars[i];
+    chars[i] = chars[j];
+    chars[j] = tmp;
+  }
+  return chars.join('');
 }
 
 // Per-table schema fallback tracker: if an unmigrated Supabase table lacks `tenant_id` (42703),

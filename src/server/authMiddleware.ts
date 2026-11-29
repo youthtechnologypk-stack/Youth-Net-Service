@@ -2,7 +2,9 @@ import { Request, Response, NextFunction } from 'express';
 import crypto from 'crypto';
 import { JwtTokenPayload, SystemRole } from '../types/auth.ts';
 
-const JWT_SECRET = process.env.JWT_SECRET || 'netpulse_carrier_grade_super_secret_jwt_key_2026';
+const JWT_SECRET =
+  String(process.env.SAAS_JWT_SECRET || process.env.JWT_SECRET || '').trim() ||
+  crypto.randomBytes(32).toString('hex');
 
 // Extend Express Request interface to include authenticated user
 export interface AuthenticatedRequest extends Request {
@@ -45,7 +47,9 @@ export function verifyJwtToken(token: string): JwtTokenPayload | null {
       .update(`${b64Header}.${b64Payload}`)
       .digest('base64url');
 
-    if (!crypto.timingSafeEqual(Buffer.from(signature), Buffer.from(expectedSignature))) {
+    const sigBuf = Buffer.from(signature);
+    const expBuf = Buffer.from(expectedSignature);
+    if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
       return null;
     }
 

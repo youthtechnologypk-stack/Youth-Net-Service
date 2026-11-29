@@ -13,6 +13,12 @@ import {
   setImpersonatedTenant,
   setStoredSaasJwt,
 } from './tenantContext';
+import {
+  clearAllTenantCachedData,
+  getStoredActiveTenantId,
+  getStoredSaasJwt,
+  TenantRecord,
+} from './tenantState';
 import { getConfiguredWhatsAppGatewayUrl } from './whatsappRouting';
 import {
   USERS_STORAGE_KEY,
@@ -34,18 +40,42 @@ export interface AuthSessionData {
   fullName?: string;
 }
 
+export type AuthErrorCode =
+  | 'INVALID_CREDENTIALS'
+  | 'ACCOUNT_DISABLED'
+  | 'SUBSCRIPTION_EXPIRED'
+  | 'AMBIGUOUS_TENANT_USER'
+  | 'SERVER_ERROR';
+
+export interface LoginResult {
+  success: boolean;
+  user?: UserAccount;
+  token?: string;
+  tenant?: TenantRecord | null;
+  error?: string;
+  errorCode?: AuthErrorCode;
+}
+
 /**
- * Default Landing Route by Role
- * Requirement:
- * 'AGENT' -> /agent/portal
- * 'CLIENT' -> /client/portal
- * 'ADMIN' -> /admin/noc
- * 'MANAGER' -> /manager/dashboard
+ * Default Landing Route by Role & Tenant Staff Role
+ * - SUPER_ADMIN -> /admin/noc (Main Dashboard with Super Admin Console switch enabled)
+ * - OWNER (ADMIN) -> /admin/noc
+ * - MANAGER -> /manager/dashboard
+ * - BILLING_AGENT -> /billing (Subscriber Directory, Fee Collection & WhatsApp Receipts)
+ * - FIELD_TECH -> /olt (Live OLT Optical Signal dBm, LOS Alerts & Field Complaints)
+ * - AGENT -> /agent/portal
+ * - CLIENT -> /client/portal
  */
-export function getLandingRouteForRole(role: SystemRole): string {
+export function getLandingRouteForRole(role: SystemRole, user?: Pick<UserAccount, 'tenant_role'> | null): string {
+  const tenantRole = String(user?.tenant_role || '').trim().toUpperCase();
+  if (role === 'AGENT') {
+    if (tenantRole === 'BILLING_AGENT') return '/billing';
+    if (tenantRole === 'FIELD_TECH') return '/olt';
+    return '/agent/portal';
+  }
   switch (role) {
     case 'SUPER_ADMIN':
-      return '/saas-tenants';
+      return '/admin/noc';
     case 'ADMIN':
       return '/admin/noc';
     case 'MANAGER':
@@ -54,8 +84,6 @@ export function getLandingRouteForRole(role: SystemRole): string {
       return '/dealers';
     case 'SUB_DEALER':
       return '/billing';
-    case 'AGENT':
-      return '/agent/portal';
     case 'CLIENT':
       return '/client/portal';
     default:
@@ -192,13 +220,52 @@ export function isRouteAllowedForRole(
       'field_materials',
       'field-materials',
       'logs',
+      'settings',
     ];
-    const managerForbidden = ['settings', 'architecture', 'users', 'permissions', 'dealers'];
+    const managerForbidden = ['architecture', 'users', 'permissions', 'dealers'];
     if (managerForbidden.some((f) => clean.includes(f))) return false;
     return managerAllowed.some((a) => clean.includes(a));
   }
 
   if (role === 'AGENT') {
+    const tenantRole = String(user?.tenant_role || '').trim().toUpperCase();
+    if (tenantRole === 'BILLING_AGENT') {
+      const billingAllowed = [
+        'agent',
+        'agent/portal',
+        'agent_portal',
+        'billing',
+        'users',
+        'subscribers',
+        'whatsapp_gateway',
+        'whatsapp',
+        'mobile',
+        'collections',
+      ];
+      const billingDenied = ['olt', 'mikrotik', 'fiber_gis', 'fiber-gis', 'gis', 'settings', 'profit_expenses', 'complaints', 'field_materials'];
+      if (billingDenied.some((d) => clean === d || clean.includes(d))) return false;
+      return billingAllowed.some((a) => clean === a || clean.includes(a));
+    }
+    if (tenantRole === 'FIELD_TECH') {
+      const techAllowed = [
+        'agent',
+        'agent/portal',
+        'agent_portal',
+        'olt',
+        'complaints',
+        'field_materials',
+        'field-materials',
+        'fiber_gis',
+        'fiber-gis',
+        'gis',
+        'mobile',
+        'tickets',
+        'ont_checker',
+      ];
+      const techDenied = ['billing', 'settings', 'profit_expenses', 'daily_cash_report', 'mikrotik'];
+      if (techDenied.some((d) => clean === d || clean.includes(d))) return false;
+      return techAllowed.some((a) => clean === a || clean.includes(a));
+    }
     const agentAllowed = ['agent', 'agent/portal', 'agent_portal', 'field_materials', 'field-materials', 'mobile', 'tickets', 'collections', 'ont_checker'];
     return agentAllowed.some((a) => clean === a || clean.includes(a));
   }
@@ -232,7 +299,8 @@ const DEFAULT_ADMIN_USER: UserAccount = {
 export function getStoredUser(): UserAccount | null {
   if (typeof window === 'undefined') return null;
   try {
-    const raw = localStorage.getItem(AUTH_STORAGE_KEY);
+    const raw =
+      localStorage.getItem(AUTH_STORAGE_KEY) || sessionStorage.getItem(AUTH_STORAGE_KEY);
     if (!raw) {
       return null;
     }
@@ -246,6 +314,7 @@ export function getStoredUser(): UserAccount | null {
         displayName: u.displayName || u.fullName || u.username,
         phone: u.phone || '+92 300 0000000',
         role: u.role,
+        tenant_role: u.tenant_role || parsed.tenant_role || null,
         tenant_id: sanitizeTenantSlug(u.tenant_id || parsed.tenant_id) || DEFAULT_TENANT_ID,
         area: u.area || u.assignedArea || 'Central Zone',
         assignedArea: u.area || u.assignedArea || 'Central Zone',
@@ -286,12 +355,15 @@ export function getStoredUser(): UserAccount | null {
 }
 
 /**
- * Get stored JWT auth token
+ * Get active auth token (prefers in-memory signed Bearer JWT; never persists raw JWTs to web storage)
  */
 export function getStoredToken(): string | null {
+  const memJwt = getStoredSaasJwt();
+  if (memJwt) return memJwt;
   if (typeof window === 'undefined') return null;
   try {
-    const raw = localStorage.getItem(AUTH_STORAGE_KEY);
+    const raw =
+      localStorage.getItem(AUTH_STORAGE_KEY) || sessionStorage.getItem(AUTH_STORAGE_KEY);
     if (!raw) return null;
     const parsed: any = JSON.parse(raw);
     return parsed.token || null;
@@ -301,9 +373,15 @@ export function getStoredToken(): string | null {
 }
 
 /**
- * Save auth session to localStorage and track authentic session role
+ * Save auth session metadata (localStorage when rememberMe=true, sessionStorage when false).
+ * Signed Bearer JWTs are stored strictly in JS memory (never written to localStorage/sessionStorage).
  */
-export function saveAuthSession(token: string, user: UserAccount, isRoleSimulation = false): void {
+export function saveAuthSession(
+  token: string,
+  user: UserAccount,
+  isRoleSimulation = false,
+  rememberMe = true
+): void {
   if (typeof window === 'undefined') return;
   try {
     const resolvedTenantId = sanitizeTenantSlug(user.tenant_id) || DEFAULT_TENANT_ID;
@@ -311,23 +389,37 @@ export function saveAuthSession(token: string, user: UserAccount, isRoleSimulati
       ...user,
       tenant_id: resolvedTenantId,
     };
-    localStorage.setItem(
-      AUTH_STORAGE_KEY,
-      JSON.stringify({
-        token,
-        user: normalizedUser,
-        username: normalizedUser.username,
-        role: normalizedUser.role,
-        tenant_id: resolvedTenantId,
-        fullName: normalizedUser.fullName || normalizedUser.displayName,
-      })
-    );
+
+    // Keep signed JWTs strictly in JS memory; store only a non-secret session marker in browser storage
+    const isSignedJwt = typeof token === 'string' && token.split('.').length === 3;
+    if (isSignedJwt) {
+      setStoredSaasJwt(token);
+    }
+    const storedSessionMarker = isSignedJwt
+      ? `saas_session_${Date.now()}_${normalizedUser.id}`
+      : token;
+
+    const payload = JSON.stringify({
+      token: storedSessionMarker,
+      user: normalizedUser,
+      username: normalizedUser.username,
+      role: normalizedUser.role,
+      tenant_role: normalizedUser.tenant_role || null,
+      tenant_id: resolvedTenantId,
+      fullName: normalizedUser.fullName || normalizedUser.displayName,
+      remembered: rememberMe,
+    });
+
+    if (rememberMe) {
+      localStorage.setItem(AUTH_STORAGE_KEY, payload);
+      sessionStorage.removeItem(AUTH_STORAGE_KEY);
+    } else {
+      sessionStorage.setItem(AUTH_STORAGE_KEY, payload);
+      localStorage.removeItem(AUTH_STORAGE_KEY);
+    }
+
     if (!isRoleSimulation) {
-      if (normalizedUser.role === 'SUPER_ADMIN' || normalizedUser.role === 'ADMIN') {
-        sessionStorage.setItem('auth_original_role', normalizedUser.role);
-      } else {
-        sessionStorage.setItem('auth_original_role', normalizedUser.role);
-      }
+      sessionStorage.setItem('auth_original_role', normalizedUser.role);
     }
   } catch {}
 }
@@ -353,40 +445,49 @@ export function isOriginalAdminSession(): boolean {
 }
 
 /**
- * Clear auth session from storage
+ * Clear auth session, signed JWT, tenant state, and all cached subscriber/ISP data completely.
  */
 export function clearAuthSession(): void {
   if (typeof window === 'undefined') return;
   localStorage.removeItem(AUTH_STORAGE_KEY);
+  sessionStorage.removeItem(AUTH_STORAGE_KEY);
   sessionStorage.removeItem('auth_original_role');
   setImpersonatedTenant(null);
   clearTenantSessionState();
-  sessionStorage.clear();
+  clearAllTenantCachedData();
   try {
-    localStorage.removeItem('netpulse_active_subscriber_session');
-    localStorage.removeItem('netpulse_agent_filter');
     window.dispatchEvent(new Event('youthnet_auth_changed'));
     window.dispatchEvent(new Event('storage'));
   } catch {}
 }
 
 /**
- * API Login Authentication Handler
- * Authenticates directly against Supabase PostgreSQL (portal_users) with repository & local fallbacks
+ * Multi-Tenant SaaS Login Authentication Handler
+ * Authenticates via tenant-aware POST /api/auth/login (splitting username@company-code),
+ * with legacy Supabase portal_users & offline fallbacks when backend API is unreachable.
  */
 export async function apiLogin(
   username: string,
-  password: string
-): Promise<{ success: boolean; user?: UserAccount; token?: string; error?: string }> {
+  password: string,
+  options?: { rememberMe?: boolean }
+): Promise<LoginResult> {
+  const rememberMe = options?.rememberMe !== false;
   const enteredUser = (username || '').trim().toLowerCase();
   const enteredPass = (password || '').trim();
 
   if (!enteredUser || !enteredPass) {
-    return { success: false, error: 'Please enter both username and password.' };
+    return {
+      success: false,
+      errorCode: 'INVALID_CREDENTIALS',
+      error: 'Please enter both Login ID and password.',
+    };
   }
 
   const LEGACY_ADMIN_PASSWORDS = ['admin123', 'P@ssword', 'admin@123'];
-  const isAdminIdentifier = enteredUser === 'admin' || enteredUser === 'admin@youthnet.pk';
+  const isAdminIdentifier =
+    enteredUser === 'admin' ||
+    enteredUser === 'superadmin' ||
+    enteredUser === 'admin@youthnet.pk';
 
   if (isAdminIdentifier && LEGACY_ADMIN_PASSWORDS.includes(enteredPass)) {
     storageService.logAuditEvent({
@@ -397,7 +498,135 @@ export async function apiLogin(
       severity: 'WARNING',
       details: `Deprecated admin password rejected for "${username}".`,
     });
-    return { success: false, error: 'Invalid username or password. Please verify your credentials.' };
+    return {
+      success: false,
+      errorCode: 'INVALID_CREDENTIALS',
+      error: 'Invalid credentials. Please verify your Login ID and password.',
+    };
+  }
+
+  // 0. Primary Multi-Tenant SaaS Backend Authentication (POST /api/auth/login)
+  try {
+    const authRes = await fetch('/api/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: enteredUser, password: enteredPass }),
+    });
+    const authData = await authRes.json().catch(() => null);
+
+    if (authRes.ok && authData?.success && authData?.user) {
+      const apiUser = authData.user;
+      const effectiveRole = (String(apiUser.role || 'CLIENT').toUpperCase() || 'CLIENT') as SystemRole;
+      const resolvedTenantId =
+        sanitizeTenantSlug(apiUser.tenant_id || authData.tenant?.id) || DEFAULT_TENANT_ID;
+      const tenantRole = apiUser.tenant_role || null;
+
+      // If switching from another ISP tenant on the same browser, purge previous tenant caches first
+      const previousTenantId = getStoredActiveTenantId();
+      if (previousTenantId && previousTenantId !== resolvedTenantId) {
+        clearAllTenantCachedData();
+      }
+
+      const resolvedPerms = resolveStaffPermissions(
+        {
+          id: apiUser.id,
+          username: apiUser.username,
+          role: effectiveRole,
+          tenant_role: tenantRole,
+          permissions: apiUser.permissions,
+          can_access_gis_map: apiUser.can_access_gis_map,
+          gis_map_permission: apiUser.gis_map_permission,
+        },
+        effectiveRole
+      );
+
+      const userAccount: UserAccount = {
+        id: apiUser.id,
+        username: apiUser.username,
+        fullName: apiUser.fullName || apiUser.full_name || apiUser.username,
+        displayName: apiUser.displayName || apiUser.fullName || apiUser.username,
+        phone: apiUser.phone || '+92 300 0000000',
+        role: effectiveRole,
+        tenant_role: tenantRole,
+        tenant_id: resolvedTenantId,
+        area: apiUser.area || 'Central NOC Core',
+        assignedArea: apiUser.area || 'Central NOC Core',
+        cashInHand: Number(apiUser.cashInHand ?? apiUser.cash_in_hand ?? 0),
+        balance: Number(apiUser.cashInHand ?? apiUser.cash_in_hand ?? 0),
+        email:
+          apiUser.email ||
+          (String(apiUser.username || '').includes('@')
+            ? apiUser.username
+            : `${apiUser.username}@${resolvedTenantId}.isp`),
+        isActive: apiUser.isActive !== false,
+        can_access_gis_map: resolvedPerms.gis_map !== 'none',
+        gis_map_permission: resolvedPerms.gis_map,
+        permissions: resolvedPerms,
+        tier_level: apiUser.tier_level || null,
+        parent_dealer_id: apiUser.parent_dealer_id || null,
+        dealer_id: apiUser.dealer_id || null,
+        wallet_balance: Number(apiUser.wallet_balance ?? 0),
+        credit_limit: Number(apiUser.credit_limit ?? 0),
+        bandwidth_pool_cap_mbps: Number(apiUser.bandwidth_pool_cap_mbps ?? 0),
+        max_active_users: Number(apiUser.max_active_users ?? 0),
+        can_create_subdealers: Boolean(apiUser.can_create_subdealers),
+        company_name: authData.tenant?.company_name || apiUser.company_name || null,
+        createdAt: apiUser.createdAt || new Date().toISOString(),
+      };
+
+      setImpersonatedTenant(null);
+      let activeTenant: TenantRecord | null = authData.tenant || null;
+      if (activeTenant) {
+        setActiveTenantProfile(activeTenant);
+      } else {
+        const { tenant: loadedTenant } = await fetchTenantById(resolvedTenantId);
+        activeTenant = loadedTenant;
+        setActiveTenantProfile(loadedTenant);
+      }
+
+      if (typeof authData.token === 'string' && authData.token.includes('.')) {
+        setStoredSaasJwt(authData.token);
+      }
+
+      saveAuthSession(authData.token || `saas_session_${Date.now()}_${apiUser.id}`, userAccount, false, rememberMe);
+
+      storageService.logAuditEvent({
+        actor: userAccount.username,
+        actorRole: effectiveRole,
+        actionType: 'AUTH_LOGIN',
+        actionTitle: tenantRole
+          ? `Tenant Staff Authenticated (${tenantRole})`
+          : 'User Authenticated via Multi-Tenant SaaS Gateway',
+        target: getLandingRouteForRole(effectiveRole, userAccount),
+        severity: 'SUCCESS',
+        details: `Account @${userAccount.username} (${tenantRole || effectiveRole}) signed in to tenant "${resolvedTenantId}".`,
+      });
+
+      return { success: true, user: userAccount, token: authData.token, tenant: activeTenant };
+    }
+
+    if (authRes.status === 403 && authData?.error) {
+      return {
+        success: false,
+        errorCode: (authData.errorCode as AuthErrorCode) || (authData.subscriptionLocked ? 'SUBSCRIPTION_EXPIRED' : 'ACCOUNT_DISABLED'),
+        tenant: authData.tenant || null,
+        error: authData.error,
+      };
+    }
+
+    if (
+      authRes.status === 401 &&
+      authData?.error &&
+      (authData.authSource === 'tenant_users' || authData.errorCode === 'AMBIGUOUS_TENANT_USER')
+    ) {
+      return {
+        success: false,
+        errorCode: (authData.errorCode as AuthErrorCode) || 'INVALID_CREDENTIALS',
+        error: authData.error,
+      };
+    }
+  } catch {
+    // Backend API unreachable (e.g. static preview) — fall through to Supabase portal_users check
   }
 
   // 1. Direct Authentication against Supabase PostgreSQL portal_users table (unscoped so ALL tenants can log in)
@@ -510,12 +739,16 @@ export async function apiLogin(
       };
 
       // Resolve and hydrate the tenant's white-label branding & subscription status immediately
+      const prevTenantId = getStoredActiveTenantId();
+      if (prevTenantId && prevTenantId !== resolvedTenantId) {
+        clearAllTenantCachedData();
+      }
       setImpersonatedTenant(null);
       const { tenant: loadedTenant } = await fetchTenantById(resolvedTenantId);
       setActiveTenantProfile(loadedTenant);
 
       const token = `supabase_token_${Date.now()}_${user.id}`;
-      saveAuthSession(token, userAccount);
+      saveAuthSession(token, userAccount, false, rememberMe);
 
       // Non-blocking signed SaaS tenant JWT exchange with backend gateway (when configured)
       try {
@@ -557,12 +790,12 @@ export async function apiLogin(
         actorRole: effectiveRole,
         actionType: 'AUTH_LOGIN',
         actionTitle: 'User Authenticated via Supabase PostgreSQL',
-        target: getLandingRouteForRole(effectiveRole),
+        target: getLandingRouteForRole(effectiveRole, userAccount),
         severity: 'SUCCESS',
         details: `Account @${user.username} (${effectiveRole}) signed in to tenant "${resolvedTenantId}".`,
       });
 
-      return { success: true, user: userAccount, token };
+      return { success: true, user: userAccount, token, tenant: loadedTenant };
     }
   } catch (sbErr) {
     console.warn('Supabase authentication check failed, trying local repository:', sbErr);
@@ -572,43 +805,17 @@ export async function apiLogin(
   // Also checks MikroTik secrets array if subscriber
   const repoResult = authenticateAgainstRepository(enteredUser, enteredPass);
   if (repoResult.success && repoResult.user) {
-    saveAuthSession(repoResult.token || `session_${Date.now()}`, repoResult.user);
+    saveAuthSession(repoResult.token || `session_${Date.now()}`, repoResult.user, false, rememberMe);
     storageService.logAuditEvent({
       actor: repoResult.user.username,
       actorRole: repoResult.user.role,
       actionType: 'AUTH_LOGIN',
       actionTitle: 'User Authenticated Session',
-      target: getLandingRouteForRole(repoResult.user.role),
+      target: getLandingRouteForRole(repoResult.user.role, repoResult.user),
       severity: 'SUCCESS',
       details: `Account @${repoResult.user.username} signed in successfully.`,
     });
     return { success: true, user: repoResult.user, token: repoResult.token };
-  }
-
-  // 2. Fallback to server API if available
-  try {
-    const res = await fetch('/api/auth/login', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ username: enteredUser, password: enteredPass }),
-    });
-
-    const data = await res.json();
-    if (res.ok && data.success && data.user) {
-      saveAuthSession(data.token, data.user);
-      storageService.logAuditEvent({
-        actor: data.user.username,
-        actorRole: data.user.role,
-        actionType: 'AUTH_LOGIN',
-        actionTitle: 'User Authenticated Session',
-        target: getLandingRouteForRole(data.user.role),
-        severity: 'SUCCESS',
-        details: `Account @${data.user.username} signed in successfully via server DB.`,
-      });
-      return { success: true, user: data.user, token: data.token };
-    }
-  } catch (err: any) {
-    // Network or server offline - continue with repository error
   }
 
   // Log failed authentication attempt
@@ -621,7 +828,11 @@ export async function apiLogin(
     details: `Failed sign-in attempt for username "${username}".`,
   });
 
-  return { success: false, error: 'Invalid username or password. Please verify your credentials.' };
+  return {
+    success: false,
+    errorCode: 'INVALID_CREDENTIALS',
+    error: 'Invalid credentials. Please verify your Login ID and password.',
+  };
 }
 
 /**

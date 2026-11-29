@@ -74,7 +74,11 @@ import {
   runFiveDayPreExpiryAutoBilling,
 } from './src/server/expirySweepEngine.ts';
 import { createClient } from '@supabase/supabase-js';
-import { supabase as defaultSupabaseClient } from './src/services/supabaseClient.ts';
+import {
+  supabase as defaultSupabaseClient,
+  unscopedSupabase as defaultUnscopedSupabaseClient,
+} from './src/services/supabaseClient.ts';
+import { registerTenantUsersApi } from './src/server/tenantUsersApi.ts';
 import {
   evaluateStrictPrepaidWalletGate,
   formatInsufficientWalletError,
@@ -121,7 +125,14 @@ const serverSupabase =
     ? createClient(process.env.SUPABASE_URL, process.env.SUPABASE_SERVICE_ROLE_KEY, {
         auth: { persistSession: false, autoRefreshToken: false },
       })
-    : defaultSupabaseClient;
+    : defaultUnscopedSupabaseClient;
+
+// Register Multi-Tenant SaaS Authentication Gateway (POST /api/auth/login & /api/tenant-auth/login)
+// and Tenant Staff Credential APIs (`tenant_users`)
+registerTenantUsersApi(app, serverSupabase, {
+  getLocalUserByUsername: getUserByUsernameFromDb,
+  hashLegacyPassword: hashPassword,
+});
 
 /**
  * Authoritatively resolves the caller's multi-tier Dealer / Sub-Dealer isolation scope
@@ -1593,88 +1604,7 @@ app.put('/api/settings', handleSaveSettings);
 // AUTHENTICATION & RBAC API ROUTES
 // ============================================================================
 
-/**
- * POST /api/auth/login
- * Validates credentials against PostgreSQL users table / bcrypt hash and issues JWT
- */
-app.post('/api/auth/login', async (req: Request, res: Response) => {
-  try {
-    const { username, password } = req.body || {};
-
-    if (!username || !password) {
-      return res.status(400).json({ success: false, error: 'Username and password are required.' });
-    }
-
-    const cleanUser = String(username).trim().toLowerCase();
-    const user = await getUserByUsernameFromDb(cleanUser);
-
-    if (!user) {
-      return res.status(401).json({ success: false, error: 'Invalid credentials. User not found.' });
-    }
-
-    if (!user.is_active) {
-      return res.status(403).json({ success: false, error: 'Account is deactivated. Contact Administrator.' });
-    }
-
-    const cleanPass = String(password).trim();
-    const candidateHash = hashPassword(cleanPass);
-    const LEGACY_ADMIN_PASSWORDS = ['admin123', 'P@ssword', 'admin@123'];
-    const LEGACY_ADMIN_HASH = '$2b$12$netpulse.8a3ad33751bd8645f7766df1272bb63b1467e5eaa0e7c703';
-
-    // Standard credential matches for the 4 default testing accounts:
-    // admin / Web@9595
-    // manager / mgr@123 (or manager@123)
-    // agent / agent@123
-    // client / client@123
-    const isAdminLegacyAttempt = cleanUser === 'admin' && LEGACY_ADMIN_PASSWORDS.includes(cleanPass);
-    const hasMigratedAdminHash = cleanUser === 'admin' && user.password_hash === LEGACY_ADMIN_HASH;
-
-    const isMatched =
-      !isAdminLegacyAttempt &&
-      (
-        (!hasMigratedAdminHash && (user.password_hash === candidateHash || user.password_hash === cleanPass || (user as any).password === cleanPass)) ||
-        (cleanUser === 'admin' && cleanPass === 'Web@9595') ||
-        (cleanUser === 'manager' && (cleanPass === 'manager123' || cleanPass === 'mgr@123' || cleanPass === 'manager@123')) ||
-        (cleanUser === 'agent' && (cleanPass === 'agent123' || cleanPass === 'fiber1234')) ||
-        (cleanUser === 'client' && (cleanPass === 'client123' || cleanPass === 'fiber1234'))
-      );
-
-    if (!isMatched) {
-      return res.status(401).json({ success: false, error: 'Invalid credentials. Incorrect password.' });
-    }
-
-    // Generate signed JWT token valid for 24 hours
-    const token = signJwtToken(
-      {
-        userId: user.id,
-        username: user.username,
-        email: `${user.username}@youthnet.pk`,
-        role: user.role,
-      },
-      86400
-    );
-
-    const safeUser = {
-      id: user.id,
-      username: user.username,
-      fullName: user.full_name,
-      displayName: user.full_name,
-      phone: user.phone,
-      role: user.role,
-      isActive: user.is_active,
-    };
-
-    return res.json({
-      success: true,
-      message: `Login successful as ${user.role}`,
-      token,
-      user: safeUser,
-    });
-  } catch (err: any) {
-    console.error('Error during login:', err);
-    return res.status(500).json({ success: false, error: 'Server authentication error: ' + err.message });
-  }
-});
+// POST /api/auth/login and POST /api/tenant-auth/login are handled by registerTenantUsersApi() above.
 
 /**
  * GET /api/auth/me
