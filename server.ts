@@ -113,6 +113,24 @@ const PORT = 3000;
 app.use(express.json());
 app.use(express.urlencoded({ extended: false }));
 
+// Open CORS & OPTIONS preflight support for /api/* routes
+app.use('/api', (req: Request, res: Response, next: NextFunction) => {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader(
+    'Access-Control-Allow-Headers',
+    'Content-Type, Authorization, x-tenant-id, x-pairing-code, x-tenant-company, x-portal-user-id, x-portal-username'
+  );
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+  if (req.method === 'OPTIONS') {
+    return res.sendStatus(204);
+  }
+  return next();
+});
+
+app.get('/api/health', (_req: Request, res: Response) => {
+  return res.json({ ok: true, service: 'YouthNet Gateway & OLT Bridge' });
+});
+
 // Initialize Database (PostgreSQL if available, synchronized with persistent disk storage)
 initPostgres()
   .then(() => seedDefaultUsersInDb())

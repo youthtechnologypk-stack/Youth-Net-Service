@@ -1686,32 +1686,19 @@ async function resolveActor(req) {
 
 const app = express();
 
-const allowedOriginsEnv = String(process.env.ALLOWED_ORIGINS || '*').trim();
-const allowedHeadersList = [
-  'Content-Type',
-  'Authorization',
-  'x-tenant-id',
-  'x-tenant-company',
-  'x-portal-user-id',
-  'x-portal-username',
-];
-const corsOptions =
-  allowedOriginsEnv === '*'
-    ? {
-        origin: '*',
-        methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-        allowedHeaders: allowedHeadersList,
-      }
-    : {
-        origin: allowedOriginsEnv
-          .split(',')
-          .map((o) => o.trim())
-          .filter(Boolean),
-        methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-        allowedHeaders: allowedHeadersList,
-      };
-
-app.use(cors(corsOptions));
+// Open CORS middleware for all routes including OPTIONS preflight requests
+app.use((req, res, next) => {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader(
+    'Access-Control-Allow-Headers',
+    'Content-Type, Authorization, x-tenant-id, x-pairing-code, x-tenant-company, x-portal-user-id, x-portal-username'
+  );
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+  if (req.method === 'OPTIONS') {
+    return res.sendStatus(204);
+  }
+  return next();
+});
 app.use(express.json({ limit: '2mb' }));
 
 // Strict Multi-Tenant Guard Middleware: validates x-tenant-id & verified Bearer JWT tenant claim
@@ -1820,11 +1807,18 @@ app.post('/api/auth/tenant-token', async (req, res) => {
   }
 });
 
-// 1. Health Check
+// 1. General Gateway & OLT Bridge Health Check
+app.get('/api/health', (_req, res) => {
+  return res.json({ ok: true, service: 'YouthNet Gateway & OLT Bridge' });
+});
+
+// 1B. WhatsApp Gateway Health Check
 app.get('/api/whatsapp/health', (req, res) => {
   const connectedCount = getConnectedUserIds().size;
   res.json({
     success: true,
+    ok: true,
+    service: 'YouthNet Gateway & OLT Bridge',
     status: 'online',
     engine: 'baileys-standalone-multi-session',
     multiTenantGuard: true,
@@ -2890,7 +2884,8 @@ function startGatewayServer(targetPort, allowFallbackTo3001 = true) {
     activeHttpServer = server;
     console.log(`[Baileys-Gateway] Multi-Session WhatsApp Gateway listening on http://0.0.0.0:${targetPort}`);
     console.log(`[Baileys-Gateway] Auth persistence: Supabase PostgreSQL (${WHATSAPP_AUTH_SESSIONS_TABLE})`);
-    console.log(`[Baileys-Gateway] Health check: http://localhost:${targetPort}/api/whatsapp/health`);
+    console.log(`[Baileys-Gateway] Health check: http://localhost:${targetPort}/api/health`);
+    console.log(`[Baileys-Gateway] WhatsApp health: http://localhost:${targetPort}/api/whatsapp/health`);
     restorePersistedSessions().catch((err) => {
       console.warn('[Baileys-Gateway] Startup restore error:', err?.message);
     });
