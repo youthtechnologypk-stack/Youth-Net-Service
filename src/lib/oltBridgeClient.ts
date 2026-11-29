@@ -1,4 +1,5 @@
 import { buildPortalAuthHeaders, getConfiguredWhatsAppGatewayUrl } from './whatsappRouting';
+import { getActiveTenantId, getStoredSaasJwt } from './tenantState';
 
 export interface OltBridgeRecord {
   id: string;
@@ -49,6 +50,7 @@ export interface OltBridgeStatusResponse {
   ok: boolean;
   schemaMissing?: boolean;
   tenantId?: string;
+  pairingCode?: string | null;
   canRotatePairing?: boolean;
   bridge?: OltBridgeRecord | null;
   olts: BridgedOltRecord[];
@@ -132,6 +134,17 @@ CREATE POLICY "Service role full access olts" ON public.olts FOR ALL USING (true
 DROP POLICY IF EXISTS "Service role full access olt_onus" ON public.olt_onus;
 CREATE POLICY "Service role full access olt_onus" ON public.olt_onus FOR ALL USING (true) WITH CHECK (true);`;
 
+function isStaticHostingOrigin(): boolean {
+  if (typeof window === 'undefined') return false;
+  const host = String(window.location?.hostname || '').toLowerCase();
+  return (
+    host.endsWith('.netlify.app') ||
+    host.endsWith('.vercel.app') ||
+    host.endsWith('.pages.dev') ||
+    host.endsWith('.github.io')
+  );
+}
+
 export function getOltBridgeReceiverUrl(): string {
   const configuredGateway = getConfiguredWhatsAppGatewayUrl();
   if (configuredGateway && /^https?:\/\//i.test(configuredGateway)) {
@@ -143,26 +156,82 @@ export function getOltBridgeReceiverUrl(): string {
   return '/api/olt/bridge-sync';
 }
 
-async function fetchBridgeApi<T>(path: string, init: RequestInit = {}): Promise<T> {
+function buildOltBridgeHeaders(extra?: HeadersInit): Record<string, string> {
   const headers: Record<string, string> = {
     ...buildPortalAuthHeaders(),
-    ...(init.headers ? (init.headers as Record<string, string>) : {}),
+    'x-tenant-id': getActiveTenantId(),
   };
-
-  // Prefer local portal Express server first; if unavailable, fall back to configured gateway URL
-  try {
-    const res = await fetch(path, { ...init, headers });
-    const data = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
-    return data as T;
-  } catch {
-    const gateway = getConfiguredWhatsAppGatewayUrl();
-    if (gateway && /^https?:\/\//i.test(gateway)) {
-      const res = await fetch(`${gateway.replace(/\/+$/, '')}${path}`, { ...init, headers });
-      const data = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
-      return data as T;
-    }
-    throw new Error('Unable to reach OLT Bridge API.');
+  const saasJwt = getStoredSaasJwt();
+  if (saasJwt) {
+    headers['Authorization'] = `Bearer ${saasJwt}`;
   }
+  if (extra && typeof extra === 'object' && !Array.isArray(extra)) {
+    Object.assign(headers, extra as Record<string, string>);
+  }
+  return headers;
+}
+
+async function tryJsonFetch<T>(
+  url: string,
+  init: RequestInit,
+  headers: Record<string, string>
+): Promise<{ matched: boolean; status: number; data?: T }> {
+  const res = await fetch(url, { ...init, headers });
+  const contentType = String(res.headers.get('content-type') || '').toLowerCase();
+  const isJson = contentType.includes('application/json');
+
+  // Treat HTTP 404 or non-JSON SPA HTML fallback (e.g. Netlify /* -> index.html) as unmatched route
+  if (res.status === 404 || !isJson) {
+    return { matched: false, status: res.status };
+  }
+
+  const data = (await res.json().catch(() => null)) as T | null;
+  if (!data || typeof data !== 'object') {
+    return { matched: false, status: res.status };
+  }
+  return { matched: true, status: res.status, data };
+}
+
+async function fetchBridgeApi<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const headers = buildOltBridgeHeaders(init.headers);
+  const configuredGateway = getConfiguredWhatsAppGatewayUrl();
+  const gatewayUrl =
+    configuredGateway && /^https?:\/\//i.test(configuredGateway)
+      ? `${configuredGateway.replace(/\/+$/, '')}${path}`
+      : null;
+
+  // On static SPA hosts (Netlify/Vercel), call the configured Railway gateway first.
+  // On integrated Node hosts, try same-origin first and fall back to configured gateway on 404/HTML/network error.
+  const candidates: string[] = [];
+  if (gatewayUrl && isStaticHostingOrigin()) {
+    candidates.push(gatewayUrl, path);
+  } else if (gatewayUrl) {
+    candidates.push(path, gatewayUrl);
+  } else {
+    candidates.push(path);
+  }
+
+  let lastStatus = 0;
+  let lastError: string | null = null;
+  for (const url of candidates) {
+    try {
+      const attempt = await tryJsonFetch<T>(url, init, headers);
+      if (attempt.matched && attempt.data) {
+        return attempt.data;
+      }
+      lastStatus = attempt.status;
+    } catch (err: any) {
+      lastError = err?.message || 'Network error';
+    }
+  }
+
+  return {
+    ok: false,
+    error:
+      lastStatus === 404
+        ? `OLT Bridge route ${path} returned HTTP 404 on backend. Redeploy or restart your Railway server.`
+        : lastError || `Unable to reach OLT Bridge API (${path}).`,
+  } as unknown as T;
 }
 
 export async function apiGetOltBridgeStatus(): Promise<OltBridgeStatusResponse> {
@@ -172,6 +241,8 @@ export async function apiGetOltBridgeStatus(): Promise<OltBridgeStatusResponse> 
 export async function apiGenerateOltPairingCode(): Promise<{
   ok: boolean;
   schemaMissing?: boolean;
+  tenantId?: string;
+  pairingCode?: string | null;
   bridge?: OltBridgeRecord | null;
   error?: string;
 }> {

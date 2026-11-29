@@ -24,6 +24,7 @@ import {
   type BridgedOnuRecord,
   type OltBridgeStatusResponse,
 } from '../lib/oltBridgeClient';
+import { loadPersistedWhatsAppGatewayUrl } from '../lib/whatsappRouting';
 
 function formatRelativeTime(iso?: string | null): string {
   if (!iso) return 'Never';
@@ -68,8 +69,7 @@ export const OltBridgePanel: React.FC = () => {
   const [selectedBridgedOltId, setSelectedBridgedOltId] = useState<string>('ALL');
   const [searchQuery, setSearchQuery] = useState('');
   const [onuFilter, setOnuFilter] = useState<'ALL' | 'MATCHED' | 'UNMATCHED' | 'ONLINE' | 'LOS' | 'WEAK'>('ALL');
-
-  const receiverUrl = useMemo(() => getOltBridgeReceiverUrl(), []);
+  const [receiverUrl, setReceiverUrl] = useState<string>(() => getOltBridgeReceiverUrl());
 
   const loadBridgeStatus = useCallback(async (silent = false) => {
     if (!silent) setRefreshing(true);
@@ -90,7 +90,20 @@ export const OltBridgePanel: React.FC = () => {
   }, []);
 
   useEffect(() => {
-    void loadBridgeStatus(false);
+    let active = true;
+    void (async () => {
+      try {
+        await loadPersistedWhatsAppGatewayUrl();
+      } catch {
+        // ignore
+      }
+      if (!active) return;
+      setReceiverUrl(getOltBridgeReceiverUrl());
+      await loadBridgeStatus(false);
+    })();
+    return () => {
+      active = false;
+    };
   }, [loadBridgeStatus]);
 
   useEffect(() => {

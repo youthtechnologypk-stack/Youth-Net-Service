@@ -119,7 +119,7 @@ app.use('/api', (req: Request, res: Response, next: NextFunction) => {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader(
     'Access-Control-Allow-Headers',
-    'Content-Type, Authorization, x-tenant-id, x-pairing-code, x-tenant-company, x-portal-user-id, x-portal-username'
+    'Content-Type, Authorization, x-tenant-id, x-pairing-code, x-tenant-company, x-portal-user-id, x-portal-username, x-portal-role, x-portal-tier, x-portal-parent-dealer-id, x-portal-auth-token'
   );
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
   if (req.method === 'OPTIONS') {
