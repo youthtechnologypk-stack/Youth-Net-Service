@@ -75,6 +75,11 @@ import {
   isVisibleToCurrentUser,
   resolveResellerScope,
 } from '../lib/resellerEngine';
+import {
+  BillingSortField,
+  SortDirection,
+  sortBillingItems,
+} from '../lib/invoiceSort';
 
 export interface BillingManagementProps {
   onOpenReceiptModal?: (invoice: Invoice) => void;
@@ -199,6 +204,8 @@ export const BillingManagement: React.FC<BillingManagementProps> = ({
   const [isScopeReady, setIsScopeReady] = useState<boolean>(!isResellerSession);
   const [shiftingInvoiceId, setShiftingInvoiceId] = useState<string | null>(null);
   const [studioNotice, setStudioNotice] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [sortField, setSortField] = useState<BillingSortField | null>(null);
+  const [sortDirection, setSortDirection] = useState<SortDirection>('asc');
 
   const fetchPortalClients = useCallback(async () => {
     try {
@@ -626,6 +633,47 @@ export const BillingManagement: React.FC<BillingManagementProps> = ({
     isStudioInvoiceGraceAssigned,
     resolvePortalClientForInvoice,
   ]);
+
+  const handleSort = (field: BillingSortField) => {
+    if (sortField === field) {
+      setSortDirection((prev) => (prev === 'asc' ? 'desc' : 'asc'));
+    } else {
+      setSortField(field);
+      setSortDirection('asc');
+    }
+  };
+
+  const sortedInvoices = useMemo(() => {
+    return sortBillingItems(filteredInvoices, sortField, sortDirection, (inv) => {
+      const portalSub = resolvePortalClientForInvoice(inv);
+      const custNameKey = (inv?.customerName || '').toLowerCase();
+      const cust = customerMap.get(inv?.customerId) || (custNameKey ? customerMap.get(custNameKey) : undefined);
+      return {
+        invoiceNo: String(inv?.invoiceNumber || (inv as any)?.invoice_no || ''),
+        subscriber: String(inv?.customerName || cust?.pppoeUsername || portalSub?.username || ''),
+        agent: String((inv as any)?.assigned_agent_name || (inv as any)?.agentName || ''),
+        dueDate: inv?.dueDate || (inv as any)?.due_date,
+        amount: Number(inv?.totalAmount ?? (inv as any)?.amount ?? 0),
+        status: String(inv?.status || 'unpaid').toUpperCase(),
+        isOverdue: isStudioInvoiceOverdue(inv),
+      };
+    });
+  }, [filteredInvoices, sortField, sortDirection, customerMap, isStudioInvoiceOverdue, resolvePortalClientForInvoice]);
+
+  const renderSortIndicator = (field: BillingSortField) => {
+    if (sortField === field) {
+      return (
+        <span className="ml-1 text-cyan-400 font-bold text-[10px]" aria-hidden="true">
+          {sortDirection === 'asc' ? '▲' : '▼'}
+        </span>
+      );
+    }
+    return (
+      <span className="ml-1 text-slate-600 group-hover/sort:text-slate-400 text-[10px]" aria-hidden="true">
+        ⇅
+      </span>
+    );
+  };
 
   // Formatter helpers
   const formatDateTimeDisplay = (isoString?: string) => {
@@ -1580,25 +1628,95 @@ export const BillingManagement: React.FC<BillingManagementProps> = ({
               <table className="w-full text-left text-xs font-mono">
                 <thead className="bg-slate-950 text-slate-400 uppercase tracking-wider text-[11px] border-b border-slate-800">
                   <tr>
-                    <th className="py-3 px-4">Invoice #</th>
+                    <th
+                      className="py-3 px-4"
+                      aria-sort={sortField === 'invoice_no' ? (sortDirection === 'asc' ? 'ascending' : 'descending') : 'none'}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => handleSort('invoice_no')}
+                        className={`group/sort inline-flex items-center uppercase tracking-wider cursor-pointer select-none transition-colors ${
+                          sortField === 'invoice_no' ? 'text-cyan-300 font-bold' : 'text-slate-400 hover:text-cyan-300'
+                        }`}
+                      >
+                        <span>Invoice #</span>
+                        {renderSortIndicator('invoice_no')}
+                      </button>
+                    </th>
                     {/* Dedicated Column 1: Subscriber (Name & PPPoE Username) */}
-                    <th className="py-3 px-4">Subscriber &amp; PPPoE</th>
+                    <th
+                      className="py-3 px-4"
+                      aria-sort={sortField === 'subscriber' ? (sortDirection === 'asc' ? 'ascending' : 'descending') : 'none'}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => handleSort('subscriber')}
+                        className={`group/sort inline-flex items-center uppercase tracking-wider cursor-pointer select-none transition-colors ${
+                          sortField === 'subscriber' ? 'text-cyan-300 font-bold' : 'text-slate-400 hover:text-cyan-300'
+                        }`}
+                      >
+                        <span>Subscriber &amp; PPPoE</span>
+                        {renderSortIndicator('subscriber')}
+                      </button>
+                    </th>
                     {/* Dedicated Column 2: Bill Amount / Due Balance (PKR) */}
-                    <th className="py-3 px-4">Bill Amount / Balance</th>
+                    <th
+                      className="py-3 px-4"
+                      aria-sort={sortField === 'amount' ? (sortDirection === 'asc' ? 'ascending' : 'descending') : 'none'}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => handleSort('amount')}
+                        className={`group/sort inline-flex items-center uppercase tracking-wider cursor-pointer select-none transition-colors ${
+                          sortField === 'amount' ? 'text-cyan-300 font-bold' : 'text-slate-400 hover:text-cyan-300'
+                        }`}
+                      >
+                        <span>Bill Amount / Balance</span>
+                        {renderSortIndicator('amount')}
+                      </button>
+                    </th>
                     {/* Dedicated Column 3: Invoice Due Date */}
-                    <th className="py-3 px-4">Invoice Due Date</th>
+                    <th
+                      className="py-3 px-4"
+                      aria-sort={sortField === 'due_date' ? (sortDirection === 'asc' ? 'ascending' : 'descending') : 'none'}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => handleSort('due_date')}
+                        className={`group/sort inline-flex items-center uppercase tracking-wider cursor-pointer select-none transition-colors ${
+                          sortField === 'due_date' ? 'text-cyan-300 font-bold' : 'text-slate-400 hover:text-cyan-300'
+                        }`}
+                      >
+                        <span>Invoice Due Date</span>
+                        {renderSortIndicator('due_date')}
+                      </button>
+                    </th>
                     {/* Dedicated Column 4: Payment Received Date */}
                     <th className="py-3 px-4">Payment Received Date</th>
                     {/* Dedicated Column 5: Payment Method */}
                     <th className="py-3 px-4">Payment Method</th>
                     {/* Dedicated Column 6: Fee Status Badge */}
-                    <th className="py-3 px-4">Fee Status</th>
+                    <th
+                      className="py-3 px-4"
+                      aria-sort={sortField === 'status' ? (sortDirection === 'asc' ? 'ascending' : 'descending') : 'none'}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => handleSort('status')}
+                        className={`group/sort inline-flex items-center uppercase tracking-wider cursor-pointer select-none transition-colors ${
+                          sortField === 'status' ? 'text-cyan-300 font-bold' : 'text-slate-400 hover:text-cyan-300'
+                        }`}
+                      >
+                        <span>Fee Status</span>
+                        {renderSortIndicator('status')}
+                      </button>
+                    </th>
                     {/* Dedicated Column 7: Quick Actions */}
                     <th className="py-3 px-4 text-right">Quick Actions</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-800 text-slate-300">
-                  {filteredInvoices.length === 0 ? (
+                  {sortedInvoices.length === 0 ? (
                     <tr>
                       <td colSpan={8} className="py-12 text-center text-slate-500 font-sans">
                         <AlertCircle className="w-8 h-8 text-slate-600 mx-auto mb-2" />
@@ -1626,7 +1744,7 @@ export const BillingManagement: React.FC<BillingManagementProps> = ({
                       </td>
                     </tr>
                   ) : (
-                    filteredInvoices.map((inv) => {
+                    sortedInvoices.map((inv) => {
                       const custNameLower = (inv?.customerName || '').toLowerCase();
                       const linkedCustomer =
                         customerMap.get(inv?.customerId) ||

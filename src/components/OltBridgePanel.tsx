@@ -75,8 +75,9 @@ export const OltBridgePanel: React.FC = () => {
     if (!silent) setRefreshing(true);
     try {
       const res = await apiGetOltBridgeStatus();
-      if (!res.ok) {
-        setErrorMsg(res.error || 'Unable to load OLT Bridge telemetry.');
+      if (!res.ok && !res.success) {
+        const codeSuffix = res.code ? ` (code: ${res.code})` : '';
+        setErrorMsg(`${res.error || 'Unable to load OLT Bridge telemetry.'}${codeSuffix}`);
       } else {
         setStatusData(res);
         setErrorMsg(null);
@@ -134,7 +135,8 @@ export const OltBridgePanel: React.FC = () => {
     setErrorMsg(null);
     try {
       const res = await apiGenerateOltPairingCode();
-      if (!res.ok || !res.bridge) {
+      const succeeded = Boolean(res.ok || res.success);
+      if (!succeeded || !res.bridge) {
         if (res.schemaMissing) {
           setStatusData((prev) => ({
             ok: true,
@@ -144,9 +146,11 @@ export const OltBridgePanel: React.FC = () => {
             stats: prev?.stats || { totalOlts: 0, totalOnus: 0, onlineOnus: 0, offlineOnus: 0, matchedUsers: 0 },
           }));
         }
-        setErrorMsg(res.error || 'Failed to generate pairing code.');
+        const codeSuffix = res.code ? ` (code: ${res.code})` : '';
+        setErrorMsg(`${res.error || 'Failed to generate pairing code.'}${codeSuffix}`);
       } else {
-        setBannerMsg(`New 6-digit pairing code generated: ${res.bridge.pairing_code}`);
+        const newCode = res.pairingCode || res.bridge.pairing_code;
+        setBannerMsg(`New 6-digit pairing code generated: ${newCode}`);
         window.setTimeout(() => setBannerMsg(null), 5000);
         await loadBridgeStatus(true);
       }

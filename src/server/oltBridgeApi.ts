@@ -257,12 +257,14 @@ async function resolveBridgeCaller(
   const bearerToken = rawAuth.startsWith('Bearer ') ? rawAuth.slice(7).trim() : '';
   const verifiedJwt = bearerToken ? verifyJwtToken(bearerToken) : null;
 
-  const rawHeaderTenant = String(req.query?.tenantId || req.headers['x-tenant-id'] || req.body?.tenant_id || '').trim();
+  const rawHeaderTenant = String(
+    req.body?.tenantId || req.body?.tenant_id || req.query?.tenantId || req.headers['x-tenant-id'] || ''
+  ).trim();
   let requestedTenant: string | null = null;
   if (rawHeaderTenant) {
     requestedTenant = sanitizeSlug(rawHeaderTenant);
     if (!requestedTenant) {
-      return { ok: false, status: 400, error: 'Invalid x-tenant-id header format.' };
+      return { ok: false, status: 400, error: 'Invalid tenantId / x-tenant-id format.' };
     }
   }
 
@@ -387,16 +389,25 @@ async function resolveBridgeCaller(
   };
 }
 
-function isMissingBridgeTableError(err: any): boolean {
-  const code = String(err?.code || '').toUpperCase();
-  const msg = String(err?.message || err?.details || '').toLowerCase();
+export function isMissingBridgeTableError(err: any): boolean {
+  const code = String(err?.code || '').trim().toUpperCase();
+  const msg = String(err?.message || '').toLowerCase();
   return (
     code === '42P01' ||
-    code === 'PGRST205' ||
-    msg.includes('olt_bridges') ||
-    msg.includes('olt_onus') ||
-    msg.includes('schema cache')
+    msg.includes('relation "public.olt_bridges" does not exist') ||
+    msg.includes('relation "olt_bridges" does not exist')
   );
+}
+
+function buildSupabaseErrorPayload(err: any, fallbackMessage: string) {
+  return {
+    ok: false,
+    success: false,
+    error: String(err?.message || fallbackMessage),
+    code: err?.code ? String(err.code) : null,
+    details: err?.details ? String(err.details) : null,
+    hint: err?.hint ? String(err.hint) : null,
+  };
 }
 
 async function loadTenantSubscribersForMatching(
@@ -514,19 +525,21 @@ export function registerOltBridgeApi(app: Express, sb: SupabaseClient): void {
       // Resolve authoritative tenant_id from `olt_bridges` using pairing code
       const { data: bridgeRow, error: bridgeErr } = await sb
         .from('olt_bridges')
-        .select('id, tenant_id, pairing_code, status')
+        .select('*')
         .eq('pairing_code', pairingCode)
         .maybeSingle();
 
       if (bridgeErr) {
         if (isMissingBridgeTableError(bridgeErr)) {
           return res.status(503).json({
-            ok: false,
+            ...buildSupabaseErrorPayload(
+              bridgeErr,
+              'Table public.olt_bridges does not exist yet. Run the OLT Bridge SQL migration in Supabase.'
+            ),
             schemaMissing: true,
-            error: 'OLT Bridge tables (olt_bridges, olts, olt_onus) have not been migrated yet.',
           });
         }
-        return res.status(500).json({ ok: false, error: bridgeErr.message || 'Database lookup failed.' });
+        return res.status(500).json(buildSupabaseErrorPayload(bridgeErr, 'Database lookup failed.'));
       }
 
       if (
@@ -535,6 +548,7 @@ export function registerOltBridgeApi(app: Express, sb: SupabaseClient): void {
       ) {
         return res.status(401).json({
           ok: false,
+          success: false,
           error: 'Unauthorized: Invalid pairing code.',
         });
       }
@@ -542,19 +556,26 @@ export function registerOltBridgeApi(app: Express, sb: SupabaseClient): void {
       const tenantId = sanitizeSlug(bridgeRow.tenant_id) || DEFAULT_TENANT_ID;
       const nowIso = new Date().toISOString();
 
-      // Update bridge heartbeat
+      // Update core bridge heartbeat (strictly core columns first so optional columns never block sync)
       await sb
         .from('olt_bridges')
         .update({
           status: 'ONLINE',
           last_seen_at: nowIso,
-          updated_at: nowIso,
-          agent_hostname: req.body?.hostname ? String(req.body.hostname).trim().slice(0, 120) : undefined,
-          agent_version: req.body?.agentVersion
-            ? String(req.body.agentVersion).trim().slice(0, 40)
-            : undefined,
         })
         .eq('id', bridgeRow.id);
+
+      // Best-effort update for optional agent metadata columns if present in schema
+      if (req.body?.hostname || req.body?.agentVersion) {
+        const optionalMeta: Record<string, any> = { updated_at: nowIso };
+        if (req.body?.hostname) optionalMeta.agent_hostname = String(req.body.hostname).trim().slice(0, 120);
+        if (req.body?.agentVersion) optionalMeta.agent_version = String(req.body.agentVersion).trim().slice(0, 40);
+        try {
+          await sb.from('olt_bridges').update(optionalMeta).eq('id', bridgeRow.id);
+        } catch {
+          // ignore if optional columns are absent
+        }
+      }
 
       const incomingOlts = Array.isArray(req.body?.olts)
         ? req.body.olts.slice(0, MAX_OLTS_PER_SYNC)
@@ -754,6 +775,7 @@ export function registerOltBridgeApi(app: Express, sb: SupabaseClient): void {
 
       return res.json({
         ok: true,
+        success: true,
         tenantId,
         oltsSynced,
         matchedUsers,
@@ -761,10 +783,7 @@ export function registerOltBridgeApi(app: Express, sb: SupabaseClient): void {
         syncedAt: nowIso,
       });
     } catch (err: any) {
-      return res.status(500).json({
-        ok: false,
-        error: err?.message || 'Failed to process OLT bridge sync payload.',
-      });
+      return res.status(500).json(buildSupabaseErrorPayload(err, 'Failed to process OLT bridge sync payload.'));
     }
   });
 
@@ -773,30 +792,35 @@ export function registerOltBridgeApi(app: Express, sb: SupabaseClient): void {
     try {
       const caller = await resolveBridgeCaller(req, sb);
       if (!caller.ok) {
-        return res.status(caller.status).json({ ok: false, error: caller.error });
+        return res.status(caller.status).json({ ok: false, success: false, error: caller.error });
       }
-      const tenantId = caller.tenantId;
+      const tenantId = caller.tenantId || DEFAULT_TENANT_ID;
 
-      const { data: bridgeRow, error: bridgeErr } = await sb
+      const { data: bridgeRows, error: bridgeErr } = await sb
         .from('olt_bridges')
-        .select('id, tenant_id, pairing_code, status, agent_hostname, agent_version, last_seen_at, created_at, updated_at')
+        .select('*')
         .eq('tenant_id', tenantId)
-        .maybeSingle();
+        .limit(1);
 
       if (bridgeErr) {
         if (isMissingBridgeTableError(bridgeErr)) {
           return res.json({
             ok: true,
+            success: true,
             schemaMissing: true,
             tenantId,
+            pairingCode: null,
+            canRotatePairing: caller.canRotatePairing,
             bridge: null,
             olts: [],
             onus: [],
             stats: { totalOlts: 0, totalOnus: 0, onlineOnus: 0, offlineOnus: 0, matchedUsers: 0 },
           });
         }
-        return res.status(500).json({ ok: false, error: bridgeErr.message || 'Failed to load OLT bridge status.' });
+        return res.status(500).json(buildSupabaseErrorPayload(bridgeErr, 'Failed to load OLT bridge status.'));
       }
+
+      const bridgeRow = Array.isArray(bridgeRows) && bridgeRows.length > 0 ? bridgeRows[0] : null;
 
       const [oltsRes, onusRes] = await Promise.all([
         sb
@@ -815,7 +839,7 @@ export function registerOltBridgeApi(app: Express, sb: SupabaseClient): void {
       const oltsList = !oltsRes.error && Array.isArray(oltsRes.data) ? oltsRes.data : [];
       const onusList = !onusRes.error && Array.isArray(onusRes.data) ? onusRes.data : [];
 
-      // Mark bridge OFFLINE visually if last_seen_at is older than 5 minutes
+      // Mark bridge STALE visually if last_seen_at is older than 5 minutes
       let computedBridge = bridgeRow;
       if (bridgeRow && bridgeRow.last_seen_at) {
         const ageMs = Date.now() - Date.parse(bridgeRow.last_seen_at);
@@ -830,6 +854,7 @@ export function registerOltBridgeApi(app: Express, sb: SupabaseClient): void {
 
       return res.json({
         ok: true,
+        success: true,
         tenantId,
         pairingCode: computedBridge?.pairing_code || null,
         canRotatePairing: caller.canRotatePairing,
@@ -845,7 +870,7 @@ export function registerOltBridgeApi(app: Express, sb: SupabaseClient): void {
         },
       });
     } catch (err: any) {
-      return res.status(500).json({ ok: false, error: err?.message || 'Failed to load OLT bridge status.' });
+      return res.status(500).json(buildSupabaseErrorPayload(err, 'Failed to load OLT bridge status.'));
     }
   });
 
@@ -854,42 +879,76 @@ export function registerOltBridgeApi(app: Express, sb: SupabaseClient): void {
     try {
       const caller = await resolveBridgeCaller(req, sb);
       if (!caller.ok) {
-        return res.status(caller.status).json({ ok: false, error: caller.error });
+        return res.status(caller.status).json({ ok: false, success: false, error: caller.error });
       }
       if (!caller.canRotatePairing) {
         return res.status(403).json({
           ok: false,
+          success: false,
           error: 'Forbidden: Only ISP Owner, Manager, or Super Admin can generate or rotate the OLT Bridge pairing code.',
         });
       }
 
-      const tenantId = caller.tenantId;
-      const { data: tenantRow } = await sb
-        .from('tenants')
-        .select('id, company_name')
-        .eq('id', tenantId)
-        .maybeSingle();
+      const tenantId = caller.tenantId || DEFAULT_TENANT_ID;
+      let prefix = 'YNS';
+      try {
+        const { data: tenantRow } = await sb
+          .from('tenants')
+          .select('id, company_name')
+          .eq('id', tenantId)
+          .maybeSingle();
+        prefix = buildTenantPairingPrefix(tenantRow?.company_name, tenantId);
+      } catch {
+        prefix = buildTenantPairingPrefix(null, tenantId);
+      }
 
-      const prefix = buildTenantPairingPrefix(tenantRow?.company_name, tenantId);
-      const nowIso = new Date().toISOString();
+      // First check if a bridge row already exists for this tenant_id
+      const { data: existingRows, error: lookupErr } = await sb
+        .from('olt_bridges')
+        .select('*')
+        .eq('tenant_id', tenantId)
+        .limit(1);
+
+      if (lookupErr) {
+        if (isMissingBridgeTableError(lookupErr)) {
+          return res.status(503).json({
+            ...buildSupabaseErrorPayload(
+              lookupErr,
+              'Table public.olt_bridges does not exist yet. Run the OLT Bridge SQL migration in Supabase.'
+            ),
+            schemaMissing: true,
+          });
+        }
+        return res.status(500).json(buildSupabaseErrorPayload(lookupErr, 'Failed to query olt_bridges.'));
+      }
+
+      const existingBridge = Array.isArray(existingRows) && existingRows.length > 0 ? existingRows[0] : null;
 
       let savedBridge: any = null;
       let lastErr: any = null;
       for (let attempt = 0; attempt < 5; attempt++) {
         const pairingCode = generateBridgePairingCode(prefix);
-        const { data, error } = await sb
-          .from('olt_bridges')
-          .upsert(
-            {
-              tenant_id: tenantId,
-              pairing_code: pairingCode,
-              status: 'PENDING',
-              updated_at: nowIso,
-            },
-            { onConflict: 'tenant_id' }
-          )
-          .select('id, tenant_id, pairing_code, status, agent_hostname, agent_version, last_seen_at, created_at, updated_at')
-          .single();
+        const query = existingBridge
+          ? sb
+              .from('olt_bridges')
+              .update({
+                pairing_code: pairingCode,
+                status: 'PENDING',
+              })
+              .eq('id', existingBridge.id)
+              .select('*')
+              .single()
+          : sb
+              .from('olt_bridges')
+              .insert({
+                tenant_id: tenantId,
+                pairing_code: pairingCode,
+                status: 'PENDING',
+              })
+              .select('*')
+              .single();
+
+        const { data, error } = await query;
 
         if (!error && data) {
           savedBridge = data;
@@ -902,25 +961,25 @@ export function registerOltBridgeApi(app: Express, sb: SupabaseClient): void {
       if (!savedBridge) {
         if (isMissingBridgeTableError(lastErr)) {
           return res.status(503).json({
-            ok: false,
+            ...buildSupabaseErrorPayload(
+              lastErr,
+              'Table public.olt_bridges does not exist yet. Run the OLT Bridge SQL migration in Supabase.'
+            ),
             schemaMissing: true,
-            error: 'Table public.olt_bridges does not exist yet. Run the OLT Bridge SQL migration in Supabase.',
           });
         }
-        return res.status(500).json({
-          ok: false,
-          error: lastErr?.message || 'Failed to generate pairing code.',
-        });
+        return res.status(500).json(buildSupabaseErrorPayload(lastErr, 'Failed to generate pairing code.'));
       }
 
       return res.json({
         ok: true,
+        success: true,
         tenantId,
         pairingCode: savedBridge.pairing_code,
         bridge: savedBridge,
       });
     } catch (err: any) {
-      return res.status(500).json({ ok: false, error: err?.message || 'Failed to generate pairing code.' });
+      return res.status(500).json(buildSupabaseErrorPayload(err, 'Failed to generate pairing code.'));
     }
   });
 }

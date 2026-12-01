@@ -16,6 +16,8 @@
  */
 
 import crypto from 'crypto';
+import fs from 'fs';
+import path from 'path';
 import dotenv from 'dotenv';
 import express from 'express';
 import cors from 'cors';
@@ -68,18 +70,17 @@ ALTER TABLE public.whatsapp_auth_sessions ENABLE ROW LEVEL SECURITY;
 REVOKE ALL ON public.whatsapp_auth_sessions FROM PUBLIC, anon, authenticated;
 GRANT ALL ON public.whatsapp_auth_sessions TO service_role;`;
 
-const SUPABASE_URL =
+const SUPABASE_URL = String(
   process.env.SUPABASE_URL ||
-  process.env.VITE_SUPABASE_URL ||
-  'https://qstqegwpibztpirncpga.supabase.co';
-const SUPABASE_SERVICE_ROLE_KEY =
-  process.env.SUPABASE_SERVICE_ROLE_KEY ||
-  process.env.SUPABASE_KEY ||
-  '';
-const SUPABASE_KEY =
-  SUPABASE_SERVICE_ROLE_KEY ||
-  process.env.VITE_SUPABASE_ANON_KEY ||
-  '';
+    process.env.VITE_SUPABASE_URL ||
+    'https://qstqegwpibztpirncpga.supabase.co'
+).trim();
+const SUPABASE_SERVICE_ROLE_KEY = String(
+  process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_KEY || ''
+).trim();
+const SUPABASE_KEY = String(
+  SUPABASE_SERVICE_ROLE_KEY || process.env.VITE_SUPABASE_ANON_KEY || ''
+).trim();
 
 const supabase =
   SUPABASE_URL && SUPABASE_KEY
@@ -718,9 +719,36 @@ async function loadTenantAuthState(safeTenantId) {
   return { ...res, storageMode: 'supabase-postgresql' };
 }
 
+function wipeLocalAuthDirsForTenant(safeTenantId) {
+  const safeId = sanitizePortalUserId(safeTenantId);
+  if (!safeId) return;
+  const candidateRoots = [
+    path.resolve(process.cwd(), 'wa_auth'),
+    path.resolve(process.cwd(), 'baileys_auth'),
+  ];
+  for (const root of candidateRoots) {
+    const target = path.resolve(root, `session_${safeId}`);
+    if (!target.startsWith(root + path.sep)) continue;
+    try {
+      if (fs.existsSync(target)) {
+        fs.rmSync(target, { recursive: true, force: true });
+      }
+      if (fs.existsSync(root)) {
+        fs.mkdirSync(target, { recursive: true });
+      }
+    } catch {
+      // ignore local fs cleanup error when running stateless/read-only
+    }
+  }
+}
+
 async function deleteTenantAuthState(supabaseClient, tenantId) {
   const safeTenantId = sanitizePortalUserId(tenantId);
-  if (!safeTenantId || !supabaseClient) return;
+  if (!safeTenantId) return;
+
+  wipeLocalAuthDirsForTenant(safeTenantId);
+
+  if (!supabaseClient) return;
 
   const { error } = await supabaseClient
     .from(WHATSAPP_AUTH_SESSIONS_TABLE)
@@ -869,9 +897,12 @@ function getOrCreateState(portalUserId) {
       qrDataUrl: null,
       phone: null,
       lastError: null,
+      lastDisconnectCode: null,
+      lastDisconnectReason: null,
       updatedAt: new Date().toISOString(),
       reconnectAttempts: 0,
       restart515Attempts: 0,
+      handshakeResetAttempts: 0,
     });
   }
   return states.get(sessionKey);
@@ -968,14 +999,16 @@ async function startBaileysSession(portalUserId, waitMs = 12000, options = {}) {
     );
   }
 
+  const browserFingerprint = Browsers?.ubuntu
+    ? Browsers.ubuntu('Chrome')
+    : ['YouthNet NOC', 'Chrome', '128.0.0'];
+
   const sock = makeWASocket({
     version,
     auth: authState,
     logger: pino({ level: 'silent' }),
     printQRInTerminal: false,
-    browser: Browsers?.macOS
-      ? Browsers.macOS('Desktop')
-      : ['Youth Net Service', 'Chrome', '124.0.0'],
+    browser: browserFingerprint,
     markOnlineOnConnect: false,
     syncFullHistory: false,
     generateHighQualityLinkPreview: false,
@@ -1027,6 +1060,7 @@ async function startBaileysSession(portalUserId, waitMs = 12000, options = {}) {
         state.qrDataUrl = dataUrl;
         state.status = 'QR_READY';
         state.lastError = null;
+        state.handshakeResetAttempts = 0;
         state.updatedAt = new Date().toISOString();
         notifyQrWaiters(sessionKey);
       } catch (qrErr) {
@@ -1041,8 +1075,11 @@ async function startBaileysSession(portalUserId, waitMs = 12000, options = {}) {
       state.qrDataUrl = null;
       state.phone = phoneDigits ? `+${phoneDigits}` : null;
       state.lastError = null;
+      state.lastDisconnectCode = null;
+      state.lastDisconnectReason = null;
       state.reconnectAttempts = 0;
       state.restart515Attempts = 0;
+      state.handshakeResetAttempts = 0;
       state.updatedAt = new Date().toISOString();
       await syncUserStatusInSupabase(safeId, 'CONNECTED', state.phone);
       notifyQrWaiters(sessionKey);
@@ -1052,14 +1089,22 @@ async function startBaileysSession(portalUserId, waitMs = 12000, options = {}) {
     }
 
     if (connection === 'close') {
-      const statusCode =
+      const rawStatusCode =
         lastDisconnect?.error?.output?.statusCode ??
-        lastDisconnect?.error?.statusCode;
+        lastDisconnect?.error?.statusCode ??
+        null;
+      const statusCode = typeof rawStatusCode === 'number' ? rawStatusCode : null;
+      const rawReason =
+        String(lastDisconnect?.error?.message || '').trim() ||
+        `Connection closed (code ${statusCode ?? 'unknown'})`;
       const loggedOut =
         statusCode === DisconnectReason.loggedOut || statusCode === 401;
+      const handshakeRejected = statusCode === 405;
       const restartRequired =
         statusCode === DisconnectReason.restartRequired || statusCode === 515;
 
+      state.lastDisconnectCode = statusCode;
+      state.lastDisconnectReason = rawReason;
       sockets.delete(sessionKey);
 
       // If process is shutting down for a Railway restart/redeploy, preserve all auth rows cleanly
@@ -1068,28 +1113,58 @@ async function startBaileysSession(portalUserId, waitMs = 12000, options = {}) {
         return;
       }
 
-      // If this close was triggered by an explicit logout call, do not reconnect
+      // If this close was triggered by an explicit logout/reset call, do not auto-reconnect here
       if (manualLogoutInProgress.has(sessionKey)) {
         manualLogoutInProgress.delete(sessionKey);
         return;
       }
 
-      // ONLY delete whatsapp_auth_sessions rows when statusCode === DisconnectReason.loggedOut (401)
-      if (loggedOut) {
+      // Wipe stale auth state on 401 (loggedOut) or 405 (handshake/version rejection)
+      // and auto-restart cleanly (bounded to 2 attempts) so a fresh QR is issued without looping
+      if (loggedOut || handshakeRejected) {
         clearPendingReconnect(sessionKey);
         activeFlushCallbacks.delete(sessionKey);
-        state.status = 'DISCONNECTED';
         state.qrDataUrl = null;
         state.phone = null;
         state.reconnectAttempts = 0;
         state.restart515Attempts = 0;
-        state.lastError =
-          'Device unlinked / logged out from WhatsApp (401). Scan a fresh QR code to pair again.';
-        state.updatedAt = new Date().toISOString();
+        state.handshakeResetAttempts = (state.handshakeResetAttempts || 0) + 1;
+
+        const baseReason = handshakeRejected
+          ? `WhatsApp handshake rejected (code 405: ${rawReason}). Cleared stale session state.`
+          : `Device unlinked / logged out from WhatsApp (code 401: ${rawReason}). Cleared stale session state.`;
+
         console.log(
-          `[Baileys-Gateway] Tenant ${safeId} logged out (401) — deleting rows from ${WHATSAPP_AUTH_SESSIONS_TABLE}...`
+          `[Baileys-Gateway] Tenant ${safeId} closed with code ${statusCode} (${rawReason}) — wiping ${WHATSAPP_AUTH_SESSIONS_TABLE} and local auth dir...`
         );
         await deleteTenantAuthState(supabase, safeId);
+
+        if (state.handshakeResetAttempts <= 2) {
+          state.status = 'CONNECTING';
+          state.lastError = `${baseReason} Restarting cleanly for a fresh QR (attempt ${state.handshakeResetAttempts}/2)...`;
+          state.updatedAt = new Date().toISOString();
+          await syncUserStatusInSupabase(safeId, 'CONNECTING', null);
+          notifyQrWaiters(sessionKey);
+
+          const timer = setTimeout(() => {
+            reconnectTimers.delete(sessionKey);
+            if (!isShuttingDown && !sockets.has(sessionKey) && !manualLogoutInProgress.has(sessionKey)) {
+              startBaileysSession(safeId, 0, { forceReconnect: true }).catch((err) => {
+                console.warn(
+                  `[Baileys-Gateway] Clean restart after ${statusCode} failed for tenant ${safeId}:`,
+                  err?.message
+                );
+              });
+            }
+          }, 1200);
+          reconnectTimers.set(sessionKey, timer);
+          return;
+        }
+
+        state.status = 'DISCONNECTED';
+        state.handshakeResetAttempts = 0;
+        state.lastError = `${baseReason} Click "Refresh QR" to generate a fresh pairing code.`;
+        state.updatedAt = new Date().toISOString();
         await syncUserStatusInSupabase(safeId, 'DISCONNECTED', null);
         notifyQrWaiters(sessionKey);
         return;
@@ -1137,7 +1212,7 @@ async function startBaileysSession(portalUserId, waitMs = 12000, options = {}) {
         return;
       }
 
-      // Any other non-401 disconnect: auto-reconnect with exponential backoff (2s, 5s, 10s)
+      // Any other non-401/405 disconnect: auto-reconnect with exponential backoff (2s, 5s, 10s)
       // WITHOUT deleting session data from whatsapp_auth_sessions
       const persisted = await hasPersistedTenantCreds(supabase, safeId);
       const isLinkedSession = Boolean(
@@ -1148,9 +1223,9 @@ async function startBaileysSession(portalUserId, waitMs = 12000, options = {}) {
       if (!isLinkedSession && state.reconnectAttempts >= 2) {
         state.status = 'DISCONNECTED';
         state.qrDataUrl = null;
-        state.lastError =
-          lastDisconnect?.error?.message ||
-          `QR pairing timed out (${statusCode || 'closed'}). Click Generate QR to try again.`;
+        state.lastError = statusCode
+          ? `WhatsApp disconnected (code ${statusCode}): ${rawReason}`
+          : `QR pairing timed out (${rawReason}). Click Refresh QR to try again.`;
         state.updatedAt = new Date().toISOString();
         notifyQrWaiters(sessionKey);
         return;
@@ -1161,14 +1236,12 @@ async function startBaileysSession(portalUserId, waitMs = 12000, options = {}) {
       state.reconnectAttempts += 1;
       state.status = isLinkedSession ? 'CONNECTING' : 'DISCONNECTED';
       state.qrDataUrl = null;
-      state.lastError =
-        lastDisconnect?.error?.message ||
-        `Connection closed (${statusCode || 'network'}) — reconnecting in ${delayMs / 1000}s...`;
+      state.lastError = `Connection closed (code ${statusCode ?? 'network'}: ${rawReason}) — reconnecting in ${delayMs / 1000}s...`;
       state.updatedAt = new Date().toISOString();
       notifyQrWaiters(sessionKey);
 
       console.log(
-        `[Baileys-Gateway] Tenant ${safeId} closed (statusCode=${statusCode ?? 'unknown'}) — preserving Supabase session; auto-reconnecting in ${delayMs / 1000}s (attempt ${state.reconnectAttempts})...`
+        `[Baileys-Gateway] Tenant ${safeId} closed (statusCode=${statusCode ?? 'unknown'}, reason=${rawReason}) — preserving Supabase session; auto-reconnecting in ${delayMs / 1000}s (attempt ${state.reconnectAttempts})...`
       );
 
       clearPendingReconnect(sessionKey);
@@ -1201,6 +1274,59 @@ async function startBaileysSession(portalUserId, waitMs = 12000, options = {}) {
   }
 
   return { ...state };
+}
+
+async function resetBaileysSession(portalUserId, waitMs = 12000) {
+  const safeId = sanitizePortalUserId(portalUserId);
+  if (!safeId) throw new Error('Invalid portalUserId.');
+  const sessionKey = `session_${safeId}`;
+  const state = getOrCreateState(safeId);
+
+  manualLogoutInProgress.add(sessionKey);
+  clearPendingReconnect(sessionKey);
+  activeFlushCallbacks.delete(sessionKey);
+
+  try {
+    const sock = sockets.get(sessionKey);
+    if (sock) {
+      sockets.delete(sessionKey);
+      try {
+        sock.ev.removeAllListeners('connection.update');
+        sock.ev.removeAllListeners('creds.update');
+      } catch {
+        // ignore
+      }
+      try {
+        sock.ws?.close?.();
+      } catch {
+        // ignore
+      }
+      try {
+        sock.end(undefined);
+      } catch {
+        // ignore
+      }
+    }
+
+    await deleteTenantAuthState(supabase, safeId);
+  } finally {
+    manualLogoutInProgress.delete(sessionKey);
+  }
+
+  state.status = 'DISCONNECTED';
+  state.qrDataUrl = null;
+  state.phone = null;
+  state.lastError = null;
+  state.lastDisconnectCode = null;
+  state.lastDisconnectReason = null;
+  state.reconnectAttempts = 0;
+  state.restart515Attempts = 0;
+  state.handshakeResetAttempts = 0;
+  state.updatedAt = new Date().toISOString();
+  await syncUserStatusInSupabase(safeId, 'CONNECTING', null);
+
+  console.log(`[Baileys-Gateway] Reset session for tenant ${safeId} — cleared stale auth and starting fresh QR socket...`);
+  return startBaileysSession(safeId, waitMs, { forceReconnect: true });
 }
 
 async function logoutBaileysSession(portalUserId) {
@@ -1880,6 +2006,10 @@ async function handleGetSessionStatus(req, res) {
       status: normalizedStatus,
       qrDataUrl: runtime.qrDataUrl || null,
       phone: runtime.phone || ctx.actor.whatsapp_phone || null,
+      statusCode: runtime.lastDisconnectCode ?? null,
+      lastDisconnectCode: runtime.lastDisconnectCode ?? null,
+      lastDisconnectReason: runtime.lastDisconnectReason ?? null,
+      lastError: runtime.lastError ?? null,
       portalUserId: String(ctx.actor.id),
       effectiveTier: ctx.effectiveTier,
       canPairOwnWhatsapp: ctx.canPairOwnWhatsapp,
@@ -1903,8 +2033,8 @@ async function handleGetSessionStatus(req, res) {
 app.get('/api/whatsapp/status', handleGetSessionStatus);
 app.get('/api/whatsapp/session/status', handleGetSessionStatus);
 
-// 3. Start Session & Generate Live QR Data URL
-app.post('/api/whatsapp/session/start', async (req, res) => {
+// 3. Start Session & Generate Live QR Data URL (supports optional { forceReset: true })
+async function handleStartSessionRoute(req, res) {
   try {
     const ctx = await resolveActor(req);
     if (!ctx.ok || !ctx.actor) {
@@ -1930,17 +2060,76 @@ app.post('/api/whatsapp/session/start', async (req, res) => {
       }
     }
 
-    const session = await startBaileysSession(targetId, 12000);
+    const forceReset = Boolean(req.body?.forceReset || req.body?.reset);
+    const forceReconnect = Boolean(req.body?.forceReconnect);
+    const session = forceReset
+      ? await resetBaileysSession(targetId, 12000)
+      : await startBaileysSession(targetId, 12000, { forceReconnect });
+
     return res.json({
       success: true,
       qrDataUrl: session.qrDataUrl || null,
       status: session.status,
+      statusCode: session.lastDisconnectCode ?? null,
+      lastDisconnectCode: session.lastDisconnectCode ?? null,
+      lastDisconnectReason: session.lastDisconnectReason ?? null,
+      lastError: session.lastError ?? null,
       session,
     });
   } catch (err) {
     return res.status(500).json({ success: false, error: err?.message || 'Failed to start WhatsApp session.' });
   }
-});
+}
+
+app.post('/api/whatsapp/session/start', handleStartSessionRoute);
+app.post('/api/whatsapp/connect', handleStartSessionRoute);
+
+// 3B. Reset Session (close hanging socket, wipe stale auth state, and initialize fresh QR)
+async function handleResetSessionRoute(req, res) {
+  try {
+    const ctx = await resolveActor(req);
+    if (!ctx.ok || !ctx.actor) {
+      return res.status(ctx.statusCode || 401).json({ success: false, error: ctx.error });
+    }
+    if (!ctx.canPairOwnWhatsapp) {
+      return res.status(403).json({
+        success: false,
+        error:
+          'Own WhatsApp pairing is disabled for this Sub-Dealer. Ask your Parent Dealer or Master ISP Admin to enable "Allow Sub-Dealer Own WhatsApp".',
+      });
+    }
+
+    const requestedId = String(req.body?.portalUserId || '').trim();
+    let targetId = String(ctx.actor.id);
+    if (requestedId && requestedId !== targetId) {
+      if (ctx.effectiveTier === 'ADMIN') {
+        const safe = sanitizePortalUserId(requestedId);
+        if (!safe) return res.status(400).json({ success: false, error: 'Invalid portalUserId.' });
+        targetId = safe;
+      } else {
+        return res.status(403).json({ success: false, error: 'You can only reset your own WhatsApp session.' });
+      }
+    }
+
+    const session = await resetBaileysSession(targetId, 12000);
+    return res.json({
+      success: true,
+      reset: true,
+      qrDataUrl: session.qrDataUrl || null,
+      status: session.status,
+      statusCode: session.lastDisconnectCode ?? null,
+      lastDisconnectCode: session.lastDisconnectCode ?? null,
+      lastDisconnectReason: session.lastDisconnectReason ?? null,
+      lastError: session.lastError ?? null,
+      session,
+    });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to reset WhatsApp session.' });
+  }
+}
+
+app.post('/api/whatsapp/reset-session', handleResetSessionRoute);
+app.post('/api/whatsapp/session/reset', handleResetSessionRoute);
 
 // 4. Logout / Disconnect Session
 app.post('/api/whatsapp/session/logout', async (req, res) => {
@@ -2962,15 +3151,24 @@ function matchOltOnuDescriptionToSubscriber(rawDescription, subscribers) {
 }
 
 function isMissingOltBridgeTableError(err) {
-  const code = String(err?.code || '').toUpperCase();
-  const msg = String(err?.message || err?.details || '').toLowerCase();
+  const code = String(err?.code || '').trim().toUpperCase();
+  const msg = String(err?.message || '').toLowerCase();
   return (
     code === '42P01' ||
-    code === 'PGRST205' ||
-    msg.includes('olt_bridges') ||
-    msg.includes('olt_onus') ||
-    msg.includes('schema cache')
+    msg.includes('relation "public.olt_bridges" does not exist') ||
+    msg.includes('relation "olt_bridges" does not exist')
   );
+}
+
+function buildOltSupabaseErrorPayload(err, fallbackMessage) {
+  return {
+    ok: false,
+    success: false,
+    error: String(err?.message || fallbackMessage),
+    code: err?.code ? String(err.code) : null,
+    details: err?.details ? String(err.details) : null,
+    hint: err?.hint ? String(err.hint) : null,
+  };
 }
 
 async function loadTenantSubscribersForOltMatching(tenantId) {
@@ -3057,12 +3255,14 @@ async function resolveOltBridgeCaller(req) {
   const bearerToken = rawAuth.startsWith('Bearer ') ? rawAuth.slice(7).trim() : '';
   const verifiedJwt = bearerToken ? verifySaasJwt(bearerToken) : req.saasJwtPayload || null;
 
-  const rawHeaderTenant = String(req.query?.tenantId || req.headers['x-tenant-id'] || req.body?.tenant_id || '').trim();
+  const rawHeaderTenant = String(
+    req.body?.tenantId || req.body?.tenant_id || req.query?.tenantId || req.headers['x-tenant-id'] || ''
+  ).trim();
   let requestedTenant = null;
   if (rawHeaderTenant) {
     requestedTenant = sanitizeTenantId(rawHeaderTenant);
     if (!requestedTenant) {
-      return { ok: false, status: 400, error: 'Invalid x-tenant-id header format.' };
+      return { ok: false, status: 400, error: 'Invalid tenantId / x-tenant-id format.' };
     }
   }
 
@@ -3211,24 +3411,27 @@ app.post('/api/olt/bridge-sync', async (req, res) => {
 
     const { data: bridgeRow, error: bridgeErr } = await supabase
       .from('olt_bridges')
-      .select('id, tenant_id, pairing_code, status')
+      .select('*')
       .eq('pairing_code', pairingCode)
       .maybeSingle();
 
     if (bridgeErr) {
       if (isMissingOltBridgeTableError(bridgeErr)) {
         return res.status(503).json({
-          ok: false,
+          ...buildOltSupabaseErrorPayload(
+            bridgeErr,
+            'Table public.olt_bridges does not exist yet. Run the OLT Bridge SQL migration in Supabase.'
+          ),
           schemaMissing: true,
-          error: 'OLT Bridge tables (olt_bridges, olts, olt_onus) have not been migrated yet.',
         });
       }
-      return res.status(500).json({ ok: false, error: bridgeErr.message || 'Database lookup failed.' });
+      return res.status(500).json(buildOltSupabaseErrorPayload(bridgeErr, 'Database lookup failed.'));
     }
 
     if (!bridgeRow || !oltTimingSafeEqual(String(bridgeRow.pairing_code || '').toUpperCase(), pairingCode)) {
       return res.status(401).json({
         ok: false,
+        success: false,
         error: 'Unauthorized: Invalid pairing code.',
       });
     }
@@ -3241,13 +3444,19 @@ app.post('/api/olt/bridge-sync', async (req, res) => {
       .update({
         status: 'ONLINE',
         last_seen_at: nowIso,
-        updated_at: nowIso,
-        agent_hostname: req.body?.hostname ? String(req.body.hostname).trim().slice(0, 120) : undefined,
-        agent_version: req.body?.agentVersion
-          ? String(req.body.agentVersion).trim().slice(0, 40)
-          : undefined,
       })
       .eq('id', bridgeRow.id);
+
+    if (req.body?.hostname || req.body?.agentVersion) {
+      const optionalMeta = { updated_at: nowIso };
+      if (req.body?.hostname) optionalMeta.agent_hostname = String(req.body.hostname).trim().slice(0, 120);
+      if (req.body?.agentVersion) optionalMeta.agent_version = String(req.body.agentVersion).trim().slice(0, 40);
+      try {
+        await supabase.from('olt_bridges').update(optionalMeta).eq('id', bridgeRow.id);
+      } catch {
+        // ignore if optional columns are absent
+      }
+    }
 
     const incomingOlts = Array.isArray(req.body?.olts)
       ? req.body.olts.slice(0, OLT_MAX_OLTS_PER_SYNC)
@@ -3426,6 +3635,7 @@ app.post('/api/olt/bridge-sync', async (req, res) => {
 
     return res.json({
       ok: true,
+      success: true,
       tenantId,
       oltsSynced,
       matchedUsers,
@@ -3433,10 +3643,7 @@ app.post('/api/olt/bridge-sync', async (req, res) => {
       syncedAt: nowIso,
     });
   } catch (err) {
-    return res.status(500).json({
-      ok: false,
-      error: err?.message || 'Failed to process OLT bridge sync payload.',
-    });
+    return res.status(500).json(buildOltSupabaseErrorPayload(err, 'Failed to process OLT bridge sync payload.'));
   }
 });
 
@@ -3445,22 +3652,24 @@ app.get('/api/olt/bridge-status', async (req, res) => {
   try {
     const caller = await resolveOltBridgeCaller(req);
     if (!caller.ok) {
-      return res.status(caller.status).json({ ok: false, error: caller.error });
+      return res.status(caller.status).json({ ok: false, success: false, error: caller.error });
     }
-    const tenantId = caller.tenantId;
+    const tenantId = caller.tenantId || DEFAULT_TENANT_ID;
 
-    const { data: bridgeRow, error: bridgeErr } = await supabase
+    const { data: bridgeRows, error: bridgeErr } = await supabase
       .from('olt_bridges')
-      .select('id, tenant_id, pairing_code, status, agent_hostname, agent_version, last_seen_at, created_at, updated_at')
+      .select('*')
       .eq('tenant_id', tenantId)
-      .maybeSingle();
+      .limit(1);
 
     if (bridgeErr) {
       if (isMissingOltBridgeTableError(bridgeErr)) {
         return res.json({
           ok: true,
+          success: true,
           schemaMissing: true,
           tenantId,
+          pairingCode: null,
           canRotatePairing: caller.canRotatePairing,
           bridge: null,
           olts: [],
@@ -3468,8 +3677,10 @@ app.get('/api/olt/bridge-status', async (req, res) => {
           stats: { totalOlts: 0, totalOnus: 0, onlineOnus: 0, offlineOnus: 0, matchedUsers: 0 },
         });
       }
-      return res.status(500).json({ ok: false, error: bridgeErr.message || 'Failed to load OLT bridge status.' });
+      return res.status(500).json(buildOltSupabaseErrorPayload(bridgeErr, 'Failed to load OLT bridge status.'));
     }
+
+    const bridgeRow = Array.isArray(bridgeRows) && bridgeRows.length > 0 ? bridgeRows[0] : null;
 
     const [oltsRes, onusRes] = await Promise.all([
       supabase.from('olts').select('*').eq('tenant_id', tenantId).order('name', { ascending: true }),
@@ -3498,6 +3709,7 @@ app.get('/api/olt/bridge-status', async (req, res) => {
 
     return res.json({
       ok: true,
+      success: true,
       tenantId,
       pairingCode: computedBridge?.pairing_code || null,
       canRotatePairing: caller.canRotatePairing,
@@ -3513,7 +3725,7 @@ app.get('/api/olt/bridge-status', async (req, res) => {
       },
     });
   } catch (err) {
-    return res.status(500).json({ ok: false, error: err?.message || 'Failed to load OLT bridge status.' });
+    return res.status(500).json(buildOltSupabaseErrorPayload(err, 'Failed to load OLT bridge status.'));
   }
 });
 
@@ -3522,42 +3734,76 @@ app.post('/api/olt/generate-pairing', async (req, res) => {
   try {
     const caller = await resolveOltBridgeCaller(req);
     if (!caller.ok) {
-      return res.status(caller.status).json({ ok: false, error: caller.error });
+      return res.status(caller.status).json({ ok: false, success: false, error: caller.error });
     }
     if (!caller.canRotatePairing) {
       return res.status(403).json({
         ok: false,
+        success: false,
         error: 'Forbidden: Only ISP Owner, Manager, or Super Admin can generate or rotate the OLT Bridge pairing code.',
       });
     }
 
-    const tenantId = caller.tenantId;
-    const { data: tenantRow } = await supabase
-      .from('tenants')
-      .select('id, company_name')
-      .eq('id', tenantId)
-      .maybeSingle();
+    const tenantId = caller.tenantId || DEFAULT_TENANT_ID;
+    let prefix = 'YNS';
+    try {
+      const { data: tenantRow } = await supabase
+        .from('tenants')
+        .select('id, company_name')
+        .eq('id', tenantId)
+        .maybeSingle();
+      prefix = buildOltTenantPairingPrefix(tenantRow?.company_name, tenantId);
+    } catch {
+      prefix = buildOltTenantPairingPrefix(null, tenantId);
+    }
 
-    const prefix = buildOltTenantPairingPrefix(tenantRow?.company_name, tenantId);
-    const nowIso = new Date().toISOString();
+    // First check if a row already exists in olt_bridges for this tenant_id
+    const { data: existingRows, error: lookupErr } = await supabase
+      .from('olt_bridges')
+      .select('*')
+      .eq('tenant_id', tenantId)
+      .limit(1);
+
+    if (lookupErr) {
+      if (isMissingOltBridgeTableError(lookupErr)) {
+        return res.status(503).json({
+          ...buildOltSupabaseErrorPayload(
+            lookupErr,
+            'Table public.olt_bridges does not exist yet. Run the OLT Bridge SQL migration in Supabase.'
+          ),
+          schemaMissing: true,
+        });
+      }
+      return res.status(500).json(buildOltSupabaseErrorPayload(lookupErr, 'Failed to query olt_bridges.'));
+    }
+
+    const existingBridge = Array.isArray(existingRows) && existingRows.length > 0 ? existingRows[0] : null;
 
     let savedBridge = null;
     let lastErr = null;
     for (let attempt = 0; attempt < 5; attempt++) {
       const pairingCode = generateOltBridgePairingCode(prefix);
-      const { data, error } = await supabase
-        .from('olt_bridges')
-        .upsert(
-          {
-            tenant_id: tenantId,
-            pairing_code: pairingCode,
-            status: 'PENDING',
-            updated_at: nowIso,
-          },
-          { onConflict: 'tenant_id' }
-        )
-        .select('id, tenant_id, pairing_code, status, agent_hostname, agent_version, last_seen_at, created_at, updated_at')
-        .single();
+      const query = existingBridge
+        ? supabase
+            .from('olt_bridges')
+            .update({
+              pairing_code: pairingCode,
+              status: 'PENDING',
+            })
+            .eq('id', existingBridge.id)
+            .select('*')
+            .single()
+        : supabase
+            .from('olt_bridges')
+            .insert({
+              tenant_id: tenantId,
+              pairing_code: pairingCode,
+              status: 'PENDING',
+            })
+            .select('*')
+            .single();
+
+      const { data, error } = await query;
 
       if (!error && data) {
         savedBridge = data;
@@ -3570,25 +3816,25 @@ app.post('/api/olt/generate-pairing', async (req, res) => {
     if (!savedBridge) {
       if (isMissingOltBridgeTableError(lastErr)) {
         return res.status(503).json({
-          ok: false,
+          ...buildOltSupabaseErrorPayload(
+            lastErr,
+            'Table public.olt_bridges does not exist yet. Run the OLT Bridge SQL migration in Supabase.'
+          ),
           schemaMissing: true,
-          error: 'Table public.olt_bridges does not exist yet. Run the OLT Bridge SQL migration in Supabase.',
         });
       }
-      return res.status(500).json({
-        ok: false,
-        error: lastErr?.message || 'Failed to generate pairing code.',
-      });
+      return res.status(500).json(buildOltSupabaseErrorPayload(lastErr, 'Failed to generate pairing code.'));
     }
 
     return res.json({
       ok: true,
+      success: true,
       tenantId,
       pairingCode: savedBridge.pairing_code,
       bridge: savedBridge,
     });
   } catch (err) {
-    return res.status(500).json({ ok: false, error: err?.message || 'Failed to generate pairing code.' });
+    return res.status(500).json(buildOltSupabaseErrorPayload(err, 'Failed to generate pairing code.'));
   }
 });
 

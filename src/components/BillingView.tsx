@@ -121,6 +121,11 @@ import {
 } from '../lib/resellerEngine';
 import { AddScopedFieldAgentModal } from './AddScopedFieldAgentModal';
 import { ResellerWalletGatePreview } from './ResellerWalletGatePreview';
+import {
+  BillingSortField,
+  SortDirection,
+  sortBillingItems,
+} from '../lib/invoiceSort';
 
 export interface BillingViewProps {
   currentRole?: SystemRole;
@@ -158,6 +163,8 @@ export const BillingView: React.FC<BillingViewProps> = ({
   const [allResellers, setAllResellers] = useState<SupabasePortalUser[]>([]);
   const [dealerFilter, setDealerFilter] = useState<string>('ALL');
   const [staffOwnerFilter, setStaffOwnerFilter] = useState<string>('DIRECT_ISP');
+  const [sortField, setSortField] = useState<BillingSortField | null>(null);
+  const [sortDirection, setSortDirection] = useState<SortDirection>('asc');
   const [isAddFieldAgentModalOpen, setIsAddFieldAgentModalOpen] = useState<boolean>(false);
   const [isRunningCron, setIsRunningCron] = useState<boolean>(false);
   const [paymentAccounts, setPaymentAccounts] = useState<SupabasePaymentAccount[]>([]);
@@ -1245,14 +1252,65 @@ export const BillingView: React.FC<BillingViewProps> = ({
     });
   }, [dateFilteredInvoices, searchTerm, statusFilter, clientByUsername]);
 
+  const handleSort = (field: BillingSortField) => {
+    if (sortField === field) {
+      setSortDirection((prev) => (prev === 'asc' ? 'desc' : 'asc'));
+    } else {
+      setSortField(field);
+      setSortDirection('asc');
+    }
+  };
+
+  const sortedInvoices = useMemo(() => {
+    return sortBillingItems(filteredInvoices, sortField, sortDirection, (inv) => {
+      const totalAmount = Number(inv?.amount || 0);
+      const alreadyPaid = Number(inv?.paid_amount || 0);
+      const balanceDue = Math.max(0, totalAmount - alreadyPaid);
+      const displayStatus = balanceDue === 0 ? 'PAID' : (inv?.status || 'DUE').toUpperCase();
+      const client = clientByUsername[(inv?.subscriber_username || '').trim().toLowerCase()] || null;
+      const isOverdue = isInvoiceOverdueOrGraceExpired({
+        status: inv?.status,
+        amount: inv?.amount,
+        paidAmount: inv?.paid_amount,
+        dueDate: inv?.due_date,
+        shiftedToNextMonth: inv?.shifted_to_next_month,
+        subscriber: client,
+      });
+      return {
+        invoiceNo: String(inv?.invoice_no || ''),
+        subscriber: String(inv?.subscriber_username || client?.full_name || ''),
+        agent: String(inv?.assigned_agent_name || ''),
+        dueDate: inv?.due_date,
+        amount: totalAmount,
+        status: displayStatus,
+        isOverdue,
+      };
+    });
+  }, [filteredInvoices, sortField, sortDirection, clientByUsername]);
+
+  const renderSortIndicator = (field: BillingSortField) => {
+    if (sortField === field) {
+      return (
+        <span className="ml-1 text-cyan-400 font-bold text-[10px]" aria-hidden="true">
+          {sortDirection === 'asc' ? '▲' : '▼'}
+        </span>
+      );
+    }
+    return (
+      <span className="ml-1 text-slate-600 group-hover/sort:text-slate-400 text-[10px]" aria-hidden="true">
+        ⇅
+      </span>
+    );
+  };
+
   const selectableUnpaidInvoices = useMemo(
     () =>
-      filteredInvoices.filter((inv) => {
+      sortedInvoices.filter((inv) => {
         const balanceDue = Math.max(0, (Number(inv?.amount) || 0) - (Number(inv?.paid_amount) || 0));
         const displayStatus = balanceDue === 0 ? 'PAID' : (inv?.status || 'DUE').toUpperCase();
         return balanceDue > 0 && displayStatus !== 'PAID';
       }),
-    [filteredInvoices]
+    [sortedInvoices]
   );
 
   const selectedInvoices = useMemo(
@@ -2156,7 +2214,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
             </span>
           </div>
         )}
-        {filteredInvoices.length === 0 ? (
+        {sortedInvoices.length === 0 ? (
           <div className="w-full max-w-full overflow-hidden rounded-xl border border-slate-800 bg-[#111A2E] py-10 px-4 text-center text-slate-500 box-border shadow-lg">
             <FileText className="w-10 h-10 text-slate-600 mx-auto mb-2 opacity-50" />
             <p className="text-base font-semibold text-slate-400">No invoices found</p>
@@ -2165,7 +2223,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
             </p>
           </div>
         ) : (
-          filteredInvoices.map((inv) => {
+          sortedInvoices.map((inv) => {
             const totalAmount = Number(inv.amount || 0);
             const alreadyPaid = Number(inv.paid_amount || 0);
             const balanceDue = Math.max(0, totalAmount - alreadyPaid);
@@ -2453,19 +2511,103 @@ export const BillingView: React.FC<BillingViewProps> = ({
                     />
                   </th>
                 )}
-                <th className="py-2 px-2.5 whitespace-nowrap">Invoice #</th>
-                <th className="py-2 px-2.5">Subscriber</th>
-                <th className="py-2 px-2.5 whitespace-nowrap">Agent</th>
-                <th className="py-2 px-2.5 whitespace-nowrap">Due Date</th>
-                <th className="py-2 px-2.5 text-right whitespace-nowrap">Amount</th>
-                <th className="py-2 px-2 text-center whitespace-nowrap">Status</th>
+                <th
+                  className="py-2 px-2.5 whitespace-nowrap"
+                  aria-sort={sortField === 'invoice_no' ? (sortDirection === 'asc' ? 'ascending' : 'descending') : 'none'}
+                >
+                  <button
+                    type="button"
+                    onClick={() => handleSort('invoice_no')}
+                    className={`group/sort inline-flex items-center uppercase tracking-wider cursor-pointer select-none transition-colors ${
+                      sortField === 'invoice_no' ? 'text-cyan-300 font-bold' : 'text-slate-400 hover:text-cyan-300'
+                    }`}
+                  >
+                    <span>Invoice #</span>
+                    {renderSortIndicator('invoice_no')}
+                  </button>
+                </th>
+                <th
+                  className="py-2 px-2.5"
+                  aria-sort={sortField === 'subscriber' ? (sortDirection === 'asc' ? 'ascending' : 'descending') : 'none'}
+                >
+                  <button
+                    type="button"
+                    onClick={() => handleSort('subscriber')}
+                    className={`group/sort inline-flex items-center uppercase tracking-wider cursor-pointer select-none transition-colors ${
+                      sortField === 'subscriber' ? 'text-cyan-300 font-bold' : 'text-slate-400 hover:text-cyan-300'
+                    }`}
+                  >
+                    <span>Subscriber</span>
+                    {renderSortIndicator('subscriber')}
+                  </button>
+                </th>
+                <th
+                  className="py-2 px-2.5 whitespace-nowrap"
+                  aria-sort={sortField === 'agent' ? (sortDirection === 'asc' ? 'ascending' : 'descending') : 'none'}
+                >
+                  <button
+                    type="button"
+                    onClick={() => handleSort('agent')}
+                    className={`group/sort inline-flex items-center uppercase tracking-wider cursor-pointer select-none transition-colors ${
+                      sortField === 'agent' ? 'text-cyan-300 font-bold' : 'text-slate-400 hover:text-cyan-300'
+                    }`}
+                  >
+                    <span>Agent</span>
+                    {renderSortIndicator('agent')}
+                  </button>
+                </th>
+                <th
+                  className="py-2 px-2.5 whitespace-nowrap"
+                  aria-sort={sortField === 'due_date' ? (sortDirection === 'asc' ? 'ascending' : 'descending') : 'none'}
+                >
+                  <button
+                    type="button"
+                    onClick={() => handleSort('due_date')}
+                    className={`group/sort inline-flex items-center uppercase tracking-wider cursor-pointer select-none transition-colors ${
+                      sortField === 'due_date' ? 'text-cyan-300 font-bold' : 'text-slate-400 hover:text-cyan-300'
+                    }`}
+                  >
+                    <span>Due Date</span>
+                    {renderSortIndicator('due_date')}
+                  </button>
+                </th>
+                <th
+                  className="py-2 px-2.5 text-right whitespace-nowrap"
+                  aria-sort={sortField === 'amount' ? (sortDirection === 'asc' ? 'ascending' : 'descending') : 'none'}
+                >
+                  <button
+                    type="button"
+                    onClick={() => handleSort('amount')}
+                    className={`group/sort inline-flex items-center justify-end ml-auto uppercase tracking-wider cursor-pointer select-none transition-colors ${
+                      sortField === 'amount' ? 'text-cyan-300 font-bold' : 'text-slate-400 hover:text-cyan-300'
+                    }`}
+                  >
+                    <span>Amount</span>
+                    {renderSortIndicator('amount')}
+                  </button>
+                </th>
+                <th
+                  className="py-2 px-2 text-center whitespace-nowrap"
+                  aria-sort={sortField === 'status' ? (sortDirection === 'asc' ? 'ascending' : 'descending') : 'none'}
+                >
+                  <button
+                    type="button"
+                    onClick={() => handleSort('status')}
+                    className={`group/sort inline-flex items-center justify-center mx-auto uppercase tracking-wider cursor-pointer select-none transition-colors ${
+                      sortField === 'status' ? 'text-cyan-300 font-bold' : 'text-slate-400 hover:text-cyan-300'
+                    }`}
+                  >
+                    <span>Status</span>
+                    {renderSortIndicator('status')}
+                  </button>
+                </th>
                 <th className="py-2 px-2.5 text-right whitespace-nowrap sticky right-0 z-10 bg-slate-900 border-l border-slate-800/80 shadow-[-6px_0_12px_-6px_rgba(0,0,0,0.65)]">
                   Actions
                 </th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-800/60 font-sans">
-              {filteredInvoices.length === 0 ? (
+              {sortedInvoices.length === 0 ? (
                 <tr>
                   <td colSpan={canBulkReceive ? 8 : 7} className="py-10 text-center text-slate-500">
                     <FileText className="w-9 h-9 text-slate-600 mx-auto mb-2 opacity-50" />
@@ -2476,7 +2618,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
                   </td>
                 </tr>
               ) : (
-                filteredInvoices.map((inv) => {
+                sortedInvoices.map((inv) => {
                   const totalAmount = Number(inv.amount || 0);
                   const alreadyPaid = Number(inv.paid_amount || 0);
                   const balanceDue = Math.max(0, totalAmount - alreadyPaid);

@@ -48,6 +48,7 @@ export interface BridgedOnuRecord {
 
 export interface OltBridgeStatusResponse {
   ok: boolean;
+  success?: boolean;
   schemaMissing?: boolean;
   tenantId?: string;
   pairingCode?: string | null;
@@ -63,6 +64,8 @@ export interface OltBridgeStatusResponse {
     matchedUsers: number;
   };
   error?: string;
+  code?: string | null;
+  details?: string | null;
 }
 
 export const OLT_BRIDGE_MIGRATION_SQL = `-- Universal Zero-Reboot OLT Bridge Tables & Subscriber Optical Columns
@@ -240,14 +243,17 @@ export async function apiGetOltBridgeStatus(): Promise<OltBridgeStatusResponse> 
 
 export async function apiGenerateOltPairingCode(): Promise<{
   ok: boolean;
+  success?: boolean;
   schemaMissing?: boolean;
   tenantId?: string;
   pairingCode?: string | null;
   bridge?: OltBridgeRecord | null;
   error?: string;
+  code?: string | null;
+  details?: string | null;
 }> {
   return fetchBridgeApi('/api/olt/generate-pairing', {
     method: 'POST',
-    body: JSON.stringify({}),
+    body: JSON.stringify({ tenantId: getActiveTenantId() }),
   });
 }

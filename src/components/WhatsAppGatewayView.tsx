@@ -48,6 +48,10 @@ interface SessionStatusPayload {
   portalUserId: string;
   effectiveTier: 'ADMIN' | 'DEALER' | 'SUB_DEALER' | 'OTHER';
   canPairOwnWhatsapp: boolean;
+  statusCode?: number | null;
+  lastDisconnectCode?: number | null;
+  lastDisconnectReason?: string | null;
+  lastError?: string | null;
   session: {
     portalUserId: string;
     sessionKey: string;
@@ -55,6 +59,8 @@ interface SessionStatusPayload {
     qrDataUrl: string | null;
     phone: string | null;
     lastError: string | null;
+    lastDisconnectCode?: number | null;
+    lastDisconnectReason?: string | null;
     updatedAt: string;
   };
   branding: {
@@ -426,6 +432,81 @@ export const WhatsAppGatewayView: React.FC<WhatsAppGatewayViewProps> = ({
     }
   };
 
+  const handleResetSession = async () => {
+    setActionLoading('reset');
+    setFeedback(null);
+    setIsQrModalOpen(true);
+    try {
+      let result = await safeWhatsAppApiFetch<any>(
+        '/api/whatsapp/reset-session',
+        {
+          method: 'POST',
+          headers: buildPortalAuthHeaders(),
+          body: JSON.stringify({}),
+        },
+        activeGatewayUrl
+      );
+
+      // Graceful fallback for older gateway builds without /reset-session
+      if (result.httpStatus === 404) {
+        result = await safeWhatsAppApiFetch<any>(
+          '/api/whatsapp/session/start',
+          {
+            method: 'POST',
+            headers: buildPortalAuthHeaders(),
+            body: JSON.stringify({ forceReset: true }),
+          },
+          activeGatewayUrl
+        );
+      }
+
+      if (result.isGatewayUnreachable) {
+        setIsQrModalOpen(false);
+        setGatewayUnreachable(result.error);
+        setFeedback({ type: 'error', text: result.error || 'Baileys WhatsApp Gateway Server is unreachable.' });
+        return;
+      }
+
+      setGatewayUnreachable(null);
+      const json = result.data;
+      if (!result.ok || !json?.success) {
+        setFeedback({
+          type: 'error',
+          text: result.error || json?.error || 'Failed to reset WhatsApp session and generate a fresh QR.',
+        });
+      } else {
+        const nextStatus = String(json.status || json.session?.status || 'CONNECTING').toUpperCase();
+        const nextQr = json.qrDataUrl || json.session?.qrDataUrl || null;
+        if (statusData) {
+          setStatusData({
+            ...statusData,
+            statusCode: json.statusCode ?? null,
+            lastDisconnectCode: json.lastDisconnectCode ?? null,
+            lastDisconnectReason: json.lastDisconnectReason ?? null,
+            lastError: json.lastError ?? null,
+            session: {
+              ...statusData.session,
+              status: nextStatus as any,
+              qrDataUrl: nextQr,
+              lastError: json.session?.lastError ?? null,
+              lastDisconnectCode: json.session?.lastDisconnectCode ?? null,
+              lastDisconnectReason: json.session?.lastDisconnectReason ?? null,
+            },
+          });
+        }
+        setFeedback({
+          type: 'info',
+          text: nextQr
+            ? 'Stale session cleared and fresh QR code generated. Scan with WhatsApp -> Linked Devices.'
+            : 'Stale session cleared. Initializing fresh WhatsApp handshake...',
+        });
+        await fetchStatus(true);
+      }
+    } finally {
+      setActionLoading(null);
+    }
+  };
+
   const handleLogoutSession = async () => {
     setActionLoading('logout');
     setFeedback(null);
@@ -746,21 +827,31 @@ export const WhatsAppGatewayView: React.FC<WhatsAppGatewayViewProps> = ({
                 </div>
               )}
 
-              {statusData?.session?.lastError && (
-                <p className="text-xs text-rose-400 bg-rose-500/10 border border-rose-500/30 rounded-lg px-3 py-2 w-full">
-                  {statusData.session.lastError}
-                </p>
+              {(statusData?.session?.lastError || statusData?.lastDisconnectReason || statusData?.session?.lastDisconnectReason) && (
+                <div className="text-xs text-rose-400 bg-rose-500/10 border border-rose-500/30 rounded-lg px-3 py-2 w-full text-left space-y-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-semibold text-rose-300">WhatsApp Disconnect Details</span>
+                    {(statusData?.session?.lastDisconnectCode ?? statusData?.lastDisconnectCode ?? statusData?.statusCode) != null && (
+                      <span className="px-1.5 py-0.5 rounded bg-rose-500/20 border border-rose-500/40 text-[10px] font-mono text-rose-200">
+                        Code {statusData?.session?.lastDisconnectCode ?? statusData?.lastDisconnectCode ?? statusData?.statusCode}
+                      </span>
+                    )}
+                  </div>
+                  <p className="leading-snug">
+                    {statusData?.session?.lastError || statusData?.session?.lastDisconnectReason || statusData?.lastDisconnectReason}
+                  </p>
+                </div>
               )}
 
               <div className="flex items-center justify-center gap-2 pt-2 w-full">
                 <button
                   type="button"
-                  onClick={handleStartSession}
-                  disabled={actionLoading === 'start'}
+                  onClick={handleResetSession}
+                  disabled={actionLoading === 'reset' || actionLoading === 'start'}
                   className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-semibold cursor-pointer disabled:opacity-50"
                 >
-                  <RefreshCw className={`w-3.5 h-3.5 ${actionLoading === 'start' ? 'animate-spin' : ''}`} />
-                  Refresh QR
+                  <RefreshCw className={`w-3.5 h-3.5 ${actionLoading === 'reset' ? 'animate-spin' : ''}`} />
+                  {actionLoading === 'reset' ? 'Resetting Session...' : 'Refresh QR'}
                 </button>
                 <button
                   type="button"
@@ -1043,12 +1134,12 @@ export const WhatsAppGatewayView: React.FC<WhatsAppGatewayViewProps> = ({
                     </div>
                     <div className="flex items-center justify-center gap-2">
                       <button
-                        onClick={handleStartSession}
-                        disabled={actionLoading === 'start'}
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] font-semibold"
+                        onClick={handleResetSession}
+                        disabled={actionLoading === 'reset' || actionLoading === 'start'}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] font-semibold cursor-pointer disabled:opacity-50"
                       >
-                        <RefreshCw className="w-3 h-3" />
-                        Regenerate QR
+                        <RefreshCw className={`w-3 h-3 ${actionLoading === 'reset' ? 'animate-spin' : ''}`} />
+                        {actionLoading === 'reset' ? 'Resetting...' : 'Regenerate QR'}
                       </button>
                       <button
                         onClick={handleLogoutSession}
@@ -1068,6 +1159,22 @@ export const WhatsAppGatewayView: React.FC<WhatsAppGatewayViewProps> = ({
                     <p className="text-xs text-slate-400">
                       Generating live QR code — this takes 2 to 5 seconds.
                     </p>
+                    {(statusData?.session?.lastError || statusData?.session?.lastDisconnectReason) && (
+                      <p className="text-[11px] text-rose-400">
+                        {statusData?.session?.lastDisconnectCode != null
+                          ? `[Code ${statusData.session.lastDisconnectCode}] `
+                          : ''}
+                        {statusData?.session?.lastError || statusData?.session?.lastDisconnectReason}
+                      </p>
+                    )}
+                    <button
+                      onClick={handleResetSession}
+                      disabled={actionLoading === 'reset'}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] font-semibold cursor-pointer disabled:opacity-50"
+                    >
+                      <RefreshCw className={`w-3 h-3 ${actionLoading === 'reset' ? 'animate-spin' : ''}`} />
+                      Reset Session &amp; Fresh QR
+                    </button>
                   </div>
                 ) : (
                   <div className="space-y-4">
@@ -1081,9 +1188,13 @@ export const WhatsAppGatewayView: React.FC<WhatsAppGatewayViewProps> = ({
                       <p className="text-xs text-slate-400 mt-1 max-w-sm">
                         Pair your business WhatsApp to send automated welcome credentials, invoices, 3-day reminders, suspension notices, and paid receipts under your Company Name.
                       </p>
-                      {statusData?.session?.lastError && (
+                      {(statusData?.session?.lastError || statusData?.session?.lastDisconnectReason) && (
                         <p className="text-[11px] text-rose-400 mt-2">
-                          Last status: {statusData.session.lastError}
+                          Last status
+                          {statusData?.session?.lastDisconnectCode != null
+                            ? ` (Code ${statusData.session.lastDisconnectCode})`
+                            : ''}
+                          : {statusData?.session?.lastError || statusData?.session?.lastDisconnectReason}
                         </p>
                       )}
                     </div>

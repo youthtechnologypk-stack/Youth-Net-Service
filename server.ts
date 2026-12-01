@@ -139,9 +139,16 @@ initPostgres()
     console.warn('[DB] Postgres init check completed:', err.message);
   });
 
+const SERVER_SUPABASE_URL = String(
+  process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || ''
+).trim();
+const SERVER_SUPABASE_SERVICE_ROLE_KEY = String(
+  process.env.SUPABASE_SERVICE_ROLE_KEY || ''
+).trim();
+
 const serverSupabase =
-  process.env.SUPABASE_URL && process.env.SUPABASE_SERVICE_ROLE_KEY
-    ? createClient(process.env.SUPABASE_URL, process.env.SUPABASE_SERVICE_ROLE_KEY, {
+  SERVER_SUPABASE_URL && SERVER_SUPABASE_SERVICE_ROLE_KEY
+    ? createClient(SERVER_SUPABASE_URL, SERVER_SUPABASE_SERVICE_ROLE_KEY, {
         auth: { persistSession: false, autoRefreshToken: false },
       })
     : defaultUnscopedSupabaseClient;
@@ -3241,6 +3248,10 @@ const handleGetWhatsAppSessionStatus = async (req: Request, res: Response) => {
       status: normalizedStatus,
       qrDataUrl: runtime.qrDataUrl || null,
       phone: runtime.phone || targetUser.whatsapp_phone || null,
+      statusCode: runtime.lastDisconnectCode ?? null,
+      lastDisconnectCode: runtime.lastDisconnectCode ?? null,
+      lastDisconnectReason: runtime.lastDisconnectReason ?? null,
+      lastError: runtime.lastError ?? null,
       portalUserId: String(targetUser.id),
       effectiveTier: ctx.effectiveTier,
       canPairOwnWhatsapp: ctx.canPairOwnWhatsapp,
@@ -3268,7 +3279,7 @@ const handleGetWhatsAppSessionStatus = async (req: Request, res: Response) => {
 app.get('/api/whatsapp/status', handleGetWhatsAppSessionStatus);
 app.get('/api/whatsapp/session/status', handleGetWhatsAppSessionStatus);
 
-app.post('/api/whatsapp/session/start', async (req: Request, res: Response) => {
+const handleStartWhatsAppSession = async (req: Request, res: Response) => {
   try {
     const ctx = await resolveWhatsAppGatewayActor(req);
     if (!ctx.ok || !ctx.actor) {
@@ -3299,17 +3310,80 @@ app.post('/api/whatsapp/session/start', async (req: Request, res: Response) => {
       }
     }
 
-    const state = await baileysManager.startSession(targetId, serverSupabase);
+    const forceReset = Boolean(req.body?.forceReset || req.body?.reset);
+    const forceReconnect = Boolean(req.body?.forceReconnect);
+    const state = forceReset
+      ? await baileysManager.resetSession(targetId, serverSupabase)
+      : await baileysManager.startSession(targetId, serverSupabase, { forceReconnect });
+
     return res.json({
       success: true,
       qrDataUrl: state.qrDataUrl || null,
       status: state.status,
+      statusCode: state.lastDisconnectCode ?? null,
+      lastDisconnectCode: state.lastDisconnectCode ?? null,
+      lastDisconnectReason: state.lastDisconnectReason ?? null,
+      lastError: state.lastError ?? null,
       session: state,
     });
   } catch (err: any) {
     return res.status(500).json({ success: false, error: err?.message || 'Failed to start WhatsApp session' });
   }
-});
+};
+
+app.post('/api/whatsapp/session/start', handleStartWhatsAppSession);
+app.post('/api/whatsapp/connect', handleStartWhatsAppSession);
+
+const handleResetWhatsAppSession = async (req: Request, res: Response) => {
+  try {
+    const ctx = await resolveWhatsAppGatewayActor(req);
+    if (!ctx.ok || !ctx.actor) {
+      return res.status(ctx.statusCode || 401).json({ success: false, error: ctx.error });
+    }
+    if (!ctx.canPairOwnWhatsapp) {
+      return res.status(403).json({
+        success: false,
+        error:
+          'Own WhatsApp pairing is disabled for this Sub-Dealer. Ask your Parent Dealer or Master ISP Admin to enable "Allow Sub-Dealer Own WhatsApp".',
+      });
+    }
+
+    const requestedId = String(req.body?.portalUserId || '').trim();
+    let targetId = String(ctx.actor.id);
+    if (requestedId && requestedId !== targetId) {
+      if (ctx.effectiveTier === 'ADMIN') {
+        const safe = sanitizePortalUserIdForSession(requestedId);
+        if (!safe) {
+          return res.status(400).json({ success: false, error: 'Invalid portalUserId format.' });
+        }
+        targetId = safe;
+      } else {
+        return res.status(403).json({
+          success: false,
+          error: 'Access Denied: You can only reset your own WhatsApp session.',
+        });
+      }
+    }
+
+    const state = await baileysManager.resetSession(targetId, serverSupabase);
+    return res.json({
+      success: true,
+      reset: true,
+      qrDataUrl: state.qrDataUrl || null,
+      status: state.status,
+      statusCode: state.lastDisconnectCode ?? null,
+      lastDisconnectCode: state.lastDisconnectCode ?? null,
+      lastDisconnectReason: state.lastDisconnectReason ?? null,
+      lastError: state.lastError ?? null,
+      session: state,
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to reset WhatsApp session' });
+  }
+};
+
+app.post('/api/whatsapp/reset-session', handleResetWhatsAppSession);
+app.post('/api/whatsapp/session/reset', handleResetWhatsAppSession);
 
 app.post('/api/whatsapp/session/logout', async (req: Request, res: Response) => {
   try {

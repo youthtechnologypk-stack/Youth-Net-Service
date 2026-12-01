@@ -800,6 +800,22 @@ export const Header: React.FC<HeaderProps> = ({
               </button>
 
               <button
+                onClick={() => setActiveTab('billing')}
+                className={`shrink-0 whitespace-nowrap snap-start flex items-center gap-2 px-3 py-2 text-xs sm:text-sm font-medium rounded-xl transition cursor-pointer ${getTabClassName('billing')}`}
+              >
+                <CreditCard className="w-4 h-4 shrink-0" />
+                <span>Billing &amp; MRR</span>
+              </button>
+
+              <button
+                onClick={() => setActiveTab('users')}
+                className={`shrink-0 whitespace-nowrap snap-start flex items-center gap-2 px-3 py-2 text-xs sm:text-sm font-medium rounded-xl transition cursor-pointer ${getTabClassName('users')}`}
+              >
+                <Shield className={`w-4 h-4 shrink-0 ${activeTab === 'users' ? 'text-white dark:text-sky-300' : 'text-cyan-600 dark:text-cyan-400'}`} />
+                <span>User &amp; Access Management</span>
+              </button>
+
+              <button
                 onClick={() => setActiveTab('capacity')}
                 className={`shrink-0 whitespace-nowrap snap-start flex items-center gap-2 px-3 py-2 text-xs sm:text-sm font-medium rounded-xl transition cursor-pointer ${getTabClassName('capacity')}`}
               >
@@ -878,14 +894,6 @@ export const Header: React.FC<HeaderProps> = ({
               </button>
 
               <button
-                onClick={() => setActiveTab('billing')}
-                className={`shrink-0 whitespace-nowrap snap-start flex items-center gap-2 px-3 py-2 text-xs sm:text-sm font-medium rounded-xl transition cursor-pointer ${getTabClassName('billing')}`}
-              >
-                <CreditCard className="w-4 h-4 shrink-0" />
-                <span>Billing &amp; MRR</span>
-              </button>
-
-              <button
                 onClick={() => setActiveTab('daily_cash_report')}
                 className={`shrink-0 whitespace-nowrap snap-start flex items-center gap-2 px-3 py-2 text-xs sm:text-sm font-medium rounded-xl transition cursor-pointer ${getTabClassName('daily_cash_report')}`}
               >
@@ -920,14 +928,6 @@ export const Header: React.FC<HeaderProps> = ({
                     {pendingSlaCount}
                   </span>
                 )}
-              </button>
-
-              <button
-                onClick={() => setActiveTab('users')}
-                className={`shrink-0 whitespace-nowrap snap-start flex items-center gap-2 px-3 py-2 text-xs sm:text-sm font-medium rounded-xl transition cursor-pointer ${getTabClassName('users')}`}
-              >
-                <Shield className={`w-4 h-4 shrink-0 ${activeTab === 'users' ? 'text-white dark:text-sky-300' : 'text-cyan-600 dark:text-cyan-400'}`} />
-                <span>User &amp; Access Management</span>
               </button>
 
               <button
@@ -992,6 +992,14 @@ export const Header: React.FC<HeaderProps> = ({
               </button>
 
               <button
+                onClick={() => setActiveTab('billing')}
+                className={`shrink-0 whitespace-nowrap snap-start flex items-center gap-2 px-3 py-2 text-xs sm:text-sm font-medium rounded-xl transition cursor-pointer ${getTabClassName('billing', 'indigo')}`}
+              >
+                <CreditCard className="w-4 h-4 shrink-0" />
+                <span>Agent Cash &amp; Billing</span>
+              </button>
+
+              <button
                 onClick={() => setActiveTab('capacity')}
                 className={`shrink-0 whitespace-nowrap snap-start flex items-center gap-2 px-3 py-2 text-xs sm:text-sm font-medium rounded-xl transition cursor-pointer ${getTabClassName('capacity', 'indigo')}`}
               >
@@ -1048,14 +1056,6 @@ export const Header: React.FC<HeaderProps> = ({
               >
                 <Wrench className={`w-4 h-4 shrink-0 ${activeTab === 'field_materials' ? 'text-white dark:text-indigo-300' : 'text-emerald-500 dark:text-emerald-400'}`} />
                 <span>Field Material Log</span>
-              </button>
-
-              <button
-                onClick={() => setActiveTab('billing')}
-                className={`shrink-0 whitespace-nowrap snap-start flex items-center gap-2 px-3 py-2 text-xs sm:text-sm font-medium rounded-xl transition cursor-pointer ${getTabClassName('billing', 'indigo')}`}
-              >
-                <CreditCard className="w-4 h-4 shrink-0" />
-                <span>Agent Cash &amp; Billing</span>
               </button>
 
               <button
