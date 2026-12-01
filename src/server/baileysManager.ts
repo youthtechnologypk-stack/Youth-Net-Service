@@ -36,9 +36,11 @@ const DisconnectReason: any = (baileys as any).DisconnectReason ?? {
   restartRequired: 515,
 };
 const fetchLatestBaileysVersion: any = (baileys as any).fetchLatestBaileysVersion;
-const Browsers: any = (baileys as any).Browsers;
+const fetchLatestWaWebVersion: any = (baileys as any).fetchLatestWaWebVersion;
+const DEFAULT_CONNECTION_CONFIG: any = (baileys as any).DEFAULT_CONNECTION_CONFIG;
 
 const BAILEYS_AUTH_ROOT = path.resolve(process.cwd(), 'baileys_auth');
+const WA_AUTH_ROOT = path.resolve(process.cwd(), 'wa_auth');
 const SESSION_ID_PATTERN = /^[a-zA-Z0-9_-]{1,80}$/;
 
 export type BaileysSessionStatus = 'DISCONNECTED' | 'CONNECTING' | 'QR_READY' | 'CONNECTED';
@@ -48,13 +50,131 @@ export interface SessionRuntimeState {
   sessionKey: string;
   status: BaileysSessionStatus;
   qrDataUrl: string | null;
+  pairingCode: string | null;
+  pairingPhone: string | null;
   phone: string | null;
+  waVersion: [number, number, number] | null;
   lastError: string | null;
   lastDisconnectCode: number | null;
   lastDisconnectReason: string | null;
   updatedAt: string;
   reconnectAttempts: number;
   handshakeResetAttempts: number;
+}
+
+export function normalizePairingPhoneNumber(rawPhone: string): string | null {
+  let digits = String(rawPhone || '').replace(/\D/g, '');
+  if (!digits) return null;
+  // Convenience: normalize local Pakistani mobile numbers (03XXXXXXXXX -> 923XXXXXXXXX)
+  if (digits.length === 11 && digits.startsWith('03')) {
+    digits = `92${digits.slice(1)}`;
+  } else if (digits.startsWith('00')) {
+    digits = digits.slice(2);
+  }
+  if (digits.length < 10 || digits.length > 15 || digits.startsWith('0')) {
+    return null;
+  }
+  return digits;
+}
+
+export function formatEightDigitPairingCode(rawCode: string): string {
+  const clean = String(rawCode || '')
+    .replace(/[^A-Za-z0-9]/g, '')
+    .toUpperCase();
+  if (clean.length === 8) {
+    return `${clean.slice(0, 4)}-${clean.slice(4)}`;
+  }
+  return clean || String(rawCode || '').trim();
+}
+
+async function resolveLiveWaWebVersion(): Promise<{
+  version: [number, number, number];
+  source: string;
+}> {
+  // 1. Live scrape directly from web.whatsapp.com (Baileys built-in)
+  if (typeof fetchLatestWaWebVersion === 'function') {
+    try {
+      const res = await fetchLatestWaWebVersion({});
+      if (
+        Array.isArray(res?.version) &&
+        res.version.length === 3 &&
+        Number(res.version[1]) >= 3000
+      ) {
+        const version: [number, number, number] = [
+          Number(res.version[0]),
+          Number(res.version[1]),
+          Number(res.version[2]),
+        ];
+        return { version, source: 'fetchLatestWaWebVersion' };
+      }
+    } catch (err: any) {
+      console.warn('[Baileys] fetchLatestWaWebVersion warning:', err?.message);
+    }
+  }
+
+  // 2. Direct WhatsApp Web check-update endpoint (only accept modern 2.3000+ tuples)
+  try {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 5000);
+    const resp = await fetch(
+      'https://web.whatsapp.com/check-update?version=2.3000.0&platform=web',
+      {
+        method: 'GET',
+        headers: { Accept: 'application/json' },
+        signal: controller.signal,
+      }
+    ).finally(() => clearTimeout(timeout));
+    if (resp.ok) {
+      const data: any = await resp.json().catch(() => null);
+      const parts = String(data?.currentVersion || '')
+        .split('.')
+        .map((n) => Number(n));
+      if (
+        parts.length === 3 &&
+        parts.every((n) => Number.isFinite(n) && n > 0) &&
+        parts[1] >= 3000
+      ) {
+        return {
+          version: [parts[0], parts[1], parts[2]],
+          source: 'web.whatsapp.com/check-update',
+        };
+      }
+    }
+  } catch (err: any) {
+    console.warn('[Baileys] web.whatsapp.com/check-update warning:', err?.message);
+  }
+
+  // 3. Baileys manifest fetch
+  if (typeof fetchLatestBaileysVersion === 'function') {
+    try {
+      const res = await fetchLatestBaileysVersion();
+      if (
+        Array.isArray(res?.version) &&
+        res.version.length === 3 &&
+        Number(res.version[1]) >= 3000
+      ) {
+        const version: [number, number, number] = [
+          Number(res.version[0]),
+          Number(res.version[1]),
+          Number(res.version[2]),
+        ];
+        return { version, source: 'fetchLatestBaileysVersion' };
+      }
+    } catch (err: any) {
+      console.warn('[Baileys] fetchLatestBaileysVersion warning:', err?.message);
+    }
+  }
+
+  // 4. Installed Baileys v7 package default (never a hardcoded 2024/2025 version)
+  const pkgDefault = DEFAULT_CONNECTION_CONFIG?.version;
+  if (Array.isArray(pkgDefault) && pkgDefault.length === 3) {
+    return {
+      version: [Number(pkgDefault[0]), Number(pkgDefault[1]), Number(pkgDefault[2])],
+      source: 'DEFAULT_CONNECTION_CONFIG',
+    };
+  }
+
+  throw new Error('Unable to resolve current WhatsApp Web protocol version.');
 }
 
 export function sanitizePortalUserIdForSession(rawId: string): string | null {
@@ -282,7 +402,10 @@ class MultiTenantBaileysManager {
         sessionKey: '',
         status: 'DISCONNECTED',
         qrDataUrl: null,
+        pairingCode: null,
+        pairingPhone: null,
         phone: null,
+        waVersion: null,
         lastError: 'Invalid session ID',
         lastDisconnectCode: null,
         lastDisconnectReason: null,
@@ -298,7 +421,10 @@ class MultiTenantBaileysManager {
       sessionKey: `session_${safeId}`,
       status: 'DISCONNECTED',
       qrDataUrl: null,
+      pairingCode: null,
+      pairingPhone: null,
       phone: null,
+      waVersion: null,
       lastError: null,
       lastDisconnectCode: null,
       lastDisconnectReason: null,
@@ -392,6 +518,16 @@ class MultiTenantBaileysManager {
     } catch {
       // ignore fs cleanup error before recreating
     }
+    // Also clean any legacy wa_auth/session_<id> directory safely
+    try {
+      const legacyRoot = path.resolve(WA_AUTH_ROOT);
+      const legacyDir = path.resolve(legacyRoot, `session_${safeId}`);
+      if (legacyDir.startsWith(legacyRoot + path.sep) && fs.existsSync(legacyDir)) {
+        fs.rmSync(legacyDir, { recursive: true, force: true });
+      }
+    } catch {
+      // ignore legacy cleanup error
+    }
     fs.mkdirSync(authDir, { recursive: true });
     return authDir;
   }
@@ -414,6 +550,8 @@ class MultiTenantBaileysManager {
     this.setSessionState(safeId, {
       status: 'DISCONNECTED',
       qrDataUrl: null,
+      pairingCode: null,
+      pairingPhone: null,
       phone: null,
       lastError: null,
       lastDisconnectCode: null,
@@ -431,10 +569,85 @@ class MultiTenantBaileysManager {
     return this.startSession(safeId, supabase, { forceReconnect: true });
   }
 
+  public async requestPairingCodeSession(
+    portalUserId: string,
+    rawPhoneNumber: string,
+    supabase: SupabaseClient | null
+  ): Promise<{
+    ok: boolean;
+    pairingCode: string | null;
+    rawCode: string | null;
+    phoneNumber: string;
+    session: SessionRuntimeState;
+    error?: string;
+  }> {
+    const safeId = sanitizePortalUserIdForSession(portalUserId);
+    if (!safeId) {
+      throw new Error('Invalid portal_user ID for WhatsApp pairing code.');
+    }
+    const cleanPhone = normalizePairingPhoneNumber(rawPhoneNumber);
+    if (!cleanPhone) {
+      throw new Error(
+        'Enter a valid WhatsApp phone number with country code and no "+" (e.g. 923234193599).'
+      );
+    }
+
+    this.ensureRootDir();
+    this.clearReconnectTimer(safeId);
+    const sessionKey = `session_${safeId}`;
+    this.closeSocketSilently(sessionKey);
+    this.wipeAndRecreateAuthDir(safeId);
+
+    this.setSessionState(safeId, {
+      status: 'CONNECTING',
+      qrDataUrl: null,
+      pairingCode: null,
+      pairingPhone: cleanPhone,
+      phone: null,
+      lastError: null,
+      lastDisconnectCode: null,
+      lastDisconnectReason: null,
+      reconnectAttempts: 0,
+      handshakeResetAttempts: 0,
+    });
+
+    await this.updatePortalUserWhatsAppColumns(supabase, safeId, {
+      whatsapp_status: 'CONNECTING',
+      whatsapp_phone: null,
+    });
+
+    const session = await this.startSession(safeId, supabase, {
+      forceReconnect: true,
+      pairingPhoneNumber: cleanPhone,
+    });
+
+    if (session.pairingCode) {
+      return {
+        ok: true,
+        pairingCode: session.pairingCode,
+        rawCode: session.pairingCode.replace(/-/g, ''),
+        phoneNumber: cleanPhone,
+        session,
+      };
+    }
+
+    return {
+      ok: false,
+      pairingCode: null,
+      rawCode: null,
+      phoneNumber: cleanPhone,
+      session,
+      error:
+        session.lastError ||
+        session.lastDisconnectReason ||
+        'Could not obtain an 8-digit pairing code from WhatsApp. Please try again.',
+    };
+  }
+
   public async startSession(
     portalUserId: string,
     supabase: SupabaseClient | null,
-    options?: { forceReconnect?: boolean; forceReset?: boolean }
+    options?: { forceReconnect?: boolean; forceReset?: boolean; pairingPhoneNumber?: string }
   ): Promise<SessionRuntimeState> {
     const safeId = sanitizePortalUserIdForSession(portalUserId);
     if (!safeId) {
@@ -450,7 +663,12 @@ class MultiTenantBaileysManager {
 
     const sessionKey = `session_${safeId}`;
     const existingMeta = this.sessionMeta.get(safeId);
-    if (!options?.forceReconnect && existingMeta?.status === 'CONNECTED' && this.sessions.has(sessionKey)) {
+    if (
+      !options?.forceReconnect &&
+      !options?.pairingPhoneNumber &&
+      existingMeta?.status === 'CONNECTED' &&
+      this.sessions.has(sessionKey)
+    ) {
       return { ...existingMeta };
     }
 
@@ -459,39 +677,38 @@ class MultiTenantBaileysManager {
     const authDir = resolveSafeBaileysAuthDir(safeId);
     fs.mkdirSync(authDir, { recursive: true });
 
+    const pairingPhone = options?.pairingPhoneNumber
+      ? normalizePairingPhoneNumber(options.pairingPhoneNumber)
+      : null;
+
     this.setSessionState(safeId, {
       status: 'CONNECTING',
       qrDataUrl: null,
+      pairingCode: null,
+      pairingPhone,
       lastError: null,
     });
 
     try {
       const { state, saveCreds } = await useMultiFileAuthState(authDir);
+      const { version, source } = await resolveLiveWaWebVersion();
+      console.log(
+        `[Baileys] Session ${sessionKey} using live WA Web version ${JSON.stringify(version)} (source=${source})`
+      );
 
-      let version: [number, number, number] = [2, 3000, 1015901307];
-      try {
-        const fetched = await fetchLatestBaileysVersion();
-        if (Array.isArray(fetched?.version) && fetched.version.length === 3) {
-          version = fetched.version;
-        }
-      } catch {
-        // Safe fallback WA Web version tuple if upstream fetch fails
-      }
+      this.setSessionState(safeId, { waVersion: version });
 
       const silentLogger = pino({ level: 'silent' });
-      const browserFingerprint = Browsers?.ubuntu
-        ? Browsers.ubuntu('Chrome')
-        : (['YouthNet NOC', 'Chrome', '128.0.0'] as [string, string, string]);
-
       const sock = makeWASocket({
         version,
         auth: state,
         logger: silentLogger,
         printQRInTerminal: false,
-        browser: browserFingerprint,
-        syncFullHistory: false,
+        browser: ['Ubuntu', 'Chrome', '20.0.04'],
         markOnlineOnConnect: false,
+        syncFullHistory: false,
         generateHighQualityLinkPreview: false,
+        getMessage: async () => undefined,
         connectTimeoutMs: 60_000,
         defaultQueryTimeoutMs: 60_000,
         keepAliveIntervalMs: 25_000,
@@ -509,6 +726,49 @@ class MultiTenantBaileysManager {
           });
       });
 
+      let pairingCodeRequested = false;
+      let pairingFallbackTimer: ReturnType<typeof setTimeout> | null = null;
+      const clearPairingTimer = () => {
+        if (pairingFallbackTimer) {
+          clearTimeout(pairingFallbackTimer);
+          pairingFallbackTimer = null;
+        }
+      };
+
+      const triggerPairingCodeRequest = async () => {
+        if (!pairingPhone || pairingCodeRequested) return;
+        if (this.sessions.get(sessionKey) !== sock) return;
+        if (sock.authState?.creds?.registered) return;
+        pairingCodeRequested = true;
+        clearPairingTimer();
+        try {
+          const rawCode = await sock.requestPairingCode(pairingPhone);
+          const formatted = formatEightDigitPairingCode(rawCode);
+          console.log(
+            `[Baileys] Generated 8-digit pairing code for ${sessionKey} (phone=${pairingPhone})`
+          );
+          this.setSessionState(safeId, {
+            status: 'QR_READY',
+            pairingCode: formatted,
+            pairingPhone,
+            lastError: null,
+          });
+        } catch (pairErr: any) {
+          const msg = pairErr?.message || 'Failed to request 8-digit pairing code from WhatsApp.';
+          console.error(`[Baileys] requestPairingCode failed for ${sessionKey}:`, msg);
+          this.setSessionState(safeId, {
+            lastError: msg,
+            lastDisconnectReason: msg,
+          });
+        }
+      };
+
+      if (pairingPhone && !state.creds?.registered) {
+        pairingFallbackTimer = setTimeout(() => {
+          triggerPairingCodeRequest().catch(() => {});
+        }, 2500);
+      }
+
       sock.ev.on('connection.update', async (update: any) => {
         // Ignore events from superseded sockets
         if (this.sessions.get(sessionKey) !== sock) return;
@@ -516,6 +776,10 @@ class MultiTenantBaileysManager {
         const { connection, lastDisconnect, qr } = update || {};
 
         if (qr) {
+          if (pairingPhone && !sock.authState?.creds?.registered) {
+            // Noise handshake succeeded and WhatsApp is ready for companion registration
+            triggerPairingCodeRequest().catch(() => {});
+          }
           try {
             const qrDataUrl = await QRCode.toDataURL(qr, {
               width: 280,
@@ -539,10 +803,13 @@ class MultiTenantBaileysManager {
         }
 
         if (connection === 'open') {
+          clearPairingTimer();
           const phone = formatConnectedPhoneFromJid(sock.user?.id);
           this.setSessionState(safeId, {
             status: 'CONNECTED',
             qrDataUrl: null,
+            pairingCode: null,
+            pairingPhone: null,
             phone,
             lastError: null,
             lastDisconnectCode: null,
@@ -558,6 +825,7 @@ class MultiTenantBaileysManager {
         }
 
         if (connection === 'close') {
+          clearPairingTimer();
           const rawStatusCode =
             lastDisconnect?.error?.output?.statusCode ??
             lastDisconnect?.error?.statusCode ??
@@ -573,56 +841,38 @@ class MultiTenantBaileysManager {
 
           this.sessions.delete(sessionKey);
 
-          // Clear stale auth state on 401 (loggedOut) or 405 (handshake/version/session rejection)
-          // and auto-restart cleanly (bounded to 2 auto-resets) to issue a fresh QR without looping
-          if (isLoggedOut || isHandshakeRejected) {
+          // On 405 (handshake rejection) or 401 (loggedOut): wipe stale auth state and STOP auto-retrying
+          // Wait cleanly for the user to click "Refresh QR" or "Get 8-Digit Pairing Code"
+          if (isHandshakeRejected || isLoggedOut) {
             this.clearReconnectTimer(safeId);
             this.wipeAndRecreateAuthDir(safeId);
 
-            const currentMeta = this.getSessionState(safeId);
-            const resetAttempts = (currentMeta.handshakeResetAttempts || 0) + 1;
             const reasonSummary = isHandshakeRejected
-              ? `WhatsApp handshake rejected (code 405: ${rawErrMessage}). Cleared stale session credentials.`
-              : `WhatsApp session unlinked/logged out (code 401: ${rawErrMessage}). Cleared stale session credentials.`;
+              ? `WhatsApp handshake rejected (Code 405: ${rawErrMessage}). Stale session cleared — click "Refresh QR" or use "Get 8-Digit Pairing Code".`
+              : `WhatsApp session unlinked / logged out (Code 401: ${rawErrMessage}). Stale session cleared — click "Refresh QR" or use "Get 8-Digit Pairing Code".`;
 
+            console.log(
+              `[Baileys] ${sessionKey} closed with status ${statusCode} (${rawErrMessage}) — wiped authDir and paused auto-retry.`
+            );
+
+            this.setSessionState(safeId, {
+              status: 'DISCONNECTED',
+              qrDataUrl: null,
+              pairingCode: null,
+              pairingPhone: null,
+              phone: null,
+              lastError: reasonSummary,
+              lastDisconnectCode: statusCode,
+              lastDisconnectReason: rawErrMessage,
+              reconnectAttempts: 0,
+              handshakeResetAttempts: 0,
+            });
             await this.updatePortalUserWhatsAppColumns(supabase, safeId, {
-              whatsapp_status: resetAttempts <= 2 ? 'CONNECTING' : 'DISCONNECTED',
+              whatsapp_status: 'DISCONNECTED',
               whatsapp_phone: null,
             });
-
-            if (resetAttempts <= 2) {
-              this.setSessionState(safeId, {
-                status: 'CONNECTING',
-                qrDataUrl: null,
-                phone: null,
-                lastError: `${reasonSummary} Restarting cleanly for a fresh QR (attempt ${resetAttempts}/2)...`,
-                lastDisconnectCode: statusCode,
-                lastDisconnectReason: rawErrMessage,
-                reconnectAttempts: 0,
-                handshakeResetAttempts: resetAttempts,
-              });
-              console.log(
-                `[Baileys] ${sessionKey} closed with status ${statusCode} (${rawErrMessage}) — wiped authDir and restarting cleanly (attempt ${resetAttempts}/2)...`
-              );
-              const timer = setTimeout(() => {
-                this.reconnectTimers.delete(safeId);
-                this.startSession(safeId, supabase, { forceReconnect: true }).catch(() => {});
-              }, 1200);
-              this.reconnectTimers.set(safeId, timer);
-            } else {
-              this.setSessionState(safeId, {
-                status: 'DISCONNECTED',
-                qrDataUrl: null,
-                phone: null,
-                lastError: `${reasonSummary} Click "Refresh QR" to generate a fresh pairing code.`,
-                lastDisconnectCode: statusCode,
-                lastDisconnectReason: rawErrMessage,
-                reconnectAttempts: 0,
-                handshakeResetAttempts: 0,
-              });
-            }
           } else if (isRestartRequired) {
-            // QR scan handoff (515): NEVER delete authDir / creds.json; flush creds & reconnect within 1 second
+            // QR/pairing-code scan handoff (515): NEVER delete authDir / creds.json; flush creds & reconnect within 1 second
             try {
               await pendingCredsSave;
             } catch {
@@ -635,6 +885,7 @@ class MultiTenantBaileysManager {
               this.setSessionState(safeId, {
                 status: 'CONNECTING',
                 qrDataUrl: null,
+                pairingCode: null,
                 lastError: null,
                 lastDisconnectCode: statusCode,
                 lastDisconnectReason: rawErrMessage,
@@ -653,6 +904,7 @@ class MultiTenantBaileysManager {
               this.setSessionState(safeId, {
                 status: 'DISCONNECTED',
                 qrDataUrl: null,
+                pairingCode: null,
                 lastError: `WhatsApp stream restart limit reached (code 515: ${rawErrMessage}). Click Refresh QR to reconnect.`,
                 lastDisconnectCode: statusCode,
                 lastDisconnectReason: rawErrMessage,
@@ -663,8 +915,9 @@ class MultiTenantBaileysManager {
             const currentMeta = this.getSessionState(safeId);
             const attempts = (currentMeta.reconnectAttempts || 0) + 1;
             const hasCreds = fs.existsSync(path.join(authDir, 'creds.json'));
+            const isRegistered = Boolean(state.creds?.registered || state.creds?.me?.id || currentMeta.phone);
 
-            if (attempts <= 5 && hasCreds) {
+            if (attempts <= 5 && hasCreds && isRegistered) {
               const delayMs = Math.min(25_000, attempts * 3500);
               this.setSessionState(safeId, {
                 status: 'CONNECTING',
@@ -684,6 +937,7 @@ class MultiTenantBaileysManager {
               this.setSessionState(safeId, {
                 status: 'DISCONNECTED',
                 qrDataUrl: null,
+                pairingCode: null,
                 lastError: statusCode
                   ? `WhatsApp disconnected (code ${statusCode}): ${rawErrMessage}`
                   : rawErrMessage,
@@ -699,11 +953,15 @@ class MultiTenantBaileysManager {
         }
       });
 
-      // Wait briefly (up to 4.5s) for either QR_READY or immediate CONNECTED so first API response carries QR immediately
-      const waitUntil = Date.now() + 4500;
+      // Wait briefly for pairing code (up to 10s), QR_READY (up to 5s), CONNECTED, or immediate DISCONNECTED (e.g. 405)
+      const waitUntil = Date.now() + (pairingPhone ? 10_000 : 5_000);
       while (Date.now() < waitUntil) {
         const cur = this.getSessionState(safeId);
-        if (cur.status === 'QR_READY' || cur.status === 'CONNECTED' || cur.status === 'DISCONNECTED') {
+        if (pairingPhone) {
+          if (cur.pairingCode || cur.status === 'CONNECTED' || cur.status === 'DISCONNECTED') {
+            break;
+          }
+        } else if (cur.status === 'QR_READY' || cur.status === 'CONNECTED' || cur.status === 'DISCONNECTED') {
           break;
         }
         await new Promise((r) => setTimeout(r, 200));
@@ -714,6 +972,7 @@ class MultiTenantBaileysManager {
       this.setSessionState(safeId, {
         status: 'DISCONNECTED',
         qrDataUrl: null,
+        pairingCode: null,
         lastError: err?.message || 'Failed to start Baileys WhatsApp session',
         lastDisconnectReason: err?.message || 'Failed to start Baileys WhatsApp session',
       });

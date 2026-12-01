@@ -38,7 +38,8 @@ const DisconnectReason = baileys.DisconnectReason ?? {
   restartRequired: 515,
 };
 const fetchLatestBaileysVersion = baileys.fetchLatestBaileysVersion;
-const Browsers = baileys.Browsers;
+const fetchLatestWaWebVersion = baileys.fetchLatestWaWebVersion;
+const DEFAULT_CONNECTION_CONFIG = baileys.DEFAULT_CONNECTION_CONFIG;
 
 const RECONNECT_BACKOFF_MS = [2000, 5000, 10000];
 const PORT = Number(process.env.WA_GATEWAY_PORT || process.env.PORT || 3001);
@@ -885,6 +886,109 @@ let isShuttingDown = false;
 const memoryLogs = [];
 const dedupeKeys = new Set();
 
+function normalizePairingPhoneNumber(rawPhone) {
+  let digits = String(rawPhone || '').replace(/\D/g, '');
+  if (!digits) return null;
+  if (digits.length === 11 && digits.startsWith('03')) {
+    digits = `92${digits.slice(1)}`;
+  } else if (digits.startsWith('00')) {
+    digits = digits.slice(2);
+  }
+  if (digits.length < 10 || digits.length > 15 || digits.startsWith('0')) {
+    return null;
+  }
+  return digits;
+}
+
+function formatEightDigitPairingCode(rawCode) {
+  const clean = String(rawCode || '')
+    .replace(/[^A-Za-z0-9]/g, '')
+    .toUpperCase();
+  if (clean.length === 8) {
+    return `${clean.slice(0, 4)}-${clean.slice(4)}`;
+  }
+  return clean || String(rawCode || '').trim();
+}
+
+async function resolveLiveWaWebVersion() {
+  if (typeof fetchLatestWaWebVersion === 'function') {
+    try {
+      const res = await fetchLatestWaWebVersion({});
+      if (
+        Array.isArray(res?.version) &&
+        res.version.length === 3 &&
+        Number(res.version[1]) >= 3000
+      ) {
+        return {
+          version: [Number(res.version[0]), Number(res.version[1]), Number(res.version[2])],
+          source: 'fetchLatestWaWebVersion',
+        };
+      }
+    } catch (err) {
+      console.warn('[Baileys-Gateway] fetchLatestWaWebVersion warning:', err?.message);
+    }
+  }
+
+  try {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 5000);
+    const resp = await fetch(
+      'https://web.whatsapp.com/check-update?version=2.3000.0&platform=web',
+      {
+        method: 'GET',
+        headers: { Accept: 'application/json' },
+        signal: controller.signal,
+      }
+    ).finally(() => clearTimeout(timeout));
+    if (resp.ok) {
+      const data = await resp.json().catch(() => null);
+      const parts = String(data?.currentVersion || '')
+        .split('.')
+        .map((n) => Number(n));
+      if (
+        parts.length === 3 &&
+        parts.every((n) => Number.isFinite(n) && n > 0) &&
+        parts[1] >= 3000
+      ) {
+        return {
+          version: [parts[0], parts[1], parts[2]],
+          source: 'web.whatsapp.com/check-update',
+        };
+      }
+    }
+  } catch (err) {
+    console.warn('[Baileys-Gateway] web.whatsapp.com/check-update warning:', err?.message);
+  }
+
+  if (typeof fetchLatestBaileysVersion === 'function') {
+    try {
+      const res = await fetchLatestBaileysVersion();
+      if (
+        Array.isArray(res?.version) &&
+        res.version.length === 3 &&
+        Number(res.version[1]) >= 3000
+      ) {
+        return {
+          version: [Number(res.version[0]), Number(res.version[1]), Number(res.version[2])],
+          source: 'fetchLatestBaileysVersion',
+        };
+      }
+    } catch (err) {
+      console.warn('[Baileys-Gateway] fetchLatestBaileysVersion warning:', err?.message);
+    }
+  }
+
+  const pkgDefault = DEFAULT_CONNECTION_CONFIG?.version;
+  if (Array.isArray(pkgDefault) && pkgDefault.length === 3) {
+    return {
+      version: [Number(pkgDefault[0]), Number(pkgDefault[1]), Number(pkgDefault[2])],
+      source: 'DEFAULT_CONNECTION_CONFIG',
+    };
+  }
+
+  throw new Error('Unable to resolve current WhatsApp Web protocol version.');
+}
+
 function getOrCreateState(portalUserId) {
   const safeId = sanitizePortalUserId(portalUserId);
   if (!safeId) throw new Error('Invalid portalUserId.');
@@ -895,7 +999,10 @@ function getOrCreateState(portalUserId) {
       sessionKey,
       status: 'DISCONNECTED',
       qrDataUrl: null,
+      pairingCode: null,
+      pairingPhone: null,
       phone: null,
+      waVersion: null,
       lastError: null,
       lastDisconnectCode: null,
       lastDisconnectReason: null,
@@ -947,12 +1054,15 @@ async function startBaileysSession(portalUserId, waitMs = 12000, options = {}) {
 
   const sessionKey = `session_${safeId}`;
   const state = getOrCreateState(safeId);
-  const { forceReconnect = false } = options;
+  const { forceReconnect = false, pairingPhoneNumber = null } = options;
+  const cleanPairingPhone = pairingPhoneNumber
+    ? normalizePairingPhoneNumber(pairingPhoneNumber)
+    : null;
 
-  if (!forceReconnect && state.status === 'CONNECTED' && sockets.has(sessionKey)) {
+  if (!forceReconnect && !cleanPairingPhone && state.status === 'CONNECTED' && sockets.has(sessionKey)) {
     return { ...state };
   }
-  if (!forceReconnect && state.status === 'QR_READY' && state.qrDataUrl && sockets.has(sessionKey)) {
+  if (!forceReconnect && !cleanPairingPhone && state.status === 'QR_READY' && state.qrDataUrl && sockets.has(sessionKey)) {
     return { ...state };
   }
 
@@ -966,6 +1076,7 @@ async function startBaileysSession(portalUserId, waitMs = 12000, options = {}) {
     try {
       existingSock.ev.removeAllListeners('connection.update');
       existingSock.ev.removeAllListeners('creds.update');
+      existingSock.ws?.close?.();
       existingSock.end(undefined);
     } catch {
       // ignore
@@ -973,6 +1084,9 @@ async function startBaileysSession(portalUserId, waitMs = 12000, options = {}) {
   }
 
   state.status = 'CONNECTING';
+  state.qrDataUrl = null;
+  state.pairingCode = null;
+  state.pairingPhone = cleanPairingPhone;
   state.lastError = null;
   state.updatedAt = new Date().toISOString();
 
@@ -983,35 +1097,22 @@ async function startBaileysSession(portalUserId, waitMs = 12000, options = {}) {
     storageMode,
   } = await loadTenantAuthState(safeId);
 
-  let version = [2, 3000, 1015901307];
-  try {
-    const fetched = await fetchLatestBaileysVersion();
-    if (Array.isArray(fetched?.version) && fetched.version.length === 3) {
-      version = fetched.version;
-      console.log(
-        `[Baileys-Gateway] Tenant ${safeId} using WA Web v${version.join('.')} (latest=${Boolean(fetched.isLatest)}, auth=${storageMode})`
-      );
-    }
-  } catch (vErr) {
-    console.warn(
-      `[Baileys-Gateway] fetchLatestBaileysVersion warning (using fallback ${version.join('.')}):`,
-      vErr?.message
-    );
-  }
-
-  const browserFingerprint = Browsers?.ubuntu
-    ? Browsers.ubuntu('Chrome')
-    : ['YouthNet NOC', 'Chrome', '128.0.0'];
+  const { version, source: versionSource } = await resolveLiveWaWebVersion();
+  state.waVersion = version;
+  console.log(
+    `[Baileys-Gateway] Tenant ${safeId} using live WA Web version ${JSON.stringify(version)} (source=${versionSource}, auth=${storageMode})`
+  );
 
   const sock = makeWASocket({
     version,
     auth: authState,
     logger: pino({ level: 'silent' }),
     printQRInTerminal: false,
-    browser: browserFingerprint,
+    browser: ['Ubuntu', 'Chrome', '20.0.04'],
     markOnlineOnConnect: false,
     syncFullHistory: false,
     generateHighQualityLinkPreview: false,
+    getMessage: async () => undefined,
     keepAliveIntervalMs: 25000,
     connectTimeoutMs: 60000,
     defaultQueryTimeoutMs: 60000,
@@ -1023,6 +1124,7 @@ async function startBaileysSession(portalUserId, waitMs = 12000, options = {}) {
     try {
       racedSock.ev.removeAllListeners('connection.update');
       racedSock.ev.removeAllListeners('creds.update');
+      racedSock.ws?.close?.();
       racedSock.end(undefined);
     } catch {
       // ignore
@@ -1048,6 +1150,49 @@ async function startBaileysSession(portalUserId, waitMs = 12000, options = {}) {
       });
   });
 
+  let pairingCodeRequested = false;
+  let pairingFallbackTimer = null;
+  const clearPairingTimer = () => {
+    if (pairingFallbackTimer) {
+      clearTimeout(pairingFallbackTimer);
+      pairingFallbackTimer = null;
+    }
+  };
+
+  const triggerPairingCodeRequest = async () => {
+    if (!cleanPairingPhone || pairingCodeRequested) return;
+    if (sockets.get(sessionKey) !== sock) return;
+    if (sock.authState?.creds?.registered) return;
+    pairingCodeRequested = true;
+    clearPairingTimer();
+    try {
+      const rawCode = await sock.requestPairingCode(cleanPairingPhone);
+      const formatted = formatEightDigitPairingCode(rawCode);
+      console.log(
+        `[Baileys-Gateway] Generated 8-digit pairing code for tenant ${safeId} (phone=${cleanPairingPhone})`
+      );
+      state.pairingCode = formatted;
+      state.pairingPhone = cleanPairingPhone;
+      state.status = 'QR_READY';
+      state.lastError = null;
+      state.updatedAt = new Date().toISOString();
+      notifyQrWaiters(sessionKey);
+    } catch (pairErr) {
+      const msg = pairErr?.message || 'Failed to request 8-digit pairing code from WhatsApp.';
+      console.error(`[Baileys-Gateway] requestPairingCode failed for tenant ${safeId}:`, msg);
+      state.lastError = msg;
+      state.lastDisconnectReason = msg;
+      state.updatedAt = new Date().toISOString();
+      notifyQrWaiters(sessionKey);
+    }
+  };
+
+  if (cleanPairingPhone && !authState?.creds?.registered) {
+    pairingFallbackTimer = setTimeout(() => {
+      triggerPairingCodeRequest().catch(() => {});
+    }, 2500);
+  }
+
   sock.ev.on('connection.update', async (update) => {
     // Ignore events from superseded sockets
     if (sockets.get(sessionKey) !== sock) return;
@@ -1055,6 +1200,9 @@ async function startBaileysSession(portalUserId, waitMs = 12000, options = {}) {
     const { connection, lastDisconnect, qr } = update;
 
     if (qr) {
+      if (cleanPairingPhone && !sock.authState?.creds?.registered) {
+        triggerPairingCodeRequest().catch(() => {});
+      }
       try {
         const dataUrl = await QRCode.toDataURL(qr, { width: 300, margin: 2 });
         state.qrDataUrl = dataUrl;
@@ -1062,17 +1210,22 @@ async function startBaileysSession(portalUserId, waitMs = 12000, options = {}) {
         state.lastError = null;
         state.handshakeResetAttempts = 0;
         state.updatedAt = new Date().toISOString();
-        notifyQrWaiters(sessionKey);
+        if (!cleanPairingPhone) {
+          notifyQrWaiters(sessionKey);
+        }
       } catch (qrErr) {
         state.lastError = qrErr?.message || 'Failed to render QR code';
       }
     }
 
     if (connection === 'open') {
+      clearPairingTimer();
       const rawJid = sock.user?.id || '';
       const phoneDigits = rawJid.split(':')[0]?.split('@')[0] || null;
       state.status = 'CONNECTED';
       state.qrDataUrl = null;
+      state.pairingCode = null;
+      state.pairingPhone = null;
       state.phone = phoneDigits ? `+${phoneDigits}` : null;
       state.lastError = null;
       state.lastDisconnectCode = null;
@@ -1089,6 +1242,7 @@ async function startBaileysSession(portalUserId, waitMs = 12000, options = {}) {
     }
 
     if (connection === 'close') {
+      clearPairingTimer();
       const rawStatusCode =
         lastDisconnect?.error?.output?.statusCode ??
         lastDisconnect?.error?.statusCode ??
@@ -1119,52 +1273,29 @@ async function startBaileysSession(portalUserId, waitMs = 12000, options = {}) {
         return;
       }
 
-      // Wipe stale auth state on 401 (loggedOut) or 405 (handshake/version rejection)
-      // and auto-restart cleanly (bounded to 2 attempts) so a fresh QR is issued without looping
-      if (loggedOut || handshakeRejected) {
+      // On 405 (handshake rejection) or 401 (loggedOut): wipe stale auth state and STOP auto-retrying
+      // Wait cleanly for the user to click "Refresh QR" or "Get 8-Digit Pairing Code"
+      if (handshakeRejected || loggedOut) {
         clearPendingReconnect(sessionKey);
         activeFlushCallbacks.delete(sessionKey);
+        state.status = 'DISCONNECTED';
         state.qrDataUrl = null;
+        state.pairingCode = null;
+        state.pairingPhone = null;
         state.phone = null;
         state.reconnectAttempts = 0;
         state.restart515Attempts = 0;
-        state.handshakeResetAttempts = (state.handshakeResetAttempts || 0) + 1;
+        state.handshakeResetAttempts = 0;
 
-        const baseReason = handshakeRejected
-          ? `WhatsApp handshake rejected (code 405: ${rawReason}). Cleared stale session state.`
-          : `Device unlinked / logged out from WhatsApp (code 401: ${rawReason}). Cleared stale session state.`;
+        state.lastError = handshakeRejected
+          ? `WhatsApp handshake rejected (Code 405: ${rawReason}). Stale session cleared — click "Refresh QR" or use "Get 8-Digit Pairing Code".`
+          : `Device unlinked / logged out from WhatsApp (Code 401: ${rawReason}). Stale session cleared — click "Refresh QR" or use "Get 8-Digit Pairing Code".`;
+        state.updatedAt = new Date().toISOString();
 
         console.log(
-          `[Baileys-Gateway] Tenant ${safeId} closed with code ${statusCode} (${rawReason}) — wiping ${WHATSAPP_AUTH_SESSIONS_TABLE} and local auth dir...`
+          `[Baileys-Gateway] Tenant ${safeId} closed with code ${statusCode} (${rawReason}) — wiped ${WHATSAPP_AUTH_SESSIONS_TABLE} and local auth dir; paused auto-retry.`
         );
         await deleteTenantAuthState(supabase, safeId);
-
-        if (state.handshakeResetAttempts <= 2) {
-          state.status = 'CONNECTING';
-          state.lastError = `${baseReason} Restarting cleanly for a fresh QR (attempt ${state.handshakeResetAttempts}/2)...`;
-          state.updatedAt = new Date().toISOString();
-          await syncUserStatusInSupabase(safeId, 'CONNECTING', null);
-          notifyQrWaiters(sessionKey);
-
-          const timer = setTimeout(() => {
-            reconnectTimers.delete(sessionKey);
-            if (!isShuttingDown && !sockets.has(sessionKey) && !manualLogoutInProgress.has(sessionKey)) {
-              startBaileysSession(safeId, 0, { forceReconnect: true }).catch((err) => {
-                console.warn(
-                  `[Baileys-Gateway] Clean restart after ${statusCode} failed for tenant ${safeId}:`,
-                  err?.message
-                );
-              });
-            }
-          }, 1200);
-          reconnectTimers.set(sessionKey, timer);
-          return;
-        }
-
-        state.status = 'DISCONNECTED';
-        state.handshakeResetAttempts = 0;
-        state.lastError = `${baseReason} Click "Refresh QR" to generate a fresh pairing code.`;
-        state.updatedAt = new Date().toISOString();
         await syncUserStatusInSupabase(safeId, 'DISCONNECTED', null);
         notifyQrWaiters(sessionKey);
         return;
@@ -1178,10 +1309,11 @@ async function startBaileysSession(portalUserId, waitMs = 12000, options = {}) {
         // ignore flush error before reconnect retry
       }
 
-      // Handle WhatsApp QR pairing handoff (515 restartRequired):
+      // Handle WhatsApp QR / pairing-code handoff (515 restartRequired):
       // Preserve whatsapp_auth_sessions and reconnect within 1 second
       if (restartRequired) {
         state.qrDataUrl = null;
+        state.pairingCode = null;
         state.status = 'CONNECTING';
         state.lastError = null;
         state.updatedAt = new Date().toISOString();
@@ -1212,20 +1344,19 @@ async function startBaileysSession(portalUserId, waitMs = 12000, options = {}) {
         return;
       }
 
-      // Any other non-401/405 disconnect: auto-reconnect with exponential backoff (2s, 5s, 10s)
-      // WITHOUT deleting session data from whatsapp_auth_sessions
+      // Any other non-401/405 disconnect: auto-reconnect ONLY for already-linked sessions
       const persisted = await hasPersistedTenantCreds(supabase, safeId);
       const isLinkedSession = Boolean(
         persisted.registered || state.phone || authState?.creds?.registered || authState?.creds?.me?.id
       );
 
-      // If an unlinked QR session expired without ever being scanned, stop after 2 retries to avoid QR spin
-      if (!isLinkedSession && state.reconnectAttempts >= 2) {
+      if (!isLinkedSession) {
         state.status = 'DISCONNECTED';
         state.qrDataUrl = null;
+        state.pairingCode = null;
         state.lastError = statusCode
           ? `WhatsApp disconnected (code ${statusCode}): ${rawReason}`
-          : `QR pairing timed out (${rawReason}). Click Refresh QR to try again.`;
+          : `Pairing closed (${rawReason}). Click Refresh QR or use 8-Digit Pairing Code.`;
         state.updatedAt = new Date().toISOString();
         notifyQrWaiters(sessionKey);
         return;
@@ -1234,7 +1365,7 @@ async function startBaileysSession(portalUserId, waitMs = 12000, options = {}) {
       const backoffIndex = Math.min(state.reconnectAttempts, RECONNECT_BACKOFF_MS.length - 1);
       const delayMs = RECONNECT_BACKOFF_MS[backoffIndex];
       state.reconnectAttempts += 1;
-      state.status = isLinkedSession ? 'CONNECTING' : 'DISCONNECTED';
+      state.status = 'CONNECTING';
       state.qrDataUrl = null;
       state.lastError = `Connection closed (code ${statusCode ?? 'network'}: ${rawReason}) — reconnecting in ${delayMs / 1000}s...`;
       state.updatedAt = new Date().toISOString();
@@ -1276,7 +1407,7 @@ async function startBaileysSession(portalUserId, waitMs = 12000, options = {}) {
   return { ...state };
 }
 
-async function resetBaileysSession(portalUserId, waitMs = 12000) {
+async function resetBaileysSession(portalUserId, waitMs = 12000, options = {}) {
   const safeId = sanitizePortalUserId(portalUserId);
   if (!safeId) throw new Error('Invalid portalUserId.');
   const sessionKey = `session_${safeId}`;
@@ -1315,6 +1446,8 @@ async function resetBaileysSession(portalUserId, waitMs = 12000) {
 
   state.status = 'DISCONNECTED';
   state.qrDataUrl = null;
+  state.pairingCode = null;
+  state.pairingPhone = null;
   state.phone = null;
   state.lastError = null;
   state.lastDisconnectCode = null;
@@ -1325,8 +1458,38 @@ async function resetBaileysSession(portalUserId, waitMs = 12000) {
   state.updatedAt = new Date().toISOString();
   await syncUserStatusInSupabase(safeId, 'CONNECTING', null);
 
-  console.log(`[Baileys-Gateway] Reset session for tenant ${safeId} — cleared stale auth and starting fresh QR socket...`);
-  return startBaileysSession(safeId, waitMs, { forceReconnect: true });
+  console.log(`[Baileys-Gateway] Reset session for tenant ${safeId} — cleared stale auth and starting fresh socket...`);
+  return startBaileysSession(safeId, waitMs, {
+    forceReconnect: true,
+    pairingPhoneNumber: options.pairingPhoneNumber || null,
+  });
+}
+
+async function requestBaileysPairingCode(portalUserId, rawPhoneNumber) {
+  const safeId = sanitizePortalUserId(portalUserId);
+  if (!safeId) throw new Error('Invalid portalUserId.');
+  const cleanPhone = normalizePairingPhoneNumber(rawPhoneNumber);
+  if (!cleanPhone) {
+    throw new Error(
+      'Enter a valid WhatsApp phone number with country code and no "+" (e.g. 923234193599).'
+    );
+  }
+  const session = await resetBaileysSession(safeId, 12000, {
+    pairingPhoneNumber: cleanPhone,
+  });
+  return {
+    ok: Boolean(session.pairingCode),
+    pairingCode: session.pairingCode || null,
+    rawCode: session.pairingCode ? session.pairingCode.replace(/-/g, '') : null,
+    phoneNumber: cleanPhone,
+    session,
+    error:
+      session.pairingCode
+        ? undefined
+        : session.lastError ||
+          session.lastDisconnectReason ||
+          'Could not obtain an 8-digit pairing code from WhatsApp. Please try again.',
+  };
 }
 
 async function logoutBaileysSession(portalUserId) {
@@ -2005,6 +2168,9 @@ async function handleGetSessionStatus(req, res) {
       success: true,
       status: normalizedStatus,
       qrDataUrl: runtime.qrDataUrl || null,
+      pairingCode: runtime.pairingCode || null,
+      pairingPhone: runtime.pairingPhone || null,
+      waVersion: runtime.waVersion || null,
       phone: runtime.phone || ctx.actor.whatsapp_phone || null,
       statusCode: runtime.lastDisconnectCode ?? null,
       lastDisconnectCode: runtime.lastDisconnectCode ?? null,
@@ -2069,6 +2235,8 @@ async function handleStartSessionRoute(req, res) {
     return res.json({
       success: true,
       qrDataUrl: session.qrDataUrl || null,
+      pairingCode: session.pairingCode || null,
+      waVersion: session.waVersion || null,
       status: session.status,
       statusCode: session.lastDisconnectCode ?? null,
       lastDisconnectCode: session.lastDisconnectCode ?? null,
@@ -2116,6 +2284,8 @@ async function handleResetSessionRoute(req, res) {
       success: true,
       reset: true,
       qrDataUrl: session.qrDataUrl || null,
+      pairingCode: session.pairingCode || null,
+      waVersion: session.waVersion || null,
       status: session.status,
       statusCode: session.lastDisconnectCode ?? null,
       lastDisconnectCode: session.lastDisconnectCode ?? null,
@@ -2130,6 +2300,79 @@ async function handleResetSessionRoute(req, res) {
 
 app.post('/api/whatsapp/reset-session', handleResetSessionRoute);
 app.post('/api/whatsapp/session/reset', handleResetSessionRoute);
+
+// 3C. 8-Digit Phone Number Pairing Code (alternative to QR scanning)
+async function handleRequestPairingCodeRoute(req, res) {
+  try {
+    const ctx = await resolveActor(req);
+    if (!ctx.ok || !ctx.actor) {
+      return res.status(ctx.statusCode || 401).json({ success: false, error: ctx.error });
+    }
+    if (!ctx.canPairOwnWhatsapp) {
+      return res.status(403).json({
+        success: false,
+        error:
+          'Own WhatsApp pairing is disabled for this Sub-Dealer. Ask your Parent Dealer or Master ISP Admin to enable "Allow Sub-Dealer Own WhatsApp".',
+      });
+    }
+
+    const requestedId = String(req.body?.portalUserId || '').trim();
+    let targetId = String(ctx.actor.id);
+    if (requestedId && requestedId !== targetId) {
+      if (ctx.effectiveTier === 'ADMIN') {
+        const safe = sanitizePortalUserId(requestedId);
+        if (!safe) return res.status(400).json({ success: false, error: 'Invalid portalUserId.' });
+        targetId = safe;
+      } else {
+        return res.status(403).json({ success: false, error: 'You can only pair your own WhatsApp session.' });
+      }
+    }
+
+    const rawPhone = String(req.body?.phoneNumber || req.body?.phone || '').trim();
+    if (!rawPhone) {
+      return res.status(400).json({
+        success: false,
+        error: 'Phone number is required (e.g. 923234193599 without +).',
+      });
+    }
+
+    const result = await requestBaileysPairingCode(targetId, rawPhone);
+    if (!result.ok || !result.pairingCode) {
+      return res.status(502).json({
+        success: false,
+        error: result.error || 'Failed to obtain 8-digit pairing code from WhatsApp.',
+        phoneNumber: result.phoneNumber,
+        status: result.session.status,
+        statusCode: result.session.lastDisconnectCode ?? null,
+        lastDisconnectCode: result.session.lastDisconnectCode ?? null,
+        lastDisconnectReason: result.session.lastDisconnectReason ?? null,
+        lastError: result.session.lastError ?? null,
+        waVersion: result.session.waVersion ?? null,
+        session: result.session,
+      });
+    }
+
+    return res.json({
+      success: true,
+      pairingCode: result.pairingCode,
+      code: result.pairingCode,
+      rawCode: result.rawCode,
+      phoneNumber: result.phoneNumber,
+      status: result.session.status,
+      waVersion: result.session.waVersion ?? null,
+      session: result.session,
+    });
+  } catch (err) {
+    const status = /valid WhatsApp phone/i.test(String(err?.message || '')) ? 400 : 500;
+    return res.status(status).json({
+      success: false,
+      error: err?.message || 'Failed to request 8-digit WhatsApp pairing code.',
+    });
+  }
+}
+
+app.post('/api/whatsapp/pair-code', handleRequestPairingCodeRoute);
+app.post('/api/whatsapp/session/pair-code', handleRequestPairingCodeRoute);
 
 // 4. Logout / Disconnect Session
 app.post('/api/whatsapp/session/logout', async (req, res) => {

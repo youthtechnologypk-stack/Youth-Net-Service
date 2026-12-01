@@ -3247,6 +3247,9 @@ const handleGetWhatsAppSessionStatus = async (req: Request, res: Response) => {
       success: true,
       status: normalizedStatus,
       qrDataUrl: runtime.qrDataUrl || null,
+      pairingCode: runtime.pairingCode || null,
+      pairingPhone: runtime.pairingPhone || null,
+      waVersion: runtime.waVersion || null,
       phone: runtime.phone || targetUser.whatsapp_phone || null,
       statusCode: runtime.lastDisconnectCode ?? null,
       lastDisconnectCode: runtime.lastDisconnectCode ?? null,
@@ -3319,6 +3322,8 @@ const handleStartWhatsAppSession = async (req: Request, res: Response) => {
     return res.json({
       success: true,
       qrDataUrl: state.qrDataUrl || null,
+      pairingCode: state.pairingCode || null,
+      waVersion: state.waVersion || null,
       status: state.status,
       statusCode: state.lastDisconnectCode ?? null,
       lastDisconnectCode: state.lastDisconnectCode ?? null,
@@ -3370,6 +3375,8 @@ const handleResetWhatsAppSession = async (req: Request, res: Response) => {
       success: true,
       reset: true,
       qrDataUrl: state.qrDataUrl || null,
+      pairingCode: state.pairingCode || null,
+      waVersion: state.waVersion || null,
       status: state.status,
       statusCode: state.lastDisconnectCode ?? null,
       lastDisconnectCode: state.lastDisconnectCode ?? null,
@@ -3384,6 +3391,88 @@ const handleResetWhatsAppSession = async (req: Request, res: Response) => {
 
 app.post('/api/whatsapp/reset-session', handleResetWhatsAppSession);
 app.post('/api/whatsapp/session/reset', handleResetWhatsAppSession);
+
+const handleRequestPairingCode = async (req: Request, res: Response) => {
+  try {
+    const ctx = await resolveWhatsAppGatewayActor(req);
+    if (!ctx.ok || !ctx.actor) {
+      return res.status(ctx.statusCode || 401).json({ success: false, error: ctx.error });
+    }
+    if (!ctx.canPairOwnWhatsapp) {
+      return res.status(403).json({
+        success: false,
+        error:
+          'Own WhatsApp pairing is disabled for this Sub-Dealer. Ask your Parent Dealer or Master ISP Admin to enable "Allow Sub-Dealer Own WhatsApp".',
+      });
+    }
+
+    const requestedId = String(req.body?.portalUserId || '').trim();
+    let targetId = String(ctx.actor.id);
+    if (requestedId && requestedId !== targetId) {
+      if (ctx.effectiveTier === 'ADMIN') {
+        const safe = sanitizePortalUserIdForSession(requestedId);
+        if (!safe) {
+          return res.status(400).json({ success: false, error: 'Invalid portalUserId format.' });
+        }
+        targetId = safe;
+      } else {
+        return res.status(403).json({
+          success: false,
+          error: 'Access Denied: You can only pair your own WhatsApp session.',
+        });
+      }
+    }
+
+    const rawPhone = String(req.body?.phoneNumber || req.body?.phone || '').trim();
+    if (!rawPhone) {
+      return res.status(400).json({
+        success: false,
+        error: 'Phone number is required (e.g. 923234193599 without +).',
+      });
+    }
+
+    const result = await baileysManager.requestPairingCodeSession(
+      targetId,
+      rawPhone,
+      serverSupabase
+    );
+
+    if (!result.ok || !result.pairingCode) {
+      return res.status(502).json({
+        success: false,
+        error: result.error || 'Failed to obtain 8-digit pairing code from WhatsApp.',
+        phoneNumber: result.phoneNumber,
+        status: result.session.status,
+        statusCode: result.session.lastDisconnectCode ?? null,
+        lastDisconnectCode: result.session.lastDisconnectCode ?? null,
+        lastDisconnectReason: result.session.lastDisconnectReason ?? null,
+        lastError: result.session.lastError ?? null,
+        waVersion: result.session.waVersion ?? null,
+        session: result.session,
+      });
+    }
+
+    return res.json({
+      success: true,
+      pairingCode: result.pairingCode,
+      code: result.pairingCode,
+      rawCode: result.rawCode,
+      phoneNumber: result.phoneNumber,
+      status: result.session.status,
+      waVersion: result.session.waVersion ?? null,
+      session: result.session,
+    });
+  } catch (err: any) {
+    const status = /valid WhatsApp phone/i.test(String(err?.message || '')) ? 400 : 500;
+    return res.status(status).json({
+      success: false,
+      error: err?.message || 'Failed to request 8-digit WhatsApp pairing code',
+    });
+  }
+};
+
+app.post('/api/whatsapp/pair-code', handleRequestPairingCode);
+app.post('/api/whatsapp/session/pair-code', handleRequestPairingCode);
 
 app.post('/api/whatsapp/session/logout', async (req: Request, res: Response) => {
   try {

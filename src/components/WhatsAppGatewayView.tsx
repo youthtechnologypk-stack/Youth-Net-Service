@@ -48,6 +48,9 @@ interface SessionStatusPayload {
   portalUserId: string;
   effectiveTier: 'ADMIN' | 'DEALER' | 'SUB_DEALER' | 'OTHER';
   canPairOwnWhatsapp: boolean;
+  pairingCode?: string | null;
+  pairingPhone?: string | null;
+  waVersion?: [number, number, number] | null;
   statusCode?: number | null;
   lastDisconnectCode?: number | null;
   lastDisconnectReason?: string | null;
@@ -57,6 +60,9 @@ interface SessionStatusPayload {
     sessionKey: string;
     status: 'DISCONNECTED' | 'CONNECTING' | 'QR_READY' | 'CONNECTED';
     qrDataUrl: string | null;
+    pairingCode?: string | null;
+    pairingPhone?: string | null;
+    waVersion?: [number, number, number] | null;
     phone: string | null;
     lastError: string | null;
     lastDisconnectCode?: number | null;
@@ -161,8 +167,11 @@ export const WhatsAppGatewayView: React.FC<WhatsAppGatewayViewProps> = ({
     message: string;
   }>({ state: 'idle', message: '' });
 
-  // QR Pairing Modal & Floating Connected Toast
+  // QR & 8-Digit Phone Pairing Modal & Floating Connected Toast
   const [isQrModalOpen, setIsQrModalOpen] = useState(false);
+  const [pairingPhoneInput, setPairingPhoneInput] = useState('');
+  const [activePairingCode, setActivePairingCode] = useState<string | null>(null);
+  const [copiedPairCode, setCopiedPairCode] = useState(false);
   const [connectedToast, setConnectedToast] = useState<string | null>(null);
   const prevSessionStatusRef = useRef<string>('DISCONNECTED');
 
@@ -237,6 +246,7 @@ export const WhatsAppGatewayView: React.FC<WhatsAppGatewayViewProps> = ({
 
         // Auto-close QR pairing modal with green "WhatsApp Connected!" toast immediately upon pairing
         if (normalizedLower === 'connected') {
+          setActivePairingCode(null);
           if (isQrModalOpen || prevLower === 'qr_ready' || prevLower === 'connecting') {
             setIsQrModalOpen(false);
             const linkedPhone = json.phone || json.session?.phone || '';
@@ -249,6 +259,8 @@ export const WhatsAppGatewayView: React.FC<WhatsAppGatewayViewProps> = ({
               setConnectedToast((cur) => (cur === msg ? null : cur));
             }, 6000);
           }
+        } else if (json.pairingCode || json.session?.pairingCode) {
+          setActivePairingCode(json.pairingCode || json.session?.pairingCode);
         }
         prevSessionStatusRef.current = normalizedLower;
       } else if (!silent) {
@@ -435,6 +447,7 @@ export const WhatsAppGatewayView: React.FC<WhatsAppGatewayViewProps> = ({
   const handleResetSession = async () => {
     setActionLoading('reset');
     setFeedback(null);
+    setActivePairingCode(null);
     setIsQrModalOpen(true);
     try {
       let result = await safeWhatsAppApiFetch<any>(
@@ -480,14 +493,17 @@ export const WhatsAppGatewayView: React.FC<WhatsAppGatewayViewProps> = ({
         if (statusData) {
           setStatusData({
             ...statusData,
+            pairingCode: null,
             statusCode: json.statusCode ?? null,
             lastDisconnectCode: json.lastDisconnectCode ?? null,
             lastDisconnectReason: json.lastDisconnectReason ?? null,
             lastError: json.lastError ?? null,
+            waVersion: json.waVersion ?? statusData.waVersion ?? null,
             session: {
               ...statusData.session,
               status: nextStatus as any,
               qrDataUrl: nextQr,
+              pairingCode: null,
               lastError: json.session?.lastError ?? null,
               lastDisconnectCode: json.session?.lastDisconnectCode ?? null,
               lastDisconnectReason: json.session?.lastDisconnectReason ?? null,
@@ -504,6 +520,120 @@ export const WhatsAppGatewayView: React.FC<WhatsAppGatewayViewProps> = ({
       }
     } finally {
       setActionLoading(null);
+    }
+  };
+
+  const handleRequestPairingCode = async () => {
+    const cleanDigits = pairingPhoneInput.replace(/\D/g, '');
+    if (cleanDigits.length < 10) {
+      setFeedback({
+        type: 'error',
+        text: 'Enter your WhatsApp phone number with country code and no "+" (e.g. 923234193599).',
+      });
+      return;
+    }
+
+    setActionLoading('pair_code');
+    setFeedback(null);
+    setActivePairingCode(null);
+    setIsQrModalOpen(true);
+
+    try {
+      let result = await safeWhatsAppApiFetch<any>(
+        '/api/whatsapp/pair-code',
+        {
+          method: 'POST',
+          headers: buildPortalAuthHeaders(),
+          body: JSON.stringify({ phoneNumber: cleanDigits }),
+        },
+        activeGatewayUrl
+      );
+
+      if (result.httpStatus === 404) {
+        result = await safeWhatsAppApiFetch<any>(
+          '/api/whatsapp/session/pair-code',
+          {
+            method: 'POST',
+            headers: buildPortalAuthHeaders(),
+            body: JSON.stringify({ phoneNumber: cleanDigits }),
+          },
+          activeGatewayUrl
+        );
+      }
+
+      if (result.isGatewayUnreachable) {
+        setGatewayUnreachable(result.error);
+        setFeedback({
+          type: 'error',
+          text: result.error || 'Baileys WhatsApp Gateway Server is unreachable.',
+        });
+        return;
+      }
+
+      setGatewayUnreachable(null);
+      const json = result.data;
+      if (!result.ok || !json?.success || !json?.pairingCode) {
+        if (json?.session && statusData) {
+          setStatusData({
+            ...statusData,
+            statusCode: json.statusCode ?? json.session.lastDisconnectCode ?? null,
+            lastDisconnectCode: json.lastDisconnectCode ?? json.session.lastDisconnectCode ?? null,
+            lastDisconnectReason: json.lastDisconnectReason ?? json.session.lastDisconnectReason ?? null,
+            lastError: json.lastError ?? json.error ?? null,
+            session: {
+              ...statusData.session,
+              ...json.session,
+            },
+          });
+        }
+        setFeedback({
+          type: 'error',
+          text:
+            result.error ||
+            json?.error ||
+            json?.lastError ||
+            'Failed to generate 8-digit pairing code from WhatsApp.',
+        });
+      } else {
+        const formatted = String(json.pairingCode);
+        setActivePairingCode(formatted);
+        if (statusData) {
+          setStatusData({
+            ...statusData,
+            pairingCode: formatted,
+            pairingPhone: json.phoneNumber || cleanDigits,
+            waVersion: json.waVersion ?? statusData.waVersion ?? null,
+            lastError: null,
+            lastDisconnectCode: null,
+            lastDisconnectReason: null,
+            session: {
+              ...statusData.session,
+              ...(json.session || {}),
+              status: 'QR_READY',
+              pairingCode: formatted,
+              pairingPhone: json.phoneNumber || cleanDigits,
+              lastError: null,
+            },
+          });
+        }
+        setFeedback({
+          type: 'success',
+          text: `8-Digit Pairing Code Ready: ${formatted}. Enter it in WhatsApp -> Linked Devices -> Link with phone number instead.`,
+        });
+        await fetchStatus(true);
+      }
+    } finally {
+      setActionLoading(null);
+    }
+  };
+
+  const handleCopyPairingCode = async (code: string) => {
+    try {
+      await navigator.clipboard.writeText(code);
+      setCopiedPairCode(true);
+      setTimeout(() => setCopiedPairCode(false), 2000);
+    } catch {
+      // ignore clipboard errors
     }
   };
 
@@ -790,14 +920,53 @@ export const WhatsAppGatewayView: React.FC<WhatsAppGatewayViewProps> = ({
               </button>
             </div>
 
-            <div className="p-6 flex flex-col items-center justify-center text-center space-y-4">
-              {sessionStatus === 'QR_READY' && statusData?.session?.qrDataUrl ? (
+            <div className="p-6 flex flex-col items-center justify-center text-center space-y-4 max-h-[82vh] overflow-y-auto">
+              {(activePairingCode || statusData?.session?.pairingCode) ? (
+                <div className="w-full bg-emerald-950/35 border border-emerald-500/40 rounded-2xl p-4 space-y-3">
+                  <div className="flex items-center justify-center gap-2 text-xs font-bold text-emerald-300">
+                    <Smartphone className="w-4 h-4" />
+                    <span>8-Digit Phone Pairing Code</span>
+                  </div>
+                  <div className="flex items-center justify-center gap-2">
+                    <span className="text-3xl font-mono font-black tracking-[0.22em] text-white bg-slate-950/90 border border-emerald-500/40 rounded-xl px-4 py-2.5 select-all">
+                      {activePairingCode || statusData?.session?.pairingCode}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        handleCopyPairingCode(
+                          String(activePairingCode || statusData?.session?.pairingCode || '')
+                        )
+                      }
+                      className="p-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 cursor-pointer"
+                      title="Copy pairing code"
+                    >
+                      {copiedPairCode ? (
+                        <Check className="w-4 h-4 text-emerald-400" />
+                      ) : (
+                        <Copy className="w-4 h-4" />
+                      )}
+                    </button>
+                  </div>
+                  <p className="text-xs text-slate-300 leading-relaxed">
+                    On your phone: WhatsApp &rarr; Linked Devices &rarr; Link a Device &rarr;{' '}
+                    <span className="text-emerald-300 font-semibold">
+                      Link with phone number instead
+                    </span>{' '}
+                    &rarr; enter this code.
+                  </p>
+                  <div className="flex items-center justify-center gap-2 text-[11px] text-emerald-300 bg-emerald-500/10 border border-emerald-500/25 px-3 py-1.5 rounded-lg">
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    <span>Waiting for confirmation on your phone...</span>
+                  </div>
+                </div>
+              ) : sessionStatus === 'QR_READY' && statusData?.session?.qrDataUrl ? (
                 <>
                   <div className="bg-white p-3.5 rounded-2xl shadow-xl">
                     <img
                       src={statusData.session.qrDataUrl}
                       alt="WhatsApp Pairing QR Code"
-                      className="w-60 h-60 object-contain"
+                      className="w-56 h-56 object-contain"
                     />
                   </div>
                   <div className="space-y-1">
@@ -813,16 +982,30 @@ export const WhatsAppGatewayView: React.FC<WhatsAppGatewayViewProps> = ({
                     <span>Waiting for scan &amp; handshake... modal will auto-close once connected.</span>
                   </div>
                 </>
-              ) : (
-                <div className="py-8 space-y-3">
-                  <Loader2 className="w-10 h-10 text-cyan-400 animate-spin mx-auto" />
-                  <p className="text-sm font-bold text-cyan-300">
-                    {sessionStatus === 'CONNECTING'
-                      ? 'Completing WhatsApp Handshake...'
-                      : 'Initializing Baileys Multi-Device Session...'}
+              ) : sessionStatus === 'DISCONNECTED' && actionLoading !== 'start' && actionLoading !== 'reset' && actionLoading !== 'pair_code' ? (
+                <div className="py-4 space-y-2">
+                  <div className="w-12 h-12 rounded-2xl bg-slate-800/80 border border-slate-700 flex items-center justify-center mx-auto">
+                    <WifiOff className="w-6 h-6 text-rose-400" />
+                  </div>
+                  <p className="text-sm font-bold text-slate-200">
+                    Pairing Session Paused
                   </p>
                   <p className="text-xs text-slate-400 max-w-xs">
-                    Fetching latest WhatsApp Web protocol version and syncing session credentials.
+                    Click <span className="text-slate-200 font-semibold">Refresh QR</span> below or pair directly using your phone number with an 8-digit code.
+                  </p>
+                </div>
+              ) : (
+                <div className="py-6 space-y-3">
+                  <Loader2 className="w-10 h-10 text-cyan-400 animate-spin mx-auto" />
+                  <p className="text-sm font-bold text-cyan-300">
+                    {actionLoading === 'pair_code'
+                      ? 'Requesting 8-Digit Pairing Code...'
+                      : sessionStatus === 'CONNECTING'
+                        ? 'Completing WhatsApp Handshake...'
+                        : 'Initializing Baileys Multi-Device Session...'}
+                  </p>
+                  <p className="text-xs text-slate-400 max-w-xs">
+                    Fetching live WhatsApp Web protocol version and negotiating Noise handshake.
                   </p>
                 </div>
               )}
@@ -843,11 +1026,45 @@ export const WhatsAppGatewayView: React.FC<WhatsAppGatewayViewProps> = ({
                 </div>
               )}
 
+              {/* 8-Digit Phone Number Pairing Alternative */}
+              <div className="w-full pt-3 border-t border-slate-800/90 space-y-2 text-left">
+                <label className="flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-slate-400">
+                  <Smartphone className="w-3.5 h-3.5 text-cyan-400" />
+                  Or Pair With 8-Digit Phone Code
+                </label>
+                <div className="flex gap-2">
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    value={pairingPhoneInput}
+                    onChange={(e) => setPairingPhoneInput(e.target.value)}
+                    placeholder="923234193599 (no +)"
+                    className="flex-1 bg-slate-900 border border-slate-700/80 rounded-xl px-3 py-2 text-xs font-mono text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-cyan-500/60"
+                  />
+                  <button
+                    type="button"
+                    onClick={handleRequestPairingCode}
+                    disabled={actionLoading === 'pair_code' || actionLoading === 'reset'}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-cyan-600 hover:bg-cyan-500 text-white text-xs font-bold whitespace-nowrap cursor-pointer disabled:opacity-50"
+                  >
+                    {actionLoading === 'pair_code' ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Smartphone className="w-3.5 h-3.5" />
+                    )}
+                    Get 8-Digit Pairing Code
+                  </button>
+                </div>
+                <p className="text-[11px] text-slate-500">
+                  Enter your full WhatsApp number with country code (e.g. 923234193599).
+                </p>
+              </div>
+
               <div className="flex items-center justify-center gap-2 pt-2 w-full">
                 <button
                   type="button"
                   onClick={handleResetSession}
-                  disabled={actionLoading === 'reset' || actionLoading === 'start'}
+                  disabled={actionLoading === 'reset' || actionLoading === 'start' || actionLoading === 'pair_code'}
                   className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-semibold cursor-pointer disabled:opacity-50"
                 >
                   <RefreshCw className={`w-3.5 h-3.5 ${actionLoading === 'reset' ? 'animate-spin' : ''}`} />
