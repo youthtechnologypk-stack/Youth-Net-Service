@@ -201,6 +201,8 @@ function formatWhatsAppDigits(rawPhone) {
     digits = `92${digits.slice(1)}`;
   } else if (digits.startsWith('3') && digits.length === 10) {
     digits = `92${digits}`;
+  } else if (digits.startsWith('0') && digits.length >= 10 && digits.length <= 12) {
+    digits = `92${digits.slice(1)}`;
   }
   return digits.length >= 10 && digits.length <= 15 ? digits : null;
 }
@@ -1641,34 +1643,63 @@ async function sendAutomatedMessage({
   let tenantCompanyName = DEFAULT_MASTER_COMPANY_NAME;
   let tenantHelpline = '';
   if (supabase) {
-    const [usersRes, accountsRes, tenantRes] = await Promise.all([
-      supabase.from('portal_users').select('*'),
-      supabase.from('payment_accounts').select('*').eq('is_active', true),
-      supabase
+    try {
+      const { data: usersData, error: usersErr } = await supabase.from('portal_users').select('*');
+      if (!usersErr && Array.isArray(usersData)) {
+        allUsers = usersData.filter((u) => doesRowBelongToTenant(u, activeTenantId));
+      }
+    } catch {
+      // keep empty fallback if portal_users lookup fails
+    }
+
+    try {
+      const { data: accountsData, error: accountsErr } = await supabase
+        .from('payment_accounts')
+        .select('*')
+        .eq('is_active', true);
+      if (!accountsErr && Array.isArray(accountsData)) {
+        paymentAccounts = accountsData.filter((a) => doesRowBelongToTenant(a, activeTenantId));
+      }
+    } catch {
+      // ignore if payment_accounts table is missing
+    }
+
+    try {
+      const { data: tenantData, error: tenantErr } = await supabase
         .from('tenants')
         .select('company_name, helpline_phone')
         .eq('id', activeTenantId)
-        .maybeSingle()
-        .catch(() => ({ data: null })),
-    ]);
-    if (Array.isArray(usersRes.data)) {
-      allUsers = usersRes.data.filter((u) => doesRowBelongToTenant(u, activeTenantId));
-    }
-    if (Array.isArray(accountsRes.data)) {
-      paymentAccounts = accountsRes.data.filter((a) => doesRowBelongToTenant(a, activeTenantId));
-    }
-    if (tenantRes?.data?.company_name) {
-      tenantCompanyName = String(tenantRes.data.company_name).trim() || DEFAULT_MASTER_COMPANY_NAME;
-    }
-    if (tenantRes?.data?.helpline_phone) {
-      tenantHelpline = String(tenantRes.data.helpline_phone).trim();
+        .maybeSingle();
+      if (!tenantErr && tenantData) {
+        if (tenantData.company_name) {
+          tenantCompanyName = String(tenantData.company_name).trim() || DEFAULT_MASTER_COMPANY_NAME;
+        }
+        if (tenantData.helpline_phone) {
+          tenantHelpline = String(tenantData.helpline_phone).trim();
+        }
+      }
+    } catch {
+      // ignore if tenants table is missing or unavailable
     }
   }
 
   let resolvedSub = subscriber ? { ...subscriber } : null;
-  if (subscriberUsername && allUsers.length > 0) {
-    const lower = String(subscriberUsername).trim().toLowerCase();
-    const matched = allUsers.find((u) => String(u.username || '').trim().toLowerCase() === lower) || null;
+  const normalizedSubUsername = String(
+    subscriberUsername || resolvedSub?.username || messageVars?.username || ''
+  )
+    .trim()
+    .replace(/^@+/, '')
+    .toLowerCase();
+
+  if (normalizedSubUsername && allUsers.length > 0) {
+    const matched =
+      allUsers.find(
+        (u) =>
+          String(u.username || '')
+            .trim()
+            .replace(/^@+/, '')
+            .toLowerCase() === normalizedSubUsername
+      ) || null;
     if (matched) {
       resolvedSub = {
         ...matched,
@@ -1789,7 +1820,13 @@ async function sendAutomatedMessage({
       status: 'SKIPPED',
       error_message: 'Auto-send master switch is OFF for resolved sender.',
     });
-    return { ok: false, status: 'SKIPPED', senderCompanyName: sender.companyName, skippedReason: 'Auto-send is turned OFF.' };
+    return {
+      success: false,
+      ok: false,
+      status: 'SKIPPED',
+      senderCompanyName: sender.companyName,
+      skippedReason: 'Auto-send is turned OFF.',
+    };
   }
 
   if (!jid) {
@@ -1804,7 +1841,7 @@ async function sendAutomatedMessage({
       sender_phone: sender.senderPhone,
       sender_tier: sender.senderTier,
       subscriber_id: resolvedSub?.id || null,
-      subscriber_username: resolvedSub?.username || subscriberUsername || null,
+      subscriber_username: resolvedSub?.username || normalizedSubUsername || null,
       recipient_phone: recipientDigits,
       dealer_id: resolvedSub?.dealer_id || null,
       sub_dealer_id: resolvedSub?.sub_dealer_id || null,
@@ -1813,7 +1850,13 @@ async function sendAutomatedMessage({
       status: 'FAILED',
       error_message: errMsg,
     });
-    return { ok: false, status: 'FAILED', senderCompanyName: sender.companyName, error: errMsg };
+    return {
+      success: false,
+      ok: false,
+      status: 'FAILED',
+      senderCompanyName: sender.companyName,
+      error: errMsg,
+    };
   }
 
   const sock = sender.senderPortalUserId ? sockets.get(`session_${sender.senderPortalUserId}`) : null;
@@ -1825,7 +1868,7 @@ async function sendAutomatedMessage({
       sender_phone: sender.senderPhone,
       sender_tier: sender.senderTier,
       subscriber_id: resolvedSub?.id || null,
-      subscriber_username: resolvedSub?.username || subscriberUsername || null,
+      subscriber_username: resolvedSub?.username || normalizedSubUsername || null,
       recipient_phone: recipientDigits,
       dealer_id: resolvedSub?.dealer_id || null,
       sub_dealer_id: resolvedSub?.sub_dealer_id || null,
@@ -1835,6 +1878,7 @@ async function sendAutomatedMessage({
       error_message: `No connected Baileys WhatsApp session available for ${sender.companyName}.`,
     });
     return {
+      success: false,
       ok: false,
       status: 'FAILED',
       senderCompanyName: sender.companyName,
@@ -1851,7 +1895,7 @@ async function sendAutomatedMessage({
       sender_phone: sender.senderPhone,
       sender_tier: sender.senderTier,
       subscriber_id: resolvedSub?.id || null,
-      subscriber_username: resolvedSub?.username || subscriberUsername || null,
+      subscriber_username: resolvedSub?.username || normalizedSubUsername || null,
       recipient_phone: recipientDigits,
       dealer_id: resolvedSub?.dealer_id || null,
       sub_dealer_id: resolvedSub?.sub_dealer_id || null,
@@ -1861,8 +1905,10 @@ async function sendAutomatedMessage({
       error_message: null,
     });
     return {
+      success: true,
       ok: true,
       status: 'SENT',
+      jid,
       senderCompanyName: sender.companyName,
       senderPhone: sender.senderPhone,
     };
@@ -1875,7 +1921,7 @@ async function sendAutomatedMessage({
       sender_phone: sender.senderPhone,
       sender_tier: sender.senderTier,
       subscriber_id: resolvedSub?.id || null,
-      subscriber_username: resolvedSub?.username || subscriberUsername || null,
+      subscriber_username: resolvedSub?.username || normalizedSubUsername || null,
       recipient_phone: recipientDigits,
       dealer_id: resolvedSub?.dealer_id || null,
       sub_dealer_id: resolvedSub?.sub_dealer_id || null,
@@ -1884,7 +1930,13 @@ async function sendAutomatedMessage({
       status: 'FAILED',
       error_message: errMsg,
     });
-    return { ok: false, status: 'FAILED', senderCompanyName: sender.companyName, error: errMsg };
+    return {
+      success: false,
+      ok: false,
+      status: 'FAILED',
+      senderCompanyName: sender.companyName,
+      error: errMsg,
+    };
   }
 }
 
@@ -2058,12 +2110,19 @@ app.post('/api/auth/tenant-token', async (req, res) => {
 
     // Verify tenant SaaS subscription status for non-super-admins
     if (!superAdmin) {
-      const { data: tenantRow } = await supabase
-        .from('tenants')
-        .select('subscription_status, expiry_date')
-        .eq('id', resolvedTenantId)
-        .maybeSingle()
-        .catch(() => ({ data: null }));
+      let tenantRow = null;
+      try {
+        const { data, error: tenantErr } = await supabase
+          .from('tenants')
+          .select('subscription_status, expiry_date')
+          .eq('id', resolvedTenantId)
+          .maybeSingle();
+        if (!tenantErr && data) {
+          tenantRow = data;
+        }
+      } catch {
+        tenantRow = null;
+      }
       if (tenantRow) {
         const st = String(tenantRow.subscription_status || 'ACTIVE').toUpperCase();
         const expMs = tenantRow.expiry_date ? Date.parse(tenantRow.expiry_date) : NaN;
@@ -2655,9 +2714,9 @@ async function handleWhatsAppSend(req, res) {
     }
 
     const subscriberUsername = body.subscriberUsername
-      ? String(body.subscriberUsername).trim().toLowerCase()
+      ? String(body.subscriberUsername).trim().replace(/^@+/, '').toLowerCase()
       : body.username
-      ? String(body.username).trim().toLowerCase()
+      ? String(body.username).trim().replace(/^@+/, '').toLowerCase()
       : undefined;
 
     const rawTo = String(body.to || body.recipient || body.agentPhone || '').trim();

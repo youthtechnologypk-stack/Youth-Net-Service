@@ -3760,9 +3760,9 @@ const handleWhatsAppAutoSend = async (req: Request, res: Response) => {
     }
 
     const subscriberUsername = body.subscriberUsername
-      ? String(body.subscriberUsername).trim().toLowerCase()
+      ? String(body.subscriberUsername).trim().replace(/^@+/, '').toLowerCase()
       : body.username
-      ? String(body.username).trim().toLowerCase()
+      ? String(body.username).trim().replace(/^@+/, '').toLowerCase()
       : undefined;
 
     const rawTo = String(body.to || body.recipient || body.agentPhone || '').trim();

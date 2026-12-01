@@ -1164,8 +1164,10 @@ class MultiTenantBaileysManager {
     forceSenderPortalUserId?: string | null;
     manualTrigger?: boolean;
   }): Promise<{
+    success: boolean;
     ok: boolean;
     status: 'SENT' | 'FAILED' | 'SKIPPED';
+    jid?: string | null;
     senderCompanyName: string;
     senderPhone: string | null;
     senderPortalUserId: string | null;
@@ -1175,24 +1177,36 @@ class MultiTenantBaileysManager {
   }> {
     const { supabase, eventType } = params;
 
-    // 1. Load portal_users + active payment_accounts for routing & branding
+    // 1. Load portal_users + active payment_accounts for routing & branding (safely guarded)
     let allPortalUsers: SupabasePortalUser[] = [];
     let paymentAccounts: SupabasePaymentAccount[] = [];
 
     if (supabase) {
-      const [usersRes, accountsRes] = await Promise.all([
-        supabase.from('portal_users').select('*'),
-        supabase.from('payment_accounts').select('*').eq('is_active', true),
-      ]);
-      if (!usersRes.error && Array.isArray(usersRes.data)) {
-        allPortalUsers = usersRes.data as SupabasePortalUser[];
+      try {
+        const { data: usersData, error: usersErr } = await supabase
+          .from('portal_users')
+          .select('*');
+        if (!usersErr && Array.isArray(usersData)) {
+          allPortalUsers = usersData as SupabasePortalUser[];
+        }
+      } catch {
+        // keep empty fallback if portal_users query fails
       }
-      if (!accountsRes.error && Array.isArray(accountsRes.data)) {
-        paymentAccounts = accountsRes.data as SupabasePaymentAccount[];
+
+      try {
+        const { data: accountsData, error: accountsErr } = await supabase
+          .from('payment_accounts')
+          .select('*')
+          .eq('is_active', true);
+        if (!accountsErr && Array.isArray(accountsData)) {
+          paymentAccounts = accountsData as SupabasePaymentAccount[];
+        }
+      } catch {
+        // ignore if payment_accounts table is missing
       }
     }
 
-    // 2. Resolve full subscriber row
+    // 2. Resolve full subscriber row (handles @username or plain username)
     const cleanSubUsername = String(
       params.subscriberUsername ||
         params.subscriber?.username ||
@@ -1200,6 +1214,7 @@ class MultiTenantBaileysManager {
         ''
     )
       .trim()
+      .replace(/^@+/, '')
       .toLowerCase();
 
     let resolvedSubscriber: SubscriberOwnershipRef | null = params.subscriber
@@ -1208,7 +1223,11 @@ class MultiTenantBaileysManager {
 
     if (cleanSubUsername && allPortalUsers.length > 0) {
       const matchedSub = allPortalUsers.find(
-        (u) => String(u.username || '').trim().toLowerCase() === cleanSubUsername
+        (u) =>
+          String(u.username || '')
+            .trim()
+            .replace(/^@+/, '')
+            .toLowerCase() === cleanSubUsername
       );
       if (matchedSub) {
         resolvedSubscriber = {
@@ -1229,6 +1248,7 @@ class MultiTenantBaileysManager {
       const alreadySent = await this.hasAlreadySentPreExpiryToday(supabase, cleanSubUsername);
       if (alreadySent) {
         return {
+          success: true,
           ok: true,
           status: 'SKIPPED',
           senderCompanyName: DEFAULT_MASTER_COMPANY_NAME,
@@ -1244,6 +1264,7 @@ class MultiTenantBaileysManager {
       const alreadySent = await this.hasAlreadySentGraceNotice(supabase, cleanSubUsername, graceTag);
       if (alreadySent) {
         return {
+          success: true,
           ok: true,
           status: 'SKIPPED',
           senderCompanyName: DEFAULT_MASTER_COMPANY_NAME,
@@ -1408,6 +1429,7 @@ class MultiTenantBaileysManager {
         error_message: `Auto-Send is turned OFF for ${senderResolution.companyName}`,
       });
       return {
+        success: false,
         ok: true,
         status: 'SKIPPED',
         senderCompanyName: senderResolution.companyName,
@@ -1429,6 +1451,7 @@ class MultiTenantBaileysManager {
         error_message: errMsg,
       });
       return {
+        success: false,
         ok: false,
         status: 'FAILED',
         senderCompanyName: senderResolution.companyName,
@@ -1453,6 +1476,7 @@ class MultiTenantBaileysManager {
         error_message: errMsg,
       });
       return {
+        success: false,
         ok: false,
         status: 'FAILED',
         senderCompanyName: senderResolution.companyName,
@@ -1481,8 +1505,10 @@ class MultiTenantBaileysManager {
       });
 
       return {
+        success: true,
         ok: true,
         status: 'SENT',
+        jid,
         senderCompanyName: senderResolution.companyName,
         senderPhone: senderResolution.senderPhone,
         senderPortalUserId: senderResolution.senderPortalUserId,
@@ -1496,6 +1522,7 @@ class MultiTenantBaileysManager {
         error_message: errMsg,
       });
       return {
+        success: false,
         ok: false,
         status: 'FAILED',
         senderCompanyName: senderResolution.companyName,
