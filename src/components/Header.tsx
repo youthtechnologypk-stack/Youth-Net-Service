@@ -223,11 +223,11 @@ export const Header: React.FC<HeaderProps> = ({
     const isActive = activeTab === tab;
     if (isActive) {
       if (themeColor === 'indigo') {
-        return 'bg-indigo-600 text-white border border-indigo-600 dark:bg-indigo-500/20 dark:text-indigo-300 dark:border-indigo-400/60 dark:shadow-[0_0_15px_rgba(99,102,241,0.18)] shadow-sm font-bold';
+        return 'bg-[#3B66F5] text-white border border-[#3B66F5] dark:bg-indigo-500/20 dark:text-indigo-300 dark:border-indigo-400/60 dark:shadow-[0_0_15px_rgba(99,102,241,0.18)] shadow-none font-semibold';
       }
-      return 'bg-sky-600 text-white border border-sky-600 dark:bg-sky-500/20 dark:text-sky-300 dark:border-sky-400/60 dark:shadow-[0_0_15px_rgba(56,189,248,0.18)] shadow-sm font-bold';
+      return 'bg-[#3B66F5] text-white border border-[#3B66F5] dark:bg-sky-500/20 dark:text-sky-300 dark:border-sky-400/60 dark:shadow-[0_0_15px_rgba(56,189,248,0.18)] shadow-none font-semibold';
     }
-    return 'text-slate-700 dark:text-slate-200 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800/70 border border-transparent';
+    return 'text-[#475569] dark:text-slate-200 hover:text-[#1E293B] dark:hover:text-white hover:bg-[#E2E8F0]/75 dark:hover:bg-slate-800/70 border border-transparent';
   };
 
   // ==========================================================================
@@ -236,7 +236,7 @@ export const Header: React.FC<HeaderProps> = ({
   // ==========================================================================
   if (isClient) {
     return (
-      <header className="bg-white/95 dark:bg-slate-950 border-b border-slate-200 dark:border-slate-800 text-slate-900 dark:text-slate-100 sticky top-0 z-40 backdrop-blur-md shadow-sm dark:shadow-lg select-none transition-colors duration-200">
+      <header className="bg-[#F8FAFC]/95 dark:bg-slate-950 border-b border-[#D5DEE8] dark:border-slate-800 text-[#1E293B] dark:text-slate-100 sticky top-0 z-40 backdrop-blur-md shadow-[0_1px_2px_rgba(15,23,42,0.04)] dark:shadow-lg select-none transition-colors duration-200">
         <div className="max-w-7xl mx-auto px-3 sm:px-6 lg:px-8 pt-[max(0.75rem,env(safe-area-inset-top))] pb-2.5 flex flex-wrap items-center justify-between gap-2.5 min-w-0">
           {/* Company Logo (White-Label Tenant) */}
           <div className="flex items-center gap-2.5 min-w-0">
@@ -282,10 +282,10 @@ export const Header: React.FC<HeaderProps> = ({
               <button
                 type="button"
                 onClick={onLogout}
-                className="flex items-center gap-1.5 bg-slate-100 dark:bg-slate-900 hover:bg-rose-50 dark:hover:bg-rose-950/80 text-slate-700 dark:text-slate-300 hover:text-rose-600 dark:hover:text-rose-200 border border-slate-200 dark:border-slate-800 hover:border-rose-300 dark:hover:border-rose-800/80 px-2.5 py-1.5 rounded-xl text-xs font-semibold transition cursor-pointer shadow-sm shrink-0"
+                className="flex items-center gap-1.5 bg-[#F8FAFC] dark:bg-slate-900 hover:bg-[#E2E8F0] dark:hover:bg-rose-950/80 text-[#334155] dark:text-slate-300 hover:text-[#1E293B] dark:hover:text-rose-200 border border-[#CBD5E1] dark:border-slate-800 dark:hover:border-rose-800/80 px-2.5 py-1.5 rounded-xl text-xs font-semibold transition cursor-pointer shrink-0"
                 title="Sign Out of Session"
               >
-                <LogOut className="w-3.5 h-3.5 text-rose-500 dark:text-rose-400" />
+                <LogOut className="w-3.5 h-3.5 text-[#991B1B] dark:text-rose-400" />
                 <span>Logout</span>
               </button>
             )}
@@ -315,7 +315,7 @@ export const Header: React.FC<HeaderProps> = ({
       : 'Cash Recovery, Invoice Collection & Support Dispatch';
 
     return (
-      <header className="bg-white/95 dark:bg-slate-950 border-b border-slate-200 dark:border-slate-800 text-slate-900 dark:text-slate-100 sticky top-0 z-40 backdrop-blur-md shadow-sm dark:shadow-lg select-none transition-colors duration-200">
+      <header className="bg-[#F8FAFC]/95 dark:bg-slate-950 border-b border-[#D5DEE8] dark:border-slate-800 text-[#1E293B] dark:text-slate-100 sticky top-0 z-40 backdrop-blur-md shadow-[0_1px_2px_rgba(15,23,42,0.04)] dark:shadow-lg select-none transition-colors duration-200">
         <div className="max-w-7xl mx-auto px-3 sm:px-6 lg:px-8 pt-[max(0.75rem,env(safe-area-inset-top))] pb-2.5 flex flex-wrap items-center justify-between gap-2.5 min-w-0">
           <div className="flex items-center gap-2.5 min-w-0">
             {tenant.logo_url ? (
@@ -385,10 +385,10 @@ export const Header: React.FC<HeaderProps> = ({
               <button
                 type="button"
                 onClick={onLogout}
-                className="flex items-center gap-1.5 bg-slate-100 dark:bg-slate-900 hover:bg-rose-50 dark:hover:bg-rose-950/80 text-slate-700 dark:text-slate-300 hover:text-rose-600 dark:hover:text-rose-200 border border-slate-200 dark:border-slate-800 hover:border-rose-300 dark:hover:border-rose-800/80 px-2.5 py-1.5 rounded-xl text-xs font-semibold transition cursor-pointer shadow-sm shrink-0"
+                className="flex items-center gap-1.5 bg-[#F8FAFC] dark:bg-slate-900 hover:bg-[#E2E8F0] dark:hover:bg-rose-950/80 text-[#334155] dark:text-slate-300 hover:text-[#1E293B] dark:hover:text-rose-200 border border-[#CBD5E1] dark:border-slate-800 dark:hover:border-rose-800/80 px-2.5 py-1.5 rounded-xl text-xs font-semibold transition cursor-pointer shrink-0"
                 title="Sign Out of Session"
               >
-                <LogOut className="w-3.5 h-3.5 text-rose-500 dark:text-rose-400" />
+                <LogOut className="w-3.5 h-3.5 text-[#991B1B] dark:text-rose-400" />
                 <span>Logout</span>
               </button>
             )}
@@ -506,29 +506,29 @@ export const Header: React.FC<HeaderProps> = ({
   }
 
   return (
-    <header className="bg-white/95 dark:bg-slate-950 border-b border-slate-200 dark:border-slate-800 text-slate-900 dark:text-slate-100 sticky top-0 z-40 backdrop-blur-md shadow-sm dark:shadow-md transition-colors duration-200 max-w-full overflow-x-hidden">
+    <header className="bg-[#F8FAFC]/95 dark:bg-slate-950 border-b border-[#D5DEE8] dark:border-slate-800 text-[#1E293B] dark:text-slate-100 sticky top-0 z-40 backdrop-blur-md shadow-[0_1px_2px_rgba(15,23,42,0.04)] dark:shadow-md transition-colors duration-200 max-w-full overflow-x-hidden">
       {/* Top Banner / Router Status */}
-      <div className="max-w-7xl mx-auto px-3 sm:px-6 lg:px-8 pt-[max(0.5rem,env(safe-area-inset-top))] pb-2 flex flex-wrap items-center justify-between gap-2 sm:gap-3 border-b border-slate-200/80 dark:border-slate-800/60 min-w-0">
+      <div className="max-w-7xl mx-auto px-3 sm:px-6 lg:px-8 pt-[max(0.5rem,env(safe-area-inset-top))] pb-2 flex flex-wrap items-center justify-between gap-2 sm:gap-3 border-b border-[#D5DEE8]/80 dark:border-slate-800/60 min-w-0">
         {/* Row 1 on Mobile: Menu + YOUTH NET Brand */}
         <div className="flex items-center gap-2 sm:gap-3 w-full md:w-auto min-w-0">
           {onToggleSidebar && (
             <button
               onClick={onToggleSidebar}
-              className={`flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-xl border text-xs font-mono font-bold transition shadow-sm cursor-pointer shrink-0 ${
+              className={`flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-xl border text-xs font-mono font-semibold transition cursor-pointer shrink-0 ${
                 isSidebarOpen
-                  ? 'bg-cyan-50 dark:bg-cyan-950 text-cyan-700 dark:text-cyan-300 border-cyan-300 dark:border-cyan-700 ring-1 ring-cyan-500/50'
-                  : 'bg-slate-100 hover:bg-slate-200 dark:bg-slate-900 dark:hover:bg-slate-800 text-slate-700 hover:text-slate-900 dark:text-slate-200 dark:hover:text-white border-slate-200 dark:border-slate-700'
+                  ? 'bg-[#E0E7FF] dark:bg-cyan-950 text-[#3730A3] dark:text-cyan-300 border-[#C7D2FE] dark:border-cyan-700 ring-1 ring-[#3B66F5]/30 dark:ring-cyan-500/50'
+                  : 'bg-[#F8FAFC] hover:bg-[#E2E8F0] dark:bg-slate-900 dark:hover:bg-slate-800 text-[#334155] hover:text-[#1E293B] dark:text-slate-200 dark:hover:text-white border-[#CBD5E1] dark:border-slate-700'
               }`}
               title={isSidebarOpen ? 'Close Menu (Esc)' : 'Open Navigation Menu'}
               aria-label="Toggle navigation menu"
               aria-expanded={isSidebarOpen}
             >
               {isSidebarOpen ? (
-                <X className="w-4 h-4 text-cyan-600 dark:text-cyan-400" />
+                <X className="w-4 h-4 text-[#3730A3] dark:text-cyan-400" />
               ) : (
-                <Menu className="w-4 h-4 text-cyan-600 dark:text-cyan-400" />
+                <Menu className="w-4 h-4 text-[#475569] dark:text-cyan-400" />
               )}
-              <span className="font-bold">Menu</span>
+              <span className="font-semibold">Menu</span>
             </button>
           )}
 
@@ -536,23 +536,23 @@ export const Header: React.FC<HeaderProps> = ({
             <img
               src={tenant.logo_url}
               alt={brandName}
-              className="w-8 h-8 sm:w-9 sm:h-9 rounded-lg object-cover border border-slate-200 dark:border-slate-700 bg-white shadow-sm shrink-0"
+              className="w-8 h-8 sm:w-9 sm:h-9 rounded-lg object-cover border border-[#D5DEE8] dark:border-slate-700 bg-[#F8FAFC] shrink-0"
             />
           ) : (
-            <div className="flex items-center justify-center w-8 h-8 sm:w-9 sm:h-9 rounded-lg bg-gradient-to-tr from-cyan-600 to-blue-600 text-white shadow-lg shadow-cyan-500/20 shrink-0">
-              <Network className="w-4 h-4 sm:w-5 sm:h-5 animate-pulse" />
+            <div className="flex items-center justify-center w-8 h-8 sm:w-9 sm:h-9 rounded-lg bg-[#3B66F5] dark:bg-gradient-to-tr dark:from-cyan-600 dark:to-blue-600 text-white dark:shadow-lg dark:shadow-cyan-500/20 shrink-0">
+              <Network className="w-4 h-4 sm:w-5 sm:h-5" />
             </div>
           )}
           <div className="min-w-0 flex-1">
             <div className="flex items-center gap-1.5 sm:gap-2 flex-wrap">
-              <span className="font-black tracking-wider text-sm sm:text-base leading-tight text-slate-900 dark:text-slate-100 uppercase truncate">
+              <span className="font-black tracking-wider text-sm sm:text-base leading-tight text-[#1E293B] dark:text-slate-100 uppercase truncate">
                 {brandName}
               </span>
-              <span className="text-[10px] sm:text-xs px-1.5 sm:px-2 py-0.5 rounded-full bg-cyan-50 dark:bg-cyan-950 text-cyan-700 dark:text-cyan-400 border border-cyan-200 dark:border-cyan-700/50 font-mono shrink-0 leading-tight">
+              <span className="text-[10px] sm:text-xs px-1.5 sm:px-2 py-0.5 rounded-full bg-[#E0E7FF] dark:bg-cyan-950 text-[#3730A3] dark:text-cyan-400 border border-[#C7D2FE] dark:border-cyan-700/50 font-mono shrink-0 leading-tight">
                 v7.16
               </span>
             </div>
-            <p className="hidden sm:block text-[11px] sm:text-xs text-slate-500 dark:text-slate-400 truncate leading-tight">
+            <p className="hidden sm:block text-[11px] sm:text-xs text-[#64748B] dark:text-slate-400 truncate leading-tight">
               {brandTagline}
             </p>
           </div>
@@ -633,12 +633,12 @@ export const Header: React.FC<HeaderProps> = ({
 
               {currentRouter ? (
                 <>
-                  <span className={`hidden xl:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-mono shadow-sm ${
+                  <span className={`hidden xl:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-mono font-semibold ${
                     currentRouter.status === 'online'
-                      ? 'bg-emerald-50 dark:bg-emerald-950/90 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-500/30'
-                      : 'bg-rose-50 dark:bg-rose-950/90 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-500/30'
+                      ? 'bg-[#DCFCE7] dark:bg-emerald-950/90 text-[#166534] dark:text-emerald-300 border border-[#BBF7D0] dark:border-emerald-500/30'
+                      : 'bg-[#FEE2E2] dark:bg-rose-950/90 text-[#991B1B] dark:text-rose-300 border border-[#FECACA] dark:border-rose-500/30'
                   }`}>
-                    <span className={`w-1.5 h-1.5 rounded-full ${currentRouter.status === 'online' ? 'bg-emerald-500 animate-pulse' : 'bg-rose-500'}`} />
+                    <span className={`w-1.5 h-1.5 rounded-full ${currentRouter.status === 'online' ? 'bg-emerald-600 dark:bg-emerald-500 animate-pulse' : 'bg-rose-600 dark:bg-rose-500'}`} />
                     {currentRouter.status === 'online' ? 'Router Online' : 'Router Offline'}
                   </span>
 
@@ -694,7 +694,7 @@ export const Header: React.FC<HeaderProps> = ({
               <>
                 <button
                   onClick={() => onOpenProvisionModal()}
-                  className="flex items-center gap-1 bg-sky-600 hover:bg-sky-500 text-white font-bold px-2.5 py-1.5 rounded text-xs transition shadow-sm shrink-0 cursor-pointer"
+                  className="flex items-center gap-1 bg-[#3B66F5] hover:bg-[#2F58E0] dark:bg-sky-600 dark:hover:bg-sky-500 text-white font-semibold px-2.5 py-1.5 rounded-lg text-xs transition shrink-0 cursor-pointer"
                   title="Provision PPPoE Customer"
                 >
                   <PlusCircle className="w-3.5 h-3.5 shrink-0" />
@@ -705,10 +705,10 @@ export const Header: React.FC<HeaderProps> = ({
                 {onOpenBulkCsvModal && (
                   <button
                     onClick={() => onOpenBulkCsvModal()}
-                    className="flex items-center gap-1 bg-cyan-600/15 hover:bg-cyan-600/25 text-cyan-700 dark:text-cyan-300 border border-cyan-500/40 font-bold px-2.5 py-1.5 rounded text-xs transition shadow-sm shrink-0 cursor-pointer"
+                    className="flex items-center gap-1 bg-[#F8FAFC] hover:bg-[#E2E8F0] text-[#334155] border border-[#CBD5E1] dark:bg-cyan-600/15 dark:hover:bg-cyan-600/25 dark:text-cyan-300 dark:border-cyan-500/40 font-semibold px-2.5 py-1.5 rounded-lg text-xs transition shrink-0 cursor-pointer"
                     title="Bulk CSV Import with MikroTik Smart Auto-Link"
                   >
-                    <Upload className="w-3.5 h-3.5 shrink-0" />
+                    <Upload className="w-3.5 h-3.5 shrink-0 text-[#475569] dark:text-cyan-300" />
                     <span className="hidden sm:inline">Bulk CSV Import</span>
                     <span className="sm:hidden">CSV</span>
                   </button>
@@ -717,10 +717,10 @@ export const Header: React.FC<HeaderProps> = ({
                 {onOpenMikrotikAutoImportModal && !isResellerSession && (
                   <button
                     onClick={() => onOpenMikrotikAutoImportModal()}
-                    className="flex items-center gap-1 bg-emerald-600/15 hover:bg-emerald-600/25 text-emerald-700 dark:text-emerald-300 border border-emerald-500/40 font-bold px-2.5 py-1.5 rounded text-xs transition shadow-sm shrink-0 cursor-pointer"
+                    className="flex items-center gap-1 bg-[#ECFDF5] hover:bg-[#D1FAE5] text-[#065F46] border border-[#A7F3D0] dark:bg-emerald-600/15 dark:hover:bg-emerald-600/25 dark:text-emerald-300 dark:border-emerald-500/40 font-semibold px-2.5 py-1.5 rounded-lg text-xs transition shrink-0 cursor-pointer"
                     title="Sync & Auto-Create Missing Portal Accounts from Live MikroTik PPPoE Secrets"
                   >
-                    <RotateCw className="w-3.5 h-3.5 shrink-0" />
+                    <RotateCw className="w-3.5 h-3.5 shrink-0 text-[#065F46] dark:text-emerald-300" />
                     <span className="hidden xl:inline">Sync &amp; Auto-Create from MikroTik</span>
                     <span className="xl:hidden">Sync MikroTik</span>
                   </button>
@@ -731,10 +731,10 @@ export const Header: React.FC<HeaderProps> = ({
             {perms.outage_broadcast && (
               <button
                 onClick={() => onOpenOutageModal()}
-                className="hidden sm:flex items-center gap-1.5 bg-rose-600/90 hover:bg-rose-500 text-white font-medium px-2.5 py-1.5 rounded text-xs transition shrink-0 cursor-pointer"
+                className="hidden sm:flex items-center gap-1.5 bg-[#FEF2F2] hover:bg-[#FEE2E2] text-[#991B1B] border border-[#FECACA] dark:bg-rose-600/90 dark:hover:bg-rose-500 dark:text-white dark:border-transparent font-semibold px-2.5 py-1.5 rounded-lg text-xs transition shrink-0 cursor-pointer"
                 title="Broadcast Emergency Outage Alert"
               >
-                <Megaphone className="w-3.5 h-3.5" />
+                <Megaphone className="w-3.5 h-3.5 text-[#991B1B] dark:text-white" />
                 <span>Outage Broadcast</span>
               </button>
             )}
@@ -742,7 +742,7 @@ export const Header: React.FC<HeaderProps> = ({
             {/* Reseller Live Wallet Balance Strip */}
             {(currentRole === 'DEALER' || currentRole === 'SUB_DEALER') && currentUser && (
               <div
-                className="hidden sm:flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 text-xs font-mono tabular-nums shrink-0"
+                className="hidden sm:flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-[#BBF7D0] dark:border-emerald-500/30 bg-[#DCFCE7] dark:bg-emerald-500/10 text-[#166534] dark:text-emerald-300 text-xs font-mono tabular-nums shrink-0"
                 title={`Credit Limit: Rs. ${Number(currentUser.credit_limit || 0).toLocaleString()}`}
               >
                 <Wallet className="w-3.5 h-3.5 shrink-0" />
@@ -756,10 +756,10 @@ export const Header: React.FC<HeaderProps> = ({
             {onLogout && (
               <button
                 onClick={onLogout}
-                className="flex items-center gap-1 bg-slate-100 hover:bg-rose-50 hover:text-rose-700 dark:bg-slate-800 dark:hover:bg-rose-900/60 dark:hover:text-rose-200 text-slate-700 dark:text-slate-300 font-medium px-2.5 py-1.5 rounded text-xs transition border border-slate-200 dark:border-slate-700 cursor-pointer shadow-sm shrink-0"
+                className="flex items-center gap-1 bg-[#F8FAFC] hover:bg-[#E2E8F0] text-[#334155] hover:text-[#1E293B] border border-[#CBD5E1] dark:bg-slate-800 dark:hover:bg-rose-900/60 dark:hover:text-rose-200 dark:text-slate-300 dark:border-slate-700 font-semibold px-2.5 py-1.5 rounded-lg text-xs transition cursor-pointer shrink-0"
                 title="Sign Out of Session"
               >
-                <LogOut className="w-3.5 h-3.5 text-rose-500 dark:text-rose-400 shrink-0" />
+                <LogOut className="w-3.5 h-3.5 text-[#991B1B] dark:text-rose-400 shrink-0" />
                 <span>Logout</span>
               </button>
             )}
@@ -778,10 +778,10 @@ export const Header: React.FC<HeaderProps> = ({
             >
               <Building2 className={`w-4 h-4 shrink-0 ${activeTab === 'saas_tenants' ? 'text-white dark:text-indigo-300' : 'text-indigo-600 dark:text-indigo-400'}`} />
               <span>SaaS Tenants (Super Admin)</span>
-              <span className={`text-[10px] px-1.5 py-0.5 rounded font-mono font-bold ${
+              <span className={`text-[10px] px-1.5 py-0.5 rounded font-mono font-semibold ${
                 activeTab === 'saas_tenants'
                   ? 'bg-white/20 text-white dark:bg-indigo-500/30 dark:text-indigo-200'
-                  : 'bg-indigo-100 dark:bg-indigo-900/60 text-indigo-800 dark:text-indigo-300'
+                  : 'bg-[#E0E7FF] dark:bg-indigo-900/60 text-[#3730A3] dark:text-indigo-300 border border-[#C7D2FE] dark:border-transparent'
               }`}>
                 SaaS
               </span>
@@ -837,10 +837,10 @@ export const Header: React.FC<HeaderProps> = ({
               >
                 <Radio className="w-4 h-4 shrink-0" />
                 <span>MikroTik RouterOS v7</span>
-                <span className={`text-[10px] px-1.5 py-0.5 rounded font-mono font-bold ${
+                <span className={`text-[10px] px-1.5 py-0.5 rounded font-mono font-semibold ${
                   activeTab === 'mikrotik'
                     ? 'bg-white/20 text-white dark:bg-sky-500/30 dark:text-sky-200'
-                    : 'bg-cyan-100 dark:bg-cyan-900/60 text-cyan-800 dark:text-cyan-300'
+                    : 'bg-[#E0E7FF] dark:bg-cyan-900/60 text-[#3730A3] dark:text-cyan-300 border border-[#C7D2FE] dark:border-transparent'
                 }`}>
                   Live
                 </span>
@@ -850,12 +850,12 @@ export const Header: React.FC<HeaderProps> = ({
                 onClick={() => setActiveTab('olt')}
                 className={`shrink-0 whitespace-nowrap snap-start flex items-center gap-2 px-3 py-2 text-xs sm:text-sm font-medium rounded-xl transition cursor-pointer ${getTabClassName('olt')}`}
               >
-                <Layers className={`w-4 h-4 shrink-0 ${activeTab === 'olt' ? 'text-white dark:text-sky-300' : 'text-cyan-600 dark:text-cyan-400'}`} />
+                <Layers className={`w-4 h-4 shrink-0 ${activeTab === 'olt' ? 'text-white dark:text-sky-300' : 'text-indigo-600 dark:text-cyan-400'}`} />
                 <span>VSOL OLT</span>
-                <span className={`text-[10px] px-1.5 py-0.5 rounded font-mono font-bold ${
+                <span className={`text-[10px] px-1.5 py-0.5 rounded font-mono font-semibold ${
                   activeTab === 'olt'
                     ? 'bg-white/20 text-white dark:bg-emerald-500/30 dark:text-emerald-200'
-                    : 'bg-emerald-100 dark:bg-emerald-900/60 text-emerald-800 dark:text-emerald-300'
+                    : 'bg-[#DCFCE7] dark:bg-emerald-900/60 text-[#166534] dark:text-emerald-300 border border-[#BBF7D0] dark:border-transparent'
                 }`}>
                   GPON
                 </span>

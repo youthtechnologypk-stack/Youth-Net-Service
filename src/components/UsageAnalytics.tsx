@@ -35,6 +35,7 @@ import {
   Sparkles,
 } from 'lucide-react';
 import { useISP } from '../context/ISPContext';
+import { useTheme } from '../context/ThemeContext';
 import { ActiveSession, Customer } from '../types/isp';
 import { fetchMikrotikInterfaceTrafficOnce } from '../lib/billingAndNetwork';
 import { safeMikrotikFetch } from '../services/mikrotikRestClient';
@@ -54,6 +55,7 @@ interface TrafficSample {
 }
 
 export const UsageAnalytics: React.FC = () => {
+  const { isDark } = useTheme();
   const {
     routers,
     selectedRouterId,
@@ -414,9 +416,9 @@ export const UsageAnalytics: React.FC = () => {
   };
 
   return (
-    <div className="bg-[#0F172A]/90 backdrop-blur-xl border border-slate-800/90 rounded-2xl p-5 shadow-[0_12px_40px_rgba(2,6,23,0.45)] space-y-5">
+    <div className="bg-white dark:bg-[#0F172A]/90 backdrop-blur-xl border border-slate-300 dark:border-slate-800/90 rounded-2xl p-5 shadow-[0_1px_3px_rgba(15,23,42,0.06)] dark:shadow-[0_12px_40px_rgba(2,6,23,0.45)] space-y-5">
       {/* Top Banner & Mode Selector */}
-      <div className="flex flex-col lg:flex-row items-start lg:items-center justify-between gap-4 pb-4 border-b border-slate-800/80">
+      <div className="flex flex-col lg:flex-row items-start lg:items-center justify-between gap-4 pb-4 border-b border-slate-200 dark:border-slate-800/80">
         <div>
           <div className="flex items-center gap-2">
             <Activity className="w-5 h-5 text-cyan-400" />
@@ -460,7 +462,7 @@ export const UsageAnalytics: React.FC = () => {
               onClick={() => setAnalyticsView('interface')}
               className={`px-3 py-1.5 rounded-md text-xs font-semibold transition flex items-center gap-1.5 ${
                 analyticsView === 'interface'
-                  ? 'bg-cyan-600 text-slate-950 shadow-sm'
+                  ? 'bg-[#3B66F5] text-white dark:bg-cyan-600 dark:text-slate-950 shadow-none dark:shadow-sm'
                   : 'text-slate-400 hover:text-slate-200'
               }`}
             >
@@ -472,7 +474,7 @@ export const UsageAnalytics: React.FC = () => {
               onClick={() => setAnalyticsView('subscriber')}
               className={`px-3 py-1.5 rounded-md text-xs font-semibold transition flex items-center gap-1.5 ${
                 analyticsView === 'subscriber'
-                  ? 'bg-indigo-600 text-white shadow-sm'
+                  ? 'bg-[#3B66F5] text-white dark:bg-indigo-600 dark:text-white shadow-none dark:shadow-sm'
                   : 'text-slate-400 hover:text-slate-200'
               }`}
             >
@@ -484,7 +486,7 @@ export const UsageAnalytics: React.FC = () => {
               onClick={() => setAnalyticsView('top_talkers')}
               className={`px-3 py-1.5 rounded-md text-xs font-semibold transition flex items-center gap-1.5 ${
                 analyticsView === 'top_talkers'
-                  ? 'bg-emerald-600 text-slate-950 shadow-sm'
+                  ? 'bg-[#3B66F5] text-white dark:bg-emerald-600 dark:text-slate-950 shadow-none dark:shadow-sm'
                   : 'text-slate-400 hover:text-slate-200'
               }`}
             >
@@ -650,17 +652,22 @@ export const UsageAnalytics: React.FC = () => {
                     </feMerge>
                   </filter>
                 </defs>
-                <CartesianGrid stroke="#1e293b" strokeDasharray="3 3" opacity={0.5} vertical={false} />
+                <CartesianGrid
+                  stroke={isDark ? '#1e293b' : '#D5DEE8'}
+                  strokeDasharray="3 3"
+                  opacity={isDark ? 0.5 : 0.9}
+                  vertical={false}
+                />
                 <XAxis
                   dataKey="time"
-                  stroke="#64748b"
+                  stroke={isDark ? '#64748b' : '#475569'}
                   fontSize={10}
                   tickLine={false}
                   axisLine={false}
                   fontFamily="monospace"
                 />
                 <YAxis
-                  stroke="#64748b"
+                  stroke={isDark ? '#64748b' : '#475569'}
                   fontSize={10}
                   tickLine={false}
                   axisLine={false}
@@ -847,16 +854,20 @@ export const UsageAnalytics: React.FC = () => {
                     <stop offset="95%" stopColor="#06b6d4" stopOpacity={0.0} />
                   </linearGradient>
                 </defs>
-                <CartesianGrid stroke="#1e293b" strokeDasharray="3 3" opacity={0.6} />
+                <CartesianGrid
+                  stroke={isDark ? '#1e293b' : '#E2E8F0'}
+                  strokeDasharray="3 3"
+                  opacity={isDark ? 0.6 : 0.95}
+                />
                 <XAxis
                   dataKey="time"
-                  stroke="#64748b"
+                  stroke={isDark ? '#64748b' : '#475569'}
                   fontSize={10}
                   tickLine={false}
                   fontFamily="monospace"
                 />
                 <YAxis
-                  stroke="#64748b"
+                  stroke={isDark ? '#64748b' : '#475569'}
                   fontSize={10}
                   tickLine={false}
                   fontFamily="monospace"

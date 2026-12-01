@@ -34,6 +34,7 @@ import {
 } from '../services/dailyCashReportService';
 import { useISP } from '../context/ISPContext';
 import { useCurrency } from '../context/CurrencyContext';
+import { useTheme } from '../context/ThemeContext';
 import { getStoredUser } from '../lib/auth';
 import {
   doesInvoiceMatchScope,
@@ -64,6 +65,7 @@ export const ModernNocAnalyticsSuite: React.FC<ModernNocAnalyticsSuiteProps> = (
 }) => {
   const { activeSessions } = useISP();
   const { formatCurrency } = useCurrency();
+  const { isDark } = useTheme();
   const loggedInUser = getStoredUser();
   const isResellerSession = isResellerUser(loggedInUser);
 
@@ -475,16 +477,16 @@ export const ModernNocAnalyticsSuite: React.FC<ModernNocAnalyticsSuiteProps> = (
                       <stop offset="95%" stopColor="#38bdf8" stopOpacity={0.0} />
                     </linearGradient>
                   </defs>
-                  <CartesianGrid stroke="#1e293b" strokeDasharray="3 3" vertical={false} />
+                  <CartesianGrid stroke={isDark ? '#1e293b' : '#E2E8F0'} strokeDasharray="3 3" vertical={false} />
                   <XAxis
                     dataKey="label"
-                    stroke="#64748b"
+                    stroke={isDark ? '#64748b' : '#475569'}
                     fontSize={11}
                     tickLine={false}
                     fontFamily="monospace"
                   />
                   <YAxis
-                    stroke="#64748b"
+                    stroke={isDark ? '#64748b' : '#475569'}
                     fontSize={11}
                     tickLine={false}
                     fontFamily="monospace"
@@ -550,7 +552,7 @@ export const ModernNocAnalyticsSuite: React.FC<ModernNocAnalyticsSuiteProps> = (
                     data={
                       subscriberDistribution.nonZeroSegments.length > 0
                         ? subscriberDistribution.nonZeroSegments
-                        : [{ name: 'No Subscribers', value: 1, color: '#1e293b' }]
+                        : [{ name: 'No Subscribers', value: 1, color: isDark ? '#1e293b' : '#E2E8F0' }]
                     }
                     dataKey="value"
                     nameKey="name"
@@ -559,12 +561,12 @@ export const ModernNocAnalyticsSuite: React.FC<ModernNocAnalyticsSuiteProps> = (
                     innerRadius={62}
                     outerRadius={92}
                     paddingAngle={3}
-                    stroke="#0f172a"
+                    stroke={isDark ? '#0f172a' : '#FFFFFF'}
                     strokeWidth={3}
                   >
                     {(subscriberDistribution.nonZeroSegments.length > 0
                       ? subscriberDistribution.nonZeroSegments
-                      : [{ name: 'No Subscribers', value: 1, color: '#1e293b' }]
+                      : [{ name: 'No Subscribers', value: 1, color: isDark ? '#1e293b' : '#E2E8F0' }]
                     ).map((seg) => (
                       <Cell key={seg.name} fill={seg.color} />
                     ))}
@@ -697,10 +699,10 @@ export const ModernNocAnalyticsSuite: React.FC<ModernNocAnalyticsSuiteProps> = (
                     <stop offset="100%" stopColor="#f43f5e" stopOpacity={0.95} />
                   </linearGradient>
                 </defs>
-                <CartesianGrid stroke="#1e293b" strokeDasharray="3 3" horizontal={false} />
+                <CartesianGrid stroke={isDark ? '#1e293b' : '#E2E8F0'} strokeDasharray="3 3" horizontal={false} />
                 <XAxis
                   type="number"
-                  stroke="#64748b"
+                  stroke={isDark ? '#64748b' : '#475569'}
                   fontSize={11}
                   tickLine={false}
                   fontFamily="monospace"
@@ -711,7 +713,7 @@ export const ModernNocAnalyticsSuite: React.FC<ModernNocAnalyticsSuiteProps> = (
                 <YAxis
                   type="category"
                   dataKey="name"
-                  stroke="#cbd5e1"
+                  stroke={isDark ? '#cbd5e1' : '#334155'}
                   fontSize={11}
                   tickLine={false}
                   width={130}

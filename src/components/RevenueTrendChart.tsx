@@ -34,6 +34,7 @@ import {
 } from 'lucide-react';
 import { useISP } from '../context/ISPContext';
 import { useCurrency } from '../context/CurrencyContext';
+import { useTheme } from '../context/ThemeContext';
 import { Customer, Invoice } from '../types/isp';
 import { getStoredUser } from '../lib/auth';
 import { isResellerUser } from '../lib/resellerEngine';
@@ -83,6 +84,7 @@ export const RevenueTrendChart: React.FC<RevenueTrendChartProps> = ({
     [customersProp, effectiveIsReseller, globalCustomers]
   );
   const { formatCurrency, currencySymbol } = useCurrency();
+  const { isDark } = useTheme();
 
   // Controls state
   const [chartType, setChartType] = useState<'cumulative' | 'daily'>('cumulative');
@@ -631,11 +633,11 @@ export const RevenueTrendChart: React.FC<RevenueTrendChartProps> = ({
                     </linearGradient>
                   </defs>
 
-                  <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" vertical={false} />
+                  <CartesianGrid strokeDasharray="3 3" stroke={isDark ? '#1e293b' : '#E2E8F0'} vertical={false} />
 
                   <XAxis
                     dataKey="date"
-                    stroke="#64748b"
+                    stroke={isDark ? '#64748b' : '#475569'}
                     fontSize={11}
                     tickLine={false}
                     interval={2}
@@ -643,7 +645,7 @@ export const RevenueTrendChart: React.FC<RevenueTrendChartProps> = ({
                   />
 
                   <YAxis
-                    stroke="#64748b"
+                    stroke={isDark ? '#64748b' : '#475569'}
                     fontSize={11}
                     tickLine={false}
                     tickFormatter={formatYAxisTick}
@@ -698,11 +700,11 @@ export const RevenueTrendChart: React.FC<RevenueTrendChartProps> = ({
                   data={trendData}
                   margin={{ top: 10, right: 15, left: 10, bottom: 5 }}
                 >
-                  <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" vertical={false} />
+                  <CartesianGrid strokeDasharray="3 3" stroke={isDark ? '#1e293b' : '#E2E8F0'} vertical={false} />
 
                   <XAxis
                     dataKey="date"
-                    stroke="#64748b"
+                    stroke={isDark ? '#64748b' : '#475569'}
                     fontSize={11}
                     tickLine={false}
                     interval={2}
@@ -710,7 +712,7 @@ export const RevenueTrendChart: React.FC<RevenueTrendChartProps> = ({
                   />
 
                   <YAxis
-                    stroke="#64748b"
+                    stroke={isDark ? '#64748b' : '#475569'}
                     fontSize={11}
                     tickLine={false}
                     tickFormatter={formatYAxisTick}

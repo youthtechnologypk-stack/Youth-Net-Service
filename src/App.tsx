@@ -794,7 +794,7 @@ function ISPAppContent({ currentUser, setCurrentUser }: ISPAppContentProps) {
   };
 
   return (
-    <div className="flex h-screen w-full max-w-full overflow-hidden overflow-x-hidden bg-slate-50 text-slate-900 dark:bg-[#0B111E] dark:text-slate-100 font-sans selection:bg-cyan-500 selection:text-white transition-colors duration-200">
+    <div className="flex h-screen w-full max-w-full overflow-hidden overflow-x-hidden bg-[#EAEFF4] text-[#1E293B] dark:bg-[#0B111E] dark:text-slate-100 font-sans selection:bg-indigo-500 selection:text-white transition-colors duration-200">
       {/* 1. Off-Canvas Collapsible Sidebar (Strictly hidden for Client subscribers and Field Agents) */}
       {!isClient && !isAgent && (
         <Sidebar
@@ -918,7 +918,7 @@ function ISPAppContent({ currentUser, setCurrentUser }: ISPAppContentProps) {
         )}
 
         {/* Scrollable Main Content Body */}
-        <main className="flex-1 overflow-y-auto overflow-x-hidden px-3 py-3 sm:p-6 pb-16 sm:pb-8 bg-slate-50 dark:bg-[#0B111E] text-slate-900 dark:text-slate-100 transition-colors duration-200">
+        <main className="flex-1 overflow-y-auto overflow-x-hidden px-3 py-3 sm:p-6 pb-16 sm:pb-8 bg-[#EAEFF4] dark:bg-[#0B111E] text-[#1E293B] dark:text-slate-100 transition-colors duration-200">
           <div className="w-full max-w-7xl mx-auto min-w-0 space-y-5 sm:space-y-6">
             {/* Non-blocking Live GPS Tracking & Dismissible Warning Banner for Field Agents */}
             {isAgent && (
@@ -1329,7 +1329,7 @@ function ISPAppContent({ currentUser, setCurrentUser }: ISPAppContentProps) {
         </main>
 
         {/* Compact White-Label Footer Strip */}
-        <footer className="border-t border-slate-200 dark:border-slate-800/80 bg-white/95 dark:bg-[#0B111E]/90 py-2.5 px-4 sm:px-6 text-[11px] text-slate-500 dark:text-slate-400 shrink-0 transition-colors duration-200">
+        <footer className="border-t border-[#D5DEE8] dark:border-slate-800/80 bg-[#F8FAFC] dark:bg-[#0B111E]/90 py-2.5 px-4 sm:px-6 text-[11px] text-[#64748B] dark:text-slate-400 shrink-0 transition-colors duration-200">
           <div className="max-w-7xl mx-auto flex flex-col sm:flex-row items-center justify-between gap-2 font-mono">
             {isClient ? (
               <>

@@ -19,6 +19,7 @@ import {
 import { getStoredUser } from '../lib/auth';
 import { doesInvoiceMatchScope, resolveResellerScope } from '../lib/resellerEngine';
 import { useCurrency } from '../context/CurrencyContext';
+import { useTheme } from '../context/ThemeContext';
 import {
   DateFilterState,
   createDefaultDateFilter,
@@ -74,6 +75,7 @@ export const ReceivingVsDuesChart: React.FC<ReceivingVsDuesChartProps> = ({
   title = 'Receiving vs. Pending Dues Analytics',
 }) => {
   const { formatCurrency } = useCurrency();
+  const { isDark } = useTheme();
 
   const [fetchedInvoices, setFetchedInvoices] = useState<SupabaseInvoice[]>([]);
   const [fetchedPayments, setFetchedPayments] = useState<SupabasePaymentTransaction[]>([]);
@@ -255,55 +257,55 @@ export const ReceivingVsDuesChart: React.FC<ReceivingVsDuesChartProps> = ({
     if (!row) return null;
 
     return (
-      <div className="bg-slate-950/90 backdrop-blur-xl border border-emerald-500/30 rounded-xl p-3 shadow-[0_8px_30px_rgba(16,185,129,0.16)] text-xs font-mono tabular-nums space-y-1.5 min-w-[230px]">
-        <div className="text-white font-bold border-b border-slate-800/90 pb-1.5 flex items-center justify-between gap-3">
+      <div className="bg-[#F8FAFC] dark:bg-slate-950/90 backdrop-blur-xl border border-[#D5DEE8] dark:border-emerald-500/30 rounded-xl p-3 shadow-sm dark:shadow-[0_8px_30px_rgba(16,185,129,0.16)] text-xs font-mono tabular-nums space-y-1.5 min-w-[230px]">
+        <div className="text-[#1E293B] dark:text-white font-bold border-b border-[#D5DEE8] dark:border-slate-800/90 pb-1.5 flex items-center justify-between gap-3">
           <span>{row.label}</span>
-          <span className="text-cyan-400">{row.collectionPct.toFixed(1)}% Collected</span>
+          <span className="text-[#3730A3] dark:text-cyan-400">{row.collectionPct.toFixed(1)}% Collected</span>
         </div>
-        <div className="flex items-center justify-between gap-4 text-emerald-400">
+        <div className="flex items-center justify-between gap-4 text-[#166534] dark:text-emerald-400">
           <span className="flex items-center gap-1.5">
-            <span className="w-2 h-2 rounded-full bg-emerald-400 shadow-[0_0_6px_#10b981]" />
+            <span className="w-2 h-2 rounded-full bg-emerald-500 dark:bg-emerald-400 dark:shadow-[0_0_6px_#10b981]" />
             Amount Received:
           </span>
           <span className="font-bold">{formatCurrency(row.received)}</span>
         </div>
-        <div className="flex items-center justify-between gap-4 text-rose-400">
+        <div className="flex items-center justify-between gap-4 text-[#991B1B] dark:text-rose-400">
           <span className="flex items-center gap-1.5">
-            <span className="w-2 h-2 rounded-full bg-rose-400 shadow-[0_0_6px_#f43f5e]" />
+            <span className="w-2 h-2 rounded-full bg-rose-500 dark:bg-rose-400 dark:shadow-[0_0_6px_#f43f5e]" />
             Pending Dues:
           </span>
           <span className="font-bold">{formatCurrency(row.dues)}</span>
         </div>
-        <div className="pt-1.5 border-t border-slate-800/90 flex items-center justify-between gap-4 text-slate-300">
+        <div className="pt-1.5 border-t border-[#D5DEE8] dark:border-slate-800/90 flex items-center justify-between gap-4 text-[#475569] dark:text-slate-300">
           <span>Period Volume:</span>
-          <span className="font-bold text-white">{formatCurrency(row.received + row.dues)}</span>
+          <span className="font-bold text-[#1E293B] dark:text-white">{formatCurrency(row.received + row.dues)}</span>
         </div>
       </div>
     );
   };
 
   return (
-    <div className="bg-[#0F172A]/90 backdrop-blur-xl border border-slate-800/90 rounded-2xl p-5 shadow-[0_12px_40px_rgba(2,6,23,0.45)] space-y-4">
-      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 pb-3 border-b border-slate-800">
+    <div className="bg-[#F8FAFC] dark:bg-[#0F172A]/90 backdrop-blur-xl border border-[#D5DEE8] dark:border-slate-800/90 rounded-2xl p-5 shadow-[0_1px_2px_rgba(15,23,42,0.04)] dark:shadow-[0_12px_40px_rgba(2,6,23,0.45)] space-y-4">
+      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 pb-3 border-b border-[#D5DEE8] dark:border-slate-800">
         <div>
-          <h3 className="text-sm font-bold text-white flex items-center gap-2">
-            <BarChart3 className="w-4 h-4 text-emerald-400 shrink-0" />
+          <h3 className="text-sm font-bold text-[#1E293B] dark:text-white flex items-center gap-2">
+            <BarChart3 className="w-4 h-4 text-[#166534] dark:text-emerald-400 shrink-0" />
             <span>{title}</span>
           </h3>
-          <p className="text-xs text-slate-400 mt-0.5 font-mono tabular-nums">
+          <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5 font-mono tabular-nums">
             {isMonthlyGrouping ? 'Month-by-month' : 'Day-by-day'} breakdown ({describeDateFilter(activeFilter)}) · Received:{' '}
-            <strong className="text-emerald-400">{formatCurrency(summaryTotals.received)}</strong> · Dues:{' '}
-            <strong className="text-rose-400">{formatCurrency(summaryTotals.dues)}</strong> ({summaryTotals.pct.toFixed(1)}% recovery)
+            <strong className="text-emerald-700 dark:text-emerald-400">{formatCurrency(summaryTotals.received)}</strong> · Dues:{' '}
+            <strong className="text-rose-700 dark:text-rose-400">{formatCurrency(summaryTotals.dues)}</strong> ({summaryTotals.pct.toFixed(1)}% recovery)
           </p>
         </div>
 
         <div className="flex items-center gap-3 font-mono text-xs tabular-nums shrink-0">
-          <span className="flex items-center gap-1.5 text-emerald-400 font-semibold">
-            <span className="w-2.5 h-2.5 rounded-sm bg-emerald-500 inline-block" />
+          <span className="flex items-center gap-1.5 text-emerald-700 dark:text-emerald-400 font-semibold">
+            <span className="w-2.5 h-2.5 rounded-sm bg-emerald-600 dark:bg-emerald-500 inline-block" />
             Received
           </span>
-          <span className="flex items-center gap-1.5 text-rose-400 font-semibold">
-            <span className="w-2.5 h-2.5 rounded-sm bg-rose-500 inline-block" />
+          <span className="flex items-center gap-1.5 text-rose-700 dark:text-rose-400 font-semibold">
+            <span className="w-2.5 h-2.5 rounded-sm bg-rose-600 dark:bg-rose-500 inline-block" />
             Pending Dues
           </span>
         </div>
@@ -321,21 +323,21 @@ export const ReceivingVsDuesChart: React.FC<ReceivingVsDuesChartProps> = ({
       )}
 
       {isLoading ? (
-        <div className="h-[280px] flex items-center justify-center bg-slate-950/60 border border-slate-800 rounded-xl text-xs font-mono text-slate-500">
+        <div className="h-[280px] flex items-center justify-center bg-[#F1F5F9] dark:bg-slate-950/60 border border-[#CBD5E1] dark:border-slate-800 rounded-xl text-xs font-mono text-[#475569] dark:text-slate-500">
           Loading Receiving vs. Dues analytics...
         </div>
       ) : chartData.length === 0 ? (
-        <div className="h-[260px] flex flex-col items-center justify-center bg-slate-950/60 border border-slate-800 rounded-xl text-center p-6 space-y-1.5">
-          <TrendingUp className="w-7 h-7 text-slate-600" />
-          <p className="text-sm font-semibold text-slate-300">
+        <div className="h-[260px] flex flex-col items-center justify-center bg-[#F1F5F9] dark:bg-slate-950/60 border border-[#CBD5E1] dark:border-slate-800 rounded-xl text-center p-6 space-y-1.5">
+          <TrendingUp className="w-7 h-7 text-[#64748B] dark:text-slate-600" />
+          <p className="text-sm font-semibold text-[#1E293B] dark:text-slate-300">
             No billing or recovery records in {describeDateFilter(activeFilter)}
           </p>
-          <p className="text-xs text-slate-500 font-mono">
+          <p className="text-xs text-[#64748B] dark:text-slate-500 font-mono">
             Switch to All Time or adjust the month/date range to inspect historical collections and dues.
           </p>
         </div>
       ) : (
-        <div className="bg-slate-950/85 border border-slate-800/80 rounded-xl p-4 h-[295px]">
+        <div className="bg-[#F1F5F9] dark:bg-slate-950/85 border border-[#CBD5E1] dark:border-slate-800/80 rounded-xl p-4 h-[295px]">
           <ResponsiveContainer width="100%" height="100%">
             <BarChart
               data={chartData}
@@ -344,25 +346,30 @@ export const ReceivingVsDuesChart: React.FC<ReceivingVsDuesChartProps> = ({
             >
               <defs>
                 <linearGradient id="rcvEmeraldGrad" x1="0" y1="0" x2="0" y2="1">
-                  <stop offset="0%" stopColor="#34d399" stopOpacity={0.95} />
-                  <stop offset="100%" stopColor="#059669" stopOpacity={0.45} />
+                  <stop offset="0%" stopColor={isDark ? '#34d399' : '#059669'} stopOpacity={0.95} />
+                  <stop offset="100%" stopColor={isDark ? '#059669' : '#10b981'} stopOpacity={isDark ? 0.45 : 0.72} />
                 </linearGradient>
                 <linearGradient id="duesRoseGrad" x1="0" y1="0" x2="0" y2="1">
-                  <stop offset="0%" stopColor="#fb7185" stopOpacity={0.95} />
-                  <stop offset="100%" stopColor="#e11d48" stopOpacity={0.45} />
+                  <stop offset="0%" stopColor={isDark ? '#fb7185' : '#dc2626'} stopOpacity={0.95} />
+                  <stop offset="100%" stopColor={isDark ? '#e11d48' : '#f43f5e'} stopOpacity={isDark ? 0.45 : 0.72} />
                 </linearGradient>
               </defs>
-              <CartesianGrid stroke="#1e293b" strokeDasharray="3 3" opacity={0.5} vertical={false} />
+              <CartesianGrid
+                stroke={isDark ? '#1e293b' : '#D5DEE8'}
+                strokeDasharray="3 3"
+                opacity={isDark ? 0.5 : 0.9}
+                vertical={false}
+              />
               <XAxis
                 dataKey="label"
-                stroke="#64748b"
+                stroke={isDark ? '#64748b' : '#475569'}
                 fontSize={11}
                 tickLine={false}
                 axisLine={false}
                 fontFamily="monospace"
               />
               <YAxis
-                stroke="#64748b"
+                stroke={isDark ? '#64748b' : '#475569'}
                 fontSize={11}
                 tickLine={false}
                 axisLine={false}
@@ -371,7 +378,10 @@ export const ReceivingVsDuesChart: React.FC<ReceivingVsDuesChartProps> = ({
                   val >= 1000 ? `${(val / 1000).toFixed(val % 1000 === 0 ? 0 : 1)}k` : `${val}`
                 }
               />
-              <Tooltip content={<CustomTooltip />} cursor={{ fill: 'rgba(56, 189, 248, 0.06)' }} />
+              <Tooltip
+                content={<CustomTooltip />}
+                cursor={{ fill: isDark ? 'rgba(56, 189, 248, 0.06)' : 'rgba(37, 99, 235, 0.06)' }}
+              />
               <Legend
                 verticalAlign="top"
                 align="right"

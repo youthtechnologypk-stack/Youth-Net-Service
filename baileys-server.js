@@ -4140,6 +4140,694 @@ app.post('/api/olt/generate-pairing', async (req, res) => {
   }
 });
 
+// ============================================================================
+// AUTOMATED & ONE-CLICK GOOGLE DRIVE DATABASE EXPORT (03:00 AM PKT SCHEDULER)
+// ============================================================================
+
+const GDRIVE_PKT_TIMEZONE = 'Asia/Karachi';
+const GDRIVE_DAILY_HOUR_PKT = 3;
+const GDRIVE_DAILY_MINUTE_PKT = 0;
+const gdriveBackupStateByTenant = new Map();
+const gdriveActiveLocks = new Set();
+let gdriveLastScheduledPktDate = null;
+let gdriveSchedulerIntervalHandle = null;
+
+function getGdriveDefaultRecord(tenantId) {
+  return {
+    tenantId,
+    status: 'idle',
+    lastBackupAt: null,
+    lastAttemptAt: null,
+    lastTrigger: null,
+    fileName: null,
+    fileUrl: null,
+    csvUrl: null,
+    dateStr: null,
+    counts: null,
+    error: null,
+  };
+}
+
+function getGdriveTenantRecord(tenantId) {
+  const existing = gdriveBackupStateByTenant.get(tenantId);
+  if (existing) return existing;
+  const fresh = getGdriveDefaultRecord(tenantId);
+  gdriveBackupStateByTenant.set(tenantId, fresh);
+  return fresh;
+}
+
+function getGdrivePktParts(date = new Date()) {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: GDRIVE_PKT_TIMEZONE,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).formatToParts(date);
+  const map = {};
+  for (const p of parts) map[p.type] = p.value;
+  const year = map.year || String(date.getUTCFullYear());
+  const month = map.month || String(date.getUTCMonth() + 1).padStart(2, '0');
+  const day = map.day || String(date.getUTCDate()).padStart(2, '0');
+  return {
+    dateStr: `${year}-${month}-${day}`,
+    hour: Number(map.hour ?? 0) % 24,
+    minute: Number(map.minute ?? 0),
+  };
+}
+
+function validateGdriveSafeHttpsUrl(raw) {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:') return null;
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
+function validateGdriveWebhookEnvUrl(raw) {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) {
+    return {
+      ok: false,
+      error:
+        'Google Drive backup webhook is not configured. Set GDRIVE_BACKUP_WEBHOOK_URL and GDRIVE_BACKUP_SECRET on the backend server.',
+    };
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:') {
+      return { ok: false, error: 'GDRIVE_BACKUP_WEBHOOK_URL must use https:// protocol.' };
+    }
+    const host = parsed.hostname.toLowerCase();
+    if (
+      host === 'localhost' ||
+      host === '0.0.0.0' ||
+      host === '127.0.0.1' ||
+      host === '::1' ||
+      host === '[::1]' ||
+      host === '169.254.169.254' ||
+      host.startsWith('169.254.') ||
+      host.startsWith('10.') ||
+      host.startsWith('192.168.') ||
+      host.endsWith('.local') ||
+      host.endsWith('.internal') ||
+      /^172\.(1[6-9]|2\d|3[0-1])\./.test(host)
+    ) {
+      return { ok: false, error: 'GDRIVE_BACKUP_WEBHOOK_URL cannot point to a private or loopback host.' };
+    }
+    return { ok: true, url: parsed.toString() };
+  } catch {
+    return { ok: false, error: 'GDRIVE_BACKUP_WEBHOOK_URL is not a valid URL.' };
+  }
+}
+
+function escapeGdriveCsvCell(value) {
+  if (value === null || value === undefined) return '';
+  const str = String(value).replace(/\r\n/g, ' ').replace(/[\r\n]/g, ' ');
+  if (/[",]/.test(str)) {
+    return `"${str.replace(/"/g, '""')}"`;
+  }
+  return str;
+}
+
+async function safeSelectGdriveTable(table, tenantId, options = {}) {
+  if (!supabase) return { rows: [], missing: true };
+  const tenantCol = options.tenantColumn || 'tenant_id';
+  try {
+    const { data, error } = await supabase.from(table).select('*').eq(tenantCol, tenantId);
+    if (!error && Array.isArray(data)) {
+      return { rows: data, missing: false };
+    }
+    const code = String(error?.code || '');
+    const msg = String(error?.message || '').toLowerCase();
+    if (code === '42P01' || msg.includes('does not exist') || msg.includes('could not find the table')) {
+      return { rows: [], missing: true };
+    }
+    if (
+      (code === '42703' || msg.includes('column') || msg.includes(tenantCol)) &&
+      options.fallbackUnscopedForDefault !== false &&
+      tenantId === DEFAULT_TENANT_ID
+    ) {
+      const retry = await supabase.from(table).select('*');
+      if (!retry.error && Array.isArray(retry.data)) {
+        return { rows: retry.data, missing: false };
+      }
+    }
+    return { rows: [], missing: false };
+  } catch {
+    return { rows: [], missing: false };
+  }
+}
+
+function buildGdriveSubscribersCsv(portalUsers, invoices, oltOnus) {
+  const userById = new Map();
+  const userByUsername = new Map();
+  for (const u of portalUsers) {
+    if (u?.id !== undefined && u?.id !== null) userById.set(String(u.id), u);
+    const uname = String(u?.username || '').trim().toLowerCase();
+    if (uname) userByUsername.set(uname, u);
+  }
+
+  const latestInvoiceByUsername = new Map();
+  for (const inv of invoices) {
+    const uname = String(inv?.subscriber_username || inv?.username || '').trim().toLowerCase();
+    if (!uname) continue;
+    const prev = latestInvoiceByUsername.get(uname);
+    const prevTime = prev ? new Date(prev.due_date || prev.created_at || 0).getTime() || 0 : -1;
+    const currTime = new Date(inv.due_date || inv.created_at || 0).getTime() || 0;
+    if (!prev || currTime >= prevTime) latestInvoiceByUsername.set(uname, inv);
+  }
+
+  const onuBySubscriberId = new Map();
+  const onuByUsername = new Map();
+  for (const onu of oltOnus) {
+    if (onu?.matched_subscriber_id) onuBySubscriberId.set(String(onu.matched_subscriber_id), onu);
+    const uname = String(onu?.matched_username || '').trim().toLowerCase();
+    if (uname) onuByUsername.set(uname, onu);
+  }
+
+  const subscribers = portalUsers.filter((u) => {
+    const role = String(u?.role || '').trim().toUpperCase();
+    return role === 'CLIENT' || role === 'SUBSCRIBER' || (!role && Boolean(u?.pppoe_username));
+  });
+
+  const headers = [
+    'Full Name',
+    'PPPoE Username',
+    'Phone',
+    'Package',
+    'Agent/Owner',
+    'Expiry Date',
+    'Status',
+    'Optical Signal (dBm)',
+  ];
+  const lines = [headers.map(escapeGdriveCsvCell).join(',')];
+
+  for (const sub of subscribers) {
+    const fullName = String(sub.full_name || sub.fullName || sub.display_name || sub.username || '').trim();
+    const pppoeUsername = String(sub.pppoe_username || sub.username || '').trim();
+    const lowerUname = pppoeUsername.toLowerCase();
+    const phone = String(sub.phone || sub.mobile || sub.whatsapp_phone || '').trim();
+    const pkg = String(
+      sub.package_profile ||
+        sub.assigned_package_profile ||
+        sub.package_name ||
+        sub.package_profile_name ||
+        sub.mikrotik_profile ||
+        sub.profile ||
+        sub.package_speed ||
+        ''
+    ).trim();
+
+    let ownerLabel = String(sub.agent_name || sub.assigned_agent_name || sub.assigned_agent || '').trim();
+    if (!ownerLabel) {
+      for (const candidateId of [sub.sub_dealer_id, sub.dealer_id, sub.agent_id, sub.created_by_id]) {
+        if (!candidateId) continue;
+        const found = userById.get(String(candidateId)) || userByUsername.get(String(candidateId).toLowerCase());
+        if (found) {
+          ownerLabel = String(found.full_name || found.fullName || found.username || '').trim();
+          break;
+        }
+      }
+    }
+    if (!ownerLabel) ownerLabel = 'Direct ISP';
+
+    const latestInv = latestInvoiceByUsername.get(lowerUname);
+    const expiryDate = String(
+      sub.expiry_date || sub.next_due_date || sub.expires_at || latestInv?.due_date || ''
+    ).trim();
+    const status = String(
+      sub.account_status ||
+        sub.billing_status ||
+        (sub.is_suspended === true || sub.is_active === false ? 'SUSPENDED' : 'ACTIVE')
+    )
+      .trim()
+      .toUpperCase();
+
+    const matchedOnu =
+      (sub.id !== undefined && sub.id !== null ? onuBySubscriberId.get(String(sub.id)) : undefined) ||
+      onuByUsername.get(lowerUname);
+    const rawRx =
+      sub.onu_rx_power !== null && sub.onu_rx_power !== undefined && sub.onu_rx_power !== ''
+        ? sub.onu_rx_power
+        : matchedOnu?.rx_power_dbm;
+    let opticalSignal = '';
+    if (rawRx !== null && rawRx !== undefined && rawRx !== '' && Number.isFinite(Number(rawRx))) {
+      opticalSignal = `${Number(rawRx).toFixed(2)} dBm`;
+    }
+
+    lines.push(
+      [fullName, pppoeUsername, phone, pkg, ownerLabel, expiryDate, status, opticalSignal]
+        .map(escapeGdriveCsvCell)
+        .join(',')
+    );
+  }
+
+  return { csv: '\uFEFF' + lines.join('\n'), subscriberCount: subscribers.length };
+}
+
+function resolveGdriveBackupCaller(req) {
+  const jwtPayload = req.saasJwtPayload || null;
+  const hasVerifiedJwt = Boolean(jwtPayload && typeof jwtPayload === 'object');
+  const rawAuth = String(req.headers['authorization'] || req.headers['x-portal-auth-token'] || '').trim();
+  const headerRole = String(req.headers['x-portal-role'] || '').trim().toUpperCase();
+  const headerIdentity = String(
+    req.headers['x-portal-user-id'] || req.headers['x-portal-username'] || ''
+  ).trim();
+
+  let tenantId = '';
+  let role = '';
+
+  if (hasVerifiedJwt) {
+    const jwtTenant = String(jwtPayload.tenant_id || jwtPayload.tenantId || '').trim().toLowerCase();
+    if (/^[a-z0-9_-]{2,64}$/.test(jwtTenant)) {
+      tenantId = jwtTenant;
+    }
+    role = String(jwtPayload.role || '').trim().toUpperCase();
+  } else {
+    role = headerRole;
+  }
+
+  if (!tenantId) {
+    const fromBody = req.body && typeof req.body === 'object' ? String(req.body.tenantId || '') : '';
+    const fromQuery = typeof req.query?.tenantId === 'string' ? req.query.tenantId : '';
+    const fromHeader = String(req.headers['x-tenant-id'] || req.tenantId || '');
+    const rawTenant = (fromBody || fromQuery || fromHeader || DEFAULT_TENANT_ID).trim().toLowerCase();
+    tenantId = /^[a-z0-9_-]{2,64}$/.test(rawTenant) ? rawTenant : DEFAULT_TENANT_ID;
+  }
+
+  const authenticated = hasVerifiedJwt || Boolean(headerRole && (headerIdentity || rawAuth.startsWith('Bearer ')));
+  const blockedRoles = new Set(['CLIENT', 'AGENT', 'DEALER', 'SUB_DEALER', 'FIELD_TECH', 'BILLING_AGENT']);
+  const allowedRoles = new Set(['ADMIN', 'SUPER_ADMIN', 'MANAGER', 'OWNER', 'ISP_ADMIN']);
+  const authorized = authenticated && allowedRoles.has(role) && !blockedRoles.has(role);
+  return { tenantId, role, authenticated, authorized };
+}
+
+async function hydrateGdriveStatusFromSupabase(tenantId) {
+  const current = getGdriveTenantRecord(tenantId);
+  if (current.lastBackupAt || !supabase) return current;
+  try {
+    const { data, error } = await supabase
+      .from('activity_logs')
+      .select('details, created_at')
+      .eq('tenant_id', tenantId)
+      .eq('action', 'GOOGLE_DRIVE_BACKUP')
+      .order('created_at', { ascending: false })
+      .limit(1);
+    if (!error && Array.isArray(data) && data.length > 0) {
+      const row = data[0];
+      let parsed = {};
+      if (typeof row.details === 'string') {
+        try {
+          parsed = JSON.parse(row.details);
+        } catch {
+          parsed = {};
+        }
+      } else if (row.details && typeof row.details === 'object') {
+        parsed = row.details;
+      }
+      const hydrated = {
+        tenantId,
+        status: parsed.status === 'error' ? 'error' : 'success',
+        lastBackupAt: parsed.backedUpAt || row.created_at || null,
+        lastAttemptAt: parsed.backedUpAt || row.created_at || null,
+        lastTrigger: parsed.trigger === 'scheduled' ? 'scheduled' : 'manual',
+        fileName: typeof parsed.fileName === 'string' ? parsed.fileName : null,
+        fileUrl: validateGdriveSafeHttpsUrl(parsed.fileUrl),
+        csvUrl: validateGdriveSafeHttpsUrl(parsed.csvUrl),
+        dateStr: typeof parsed.dateStr === 'string' ? parsed.dateStr : null,
+        counts: parsed.counts && typeof parsed.counts === 'object' ? parsed.counts : null,
+        error: null,
+      };
+      gdriveBackupStateByTenant.set(tenantId, hydrated);
+      return hydrated;
+    }
+  } catch {
+    // ignore if activity_logs table does not exist
+  }
+  return current;
+}
+
+async function runGatewayGoogleDriveBackup(tenantIdInput = DEFAULT_TENANT_ID, trigger = 'manual') {
+  const cleanTenant = String(tenantIdInput || DEFAULT_TENANT_ID).trim().toLowerCase();
+  const tenantId = /^[a-z0-9_-]{2,64}$/.test(cleanTenant) ? cleanTenant : DEFAULT_TENANT_ID;
+  const { dateStr } = getGdrivePktParts();
+  const fileName = `${tenantId}-backup-${dateStr}.json`;
+
+  if (!supabase) {
+    return {
+      ok: false,
+      success: false,
+      statusCode: 500,
+      tenantId,
+      dateStr,
+      fileName,
+      fileUrl: null,
+      csvUrl: null,
+      backedUpAt: null,
+      trigger,
+      counts: null,
+      error: 'Supabase client is not configured. Set SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY.',
+    };
+  }
+
+  const webhookValidation = validateGdriveWebhookEnvUrl(process.env.GDRIVE_BACKUP_WEBHOOK_URL);
+  if (!webhookValidation.ok) {
+    return {
+      ok: false,
+      success: false,
+      statusCode: 400,
+      tenantId,
+      dateStr,
+      fileName,
+      fileUrl: null,
+      csvUrl: null,
+      backedUpAt: null,
+      trigger,
+      counts: null,
+      error: webhookValidation.error,
+    };
+  }
+
+  if (gdriveActiveLocks.has(tenantId)) {
+    return {
+      ok: false,
+      success: false,
+      statusCode: 409,
+      tenantId,
+      dateStr,
+      fileName,
+      fileUrl: null,
+      csvUrl: null,
+      backedUpAt: null,
+      trigger,
+      counts: null,
+      error: 'A Google Drive backup is already in progress for this tenant.',
+    };
+  }
+
+  gdriveActiveLocks.add(tenantId);
+  const prevState = getGdriveTenantRecord(tenantId);
+  const startedAt = new Date().toISOString();
+  gdriveBackupStateByTenant.set(tenantId, {
+    ...prevState,
+    status: 'running',
+    lastAttemptAt: startedAt,
+    lastTrigger: trigger,
+    error: null,
+  });
+
+  try {
+    const [
+      portalUsersRes,
+      invoicesRes,
+      paymentsRes,
+      paymentTxRes,
+      oltsRes,
+      oltOnusRes,
+      packagesRes,
+      profilesRes,
+      tenantsRes,
+    ] = await Promise.all([
+      safeSelectGdriveTable('portal_users', tenantId),
+      safeSelectGdriveTable('invoices', tenantId),
+      safeSelectGdriveTable('payments', tenantId),
+      safeSelectGdriveTable('payment_transactions', tenantId),
+      safeSelectGdriveTable('olts', tenantId),
+      safeSelectGdriveTable('olt_onus', tenantId),
+      safeSelectGdriveTable('packages', tenantId),
+      safeSelectGdriveTable('profiles', tenantId),
+      safeSelectGdriveTable('tenants', tenantId, { tenantColumn: 'id' }),
+    ]);
+
+    const combinedPayments = paymentsRes.rows.length > 0 ? paymentsRes.rows : paymentTxRes.rows;
+    const { csv: subscribersCsv, subscriberCount } = buildGdriveSubscribersCsv(
+      portalUsersRes.rows,
+      invoicesRes.rows,
+      oltOnusRes.rows
+    );
+
+    const counts = {
+      portal_users: portalUsersRes.rows.length,
+      subscribers: subscriberCount,
+      invoices: invoicesRes.rows.length,
+      payments: combinedPayments.length,
+      olts: oltsRes.rows.length,
+      olt_onus: oltOnusRes.rows.length,
+      packages: packagesRes.rows.length,
+      profiles: profilesRes.rows.length,
+      tenants: tenantsRes.rows.length,
+    };
+
+    const snapshotData = {
+      exportedAt: startedAt,
+      timezone: GDRIVE_PKT_TIMEZONE,
+      dateStr,
+      tenantId,
+      trigger,
+      counts,
+      portal_users: portalUsersRes.rows,
+      invoices: invoicesRes.rows,
+      payments: combinedPayments,
+      payment_transactions: paymentTxRes.rows,
+      olts: oltsRes.rows,
+      olt_onus: oltOnusRes.rows,
+      packages: packagesRes.rows,
+      profiles: profilesRes.rows,
+      tenants: tenantsRes.rows,
+    };
+
+    const controller = new AbortController();
+    const timeoutHandle = setTimeout(() => controller.abort(), 45_000);
+    let webhookRes;
+    try {
+      webhookRes = await fetch(webhookValidation.url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json, text/plain, */*',
+        },
+        redirect: 'follow',
+        signal: controller.signal,
+        body: JSON.stringify({
+          secret: String(process.env.GDRIVE_BACKUP_SECRET || '').trim(),
+          dateStr,
+          fileName,
+          data: snapshotData,
+          subscribersCsv,
+        }),
+      });
+    } finally {
+      clearTimeout(timeoutHandle);
+    }
+
+    const rawText = await webhookRes.text().catch(() => '');
+    let parsedBody = {};
+    try {
+      const maybeJson = JSON.parse(rawText);
+      if (maybeJson && typeof maybeJson === 'object') parsedBody = maybeJson;
+    } catch {
+      parsedBody = {};
+    }
+
+    if (!webhookRes.ok || parsedBody.ok === false || parsedBody.success === false) {
+      const upstreamErr =
+        String(parsedBody.error || parsedBody.message || '').trim() ||
+        `Google Drive webhook returned HTTP ${webhookRes.status}`;
+      gdriveBackupStateByTenant.set(tenantId, {
+        ...prevState,
+        tenantId,
+        status: 'error',
+        lastAttemptAt: new Date().toISOString(),
+        lastTrigger: trigger,
+        error: upstreamErr,
+      });
+      return {
+        ok: false,
+        success: false,
+        statusCode: 502,
+        tenantId,
+        dateStr,
+        fileName,
+        fileUrl: null,
+        csvUrl: null,
+        backedUpAt: null,
+        trigger,
+        counts,
+        error: upstreamErr,
+      };
+    }
+
+    const rawFileId = String(parsedBody.fileId || parsedBody.jsonFileId || parsedBody.id || '').trim();
+    const constructedFileUrl =
+      rawFileId && /^[a-zA-Z0-9_-]{10,128}$/.test(rawFileId)
+        ? `https://drive.google.com/file/d/${rawFileId}/view`
+        : null;
+    const fileUrl =
+      validateGdriveSafeHttpsUrl(parsedBody.fileUrl) ||
+      validateGdriveSafeHttpsUrl(parsedBody.webViewLink) ||
+      validateGdriveSafeHttpsUrl(parsedBody.url) ||
+      validateGdriveSafeHttpsUrl(parsedBody.driveUrl) ||
+      validateGdriveSafeHttpsUrl(parsedBody.jsonUrl) ||
+      validateGdriveSafeHttpsUrl(parsedBody.folderUrl) ||
+      constructedFileUrl;
+    const csvUrl =
+      validateGdriveSafeHttpsUrl(parsedBody.csvUrl) ||
+      validateGdriveSafeHttpsUrl(parsedBody.subscribersCsvUrl) ||
+      null;
+
+    const completedAt = new Date().toISOString();
+    const nextRecord = {
+      tenantId,
+      status: 'success',
+      lastBackupAt: completedAt,
+      lastAttemptAt: completedAt,
+      lastTrigger: trigger,
+      fileName: String(parsedBody.fileName || fileName),
+      fileUrl,
+      csvUrl,
+      dateStr,
+      counts,
+      error: null,
+    };
+    gdriveBackupStateByTenant.set(tenantId, nextRecord);
+
+    try {
+      await supabase.from('activity_logs').insert([
+        {
+          tenant_id: tenantId,
+          action: 'GOOGLE_DRIVE_BACKUP',
+          entity_type: 'database_snapshot',
+          actor_username: trigger === 'scheduled' ? 'system-scheduler' : 'admin',
+          details: JSON.stringify({
+            status: 'success',
+            fileName: nextRecord.fileName,
+            fileUrl: nextRecord.fileUrl,
+            csvUrl: nextRecord.csvUrl,
+            dateStr,
+            counts,
+            trigger,
+            backedUpAt: completedAt,
+          }),
+          created_at: completedAt,
+        },
+      ]);
+    } catch {
+      // ignore if activity_logs table does not exist
+    }
+
+    return {
+      ok: true,
+      success: true,
+      statusCode: 200,
+      tenantId,
+      dateStr,
+      fileName: nextRecord.fileName,
+      fileUrl: nextRecord.fileUrl,
+      csvUrl: nextRecord.csvUrl,
+      backedUpAt: completedAt,
+      trigger,
+      counts,
+    };
+  } catch (err) {
+    const errMsg =
+      err?.name === 'AbortError'
+        ? 'Google Drive backup webhook timed out after 45 seconds.'
+        : err?.message || 'Unexpected error during Google Drive backup.';
+    gdriveBackupStateByTenant.set(tenantId, {
+      ...prevState,
+      tenantId,
+      status: 'error',
+      lastAttemptAt: new Date().toISOString(),
+      lastTrigger: trigger,
+      error: errMsg,
+    });
+    return {
+      ok: false,
+      success: false,
+      statusCode: 500,
+      tenantId,
+      dateStr,
+      fileName,
+      fileUrl: null,
+      csvUrl: null,
+      backedUpAt: null,
+      trigger,
+      counts: null,
+      error: errMsg,
+    };
+  } finally {
+    gdriveActiveLocks.delete(tenantId);
+  }
+}
+
+async function handleGdriveBackupStatus(req, res) {
+  const caller = resolveGdriveBackupCaller(req);
+  if (!caller.authenticated) {
+    return res.status(401).json({
+      ok: false,
+      error: 'Authentication required to access database backup status.',
+    });
+  }
+  if (!caller.authorized) {
+    return res.status(403).json({
+      ok: false,
+      error: 'Only ISP administrators and managers can access database backup status.',
+    });
+  }
+  const record = await hydrateGdriveStatusFromSupabase(caller.tenantId);
+  return res.json({
+    ok: true,
+    success: true,
+    tenantId: caller.tenantId,
+    configured: Boolean(String(process.env.GDRIVE_BACKUP_WEBHOOK_URL || '').trim()),
+    schedule: 'Daily at 03:00 AM PKT (Asia/Karachi)',
+    backup: record,
+  });
+}
+
+app.get('/api/backup/google-drive/status', handleGdriveBackupStatus);
+app.get('/api/backup/status', handleGdriveBackupStatus);
+
+app.post('/api/backup/google-drive', async (req, res) => {
+  const caller = resolveGdriveBackupCaller(req);
+  if (!caller.authenticated) {
+    return res.status(401).json({
+      ok: false,
+      success: false,
+      error: 'Authentication required to trigger Google Drive database backups.',
+    });
+  }
+  if (!caller.authorized) {
+    return res.status(403).json({
+      ok: false,
+      success: false,
+      error: 'Only ISP administrators and managers can trigger Google Drive database backups.',
+    });
+  }
+  const result = await runGatewayGoogleDriveBackup(caller.tenantId, 'manual');
+  return res.status(result.statusCode).json({
+    ok: result.ok,
+    success: result.success,
+    tenantId: result.tenantId,
+    dateStr: result.dateStr,
+    fileName: result.fileName,
+    fileUrl: result.fileUrl,
+    csvUrl: result.csvUrl,
+    backedUpAt: result.backedUpAt,
+    trigger: result.trigger,
+    counts: result.counts,
+    error: result.error,
+  });
+});
+
 // JSON catch-all so clients NEVER receive HTML <!doctype html>
 app.use((req, res) => {
   res.status(404).json({
@@ -4224,6 +4912,10 @@ async function handleGracefulShutdown(signal) {
     clearTimeout(sessionRetentionBootTimer);
     sessionRetentionBootTimer = null;
   }
+  if (gdriveSchedulerIntervalHandle) {
+    clearInterval(gdriveSchedulerIntervalHandle);
+    gdriveSchedulerIntervalHandle = null;
+  }
 
   for (const timer of reconnectTimers.values()) {
     clearTimeout(timer);
@@ -4286,6 +4978,30 @@ function startGatewayServer(targetPort, allowFallbackTo3001 = true) {
         console.warn('[Baileys-Gateway][Session Retention] Scheduled 6h cleanup warning:', err?.message);
       });
     }, SESSION_LOG_CLEANUP_INTERVAL_MS);
+
+    // Automated Daily 03:00 AM PKT (Asia/Karachi) Google Drive Database Backup Scheduler
+    gdriveSchedulerIntervalHandle = setInterval(() => {
+      if (!process.env.GDRIVE_BACKUP_WEBHOOK_URL || !supabase) return;
+      const { dateStr, hour, minute } = getGdrivePktParts(new Date());
+      if (
+        hour === GDRIVE_DAILY_HOUR_PKT &&
+        minute === GDRIVE_DAILY_MINUTE_PKT &&
+        gdriveLastScheduledPktDate !== dateStr
+      ) {
+        gdriveLastScheduledPktDate = dateStr;
+        console.log(`[Baileys-Gateway][Drive-Backup] Starting scheduled 03:00 AM PKT backup (${dateStr})...`);
+        runGatewayGoogleDriveBackup(DEFAULT_TENANT_ID, 'scheduled').then((result) => {
+          if (result.ok) {
+            console.log(
+              `[Baileys-Gateway][Drive-Backup] Daily backup succeeded: ${result.fileName} (${result.counts?.subscribers ?? 0} subscribers).`
+            );
+          } else {
+            console.warn(`[Baileys-Gateway][Drive-Backup] Daily backup warning: ${result.error}`);
+          }
+        });
+      }
+    }, 60_000);
+    gdriveSchedulerIntervalHandle.unref?.();
   });
 
   server.on('error', (err) => {

@@ -626,7 +626,7 @@ export const UserAccountsView: React.FC<UserAccountsViewProps> = ({
               <span className="font-extrabold text-xl text-white tracking-tight">
                 {isResellerView ? 'My Subscribers' : 'User & Access Management'}
               </span>
-              <span className="text-[11px] px-2.5 py-0.5 rounded-full bg-cyan-950 text-cyan-300 border border-cyan-800 font-mono font-bold">
+              <span className="text-[11px] px-2.5 py-0.5 rounded-full bg-[#E0E7FF] text-[#3730A3] border border-[#C7D2FE] dark:bg-cyan-950 dark:text-cyan-300 dark:border-cyan-800 font-mono font-semibold">
                 {isResellerView ? 'Isolated Reseller Directory' : 'Live Supabase Sync'}
               </span>
             </div>
@@ -646,29 +646,29 @@ export const UserAccountsView: React.FC<UserAccountsViewProps> = ({
           <div className="flex flex-wrap items-center gap-2.5">
             <button
               onClick={() => setIsAddPppoeModalOpen(true)}
-              className="flex items-center gap-1.5 bg-gradient-to-r from-cyan-600 via-blue-600 to-indigo-600 hover:from-cyan-500 hover:to-indigo-500 text-slate-950 font-bold text-xs px-4 py-2 rounded-xl transition shadow-lg shadow-cyan-950/40 cursor-pointer active:scale-95"
+              className="flex items-center gap-1.5 bg-[#EEF2FF] hover:bg-[#E0E7FF] text-[#3730A3] border border-[#C7D2FE] dark:bg-gradient-to-r dark:from-cyan-600 dark:via-blue-600 dark:to-indigo-600 dark:hover:from-cyan-500 dark:hover:to-indigo-500 dark:text-slate-950 dark:border-transparent font-semibold text-xs px-4 py-2 rounded-xl transition dark:shadow-lg dark:shadow-cyan-950/40 cursor-pointer active:scale-95"
               title="Add PPPoE Subscriber"
             >
-              <Radio className="w-3.5 h-3.5" />
+              <Radio className="w-3.5 h-3.5 text-[#3730A3] dark:text-slate-950" />
               <span>{isResellerView ? '+ Add Subscriber' : '+ MikroTik PPPoE'}</span>
             </button>
             <button
               type="button"
               onClick={() => setIsBulkCsvModalOpen(true)}
-              className="flex items-center gap-1.5 bg-cyan-950/70 hover:bg-cyan-900/80 text-cyan-300 border border-cyan-700/70 font-bold text-xs px-4 py-2 rounded-xl transition shadow-sm cursor-pointer active:scale-95"
+              className="flex items-center gap-1.5 bg-[#F8FAFC] hover:bg-[#E2E8F0] text-[#334155] border border-[#CBD5E1] dark:bg-cyan-950/70 dark:hover:bg-cyan-900/80 dark:text-cyan-300 dark:border-cyan-700/70 font-semibold text-xs px-4 py-2 rounded-xl transition cursor-pointer active:scale-95"
               title="Bulk CSV Import with Smart Auto-Link for Existing MikroTik Secrets"
             >
-              <Upload className="w-3.5 h-3.5 text-cyan-400" />
+              <Upload className="w-3.5 h-3.5 text-[#475569] dark:text-cyan-400" />
               <span>Bulk CSV Import</span>
             </button>
             {!isResellerView && (
               <button
                 type="button"
                 onClick={() => setIsMikrotikAutoImportOpen(true)}
-                className="flex items-center gap-1.5 bg-emerald-950/70 hover:bg-emerald-900/80 text-emerald-300 border border-emerald-700/70 font-bold text-xs px-4 py-2 rounded-xl transition shadow-sm cursor-pointer active:scale-95"
+                className="flex items-center gap-1.5 bg-[#ECFDF5] hover:bg-[#D1FAE5] text-[#065F46] border border-[#A7F3D0] dark:bg-emerald-950/70 dark:hover:bg-emerald-900/80 dark:text-emerald-300 dark:border-emerald-700/70 font-semibold text-xs px-4 py-2 rounded-xl transition cursor-pointer active:scale-95"
                 title="1-Click Scan Live MikroTik PPPoE Secrets & Auto-Create Missing Portal Accounts"
               >
-                <RefreshCw className="w-3.5 h-3.5 text-emerald-400" />
+                <RefreshCw className="w-3.5 h-3.5 text-[#065F46] dark:text-emerald-400" />
                 <span>Sync &amp; Auto-Create from MikroTik</span>
               </button>
             )}
@@ -676,17 +676,17 @@ export const UserAccountsView: React.FC<UserAccountsViewProps> = ({
               <button
                 type="button"
                 onClick={() => setIsAddScopedAgentModalOpen(true)}
-                className="flex items-center gap-1.5 bg-slate-800 hover:bg-slate-700 text-slate-100 border border-slate-700 font-bold text-xs px-4 py-2 rounded-xl transition shadow-sm cursor-pointer active:scale-95"
+                className="flex items-center gap-1.5 bg-[#3B66F5] hover:bg-[#2F58E0] text-white border border-[#3B66F5] dark:bg-slate-800 dark:hover:bg-slate-700 dark:text-slate-100 dark:border-slate-700 font-semibold text-xs px-4 py-2 rounded-xl transition cursor-pointer active:scale-95"
               >
-                <UserCheck className="w-4 h-4 text-emerald-400" />
+                <UserCheck className="w-4 h-4 text-white dark:text-emerald-400" />
                 <span>+ Add Field Agent</span>
               </button>
             ) : (
               <button
                 onClick={() => setIsCreateModalOpen(true)}
-                className="flex items-center gap-1.5 bg-slate-800 hover:bg-slate-700 text-slate-100 border border-slate-700 font-bold text-xs px-4 py-2 rounded-xl transition shadow-sm cursor-pointer active:scale-95"
+                className="flex items-center gap-1.5 bg-[#3B66F5] hover:bg-[#2F58E0] text-white border border-[#3B66F5] dark:bg-slate-800 dark:hover:bg-slate-700 dark:text-slate-100 dark:border-slate-700 font-semibold text-xs px-4 py-2 rounded-xl transition cursor-pointer active:scale-95"
               >
-                <Plus className="w-4 h-4 text-cyan-400" />
+                <Plus className="w-4 h-4 text-white dark:text-cyan-400" />
                 <span>+ Create New Account</span>
               </button>
             )}
@@ -740,13 +740,13 @@ export const UserAccountsView: React.FC<UserAccountsViewProps> = ({
 
       {/* Sub-Navigation: Users vs Permission Matrix (Hidden for Resellers) */}
       {!isResellerView && (
-        <div className="flex items-center gap-2 border-b border-slate-800 pb-2">
+        <div className="flex items-center gap-2 border-b border-[#D5DEE8] dark:border-slate-800 pb-2">
           <button
             onClick={() => setActiveManagementTab('users')}
-            className={`flex items-center gap-2 px-4 py-2 rounded-xl font-bold text-xs transition cursor-pointer ${
+            className={`flex items-center gap-2 px-4 py-2 rounded-xl font-semibold text-xs transition cursor-pointer ${
               activeManagementTab === 'users'
-                ? 'bg-cyan-600 text-slate-950 shadow-md shadow-cyan-900/30'
-                : 'bg-slate-900 text-slate-400 hover:text-white border border-slate-800'
+                ? 'bg-[#3B66F5] text-white border border-[#3B66F5] dark:bg-cyan-600 dark:text-slate-950 dark:border-transparent dark:shadow-md dark:shadow-cyan-900/30'
+                : 'bg-[#F8FAFC] hover:bg-[#E2E8F0] text-[#334155] border border-[#CBD5E1] dark:bg-slate-900 dark:text-slate-400 dark:hover:text-white dark:border-slate-800'
             }`}
           >
             <Users className="w-4 h-4" />
@@ -754,15 +754,19 @@ export const UserAccountsView: React.FC<UserAccountsViewProps> = ({
           </button>
           <button
             onClick={() => setActiveManagementTab('permissions')}
-            className={`flex items-center gap-2 px-4 py-2 rounded-xl font-bold text-xs transition cursor-pointer ${
+            className={`flex items-center gap-2 px-4 py-2 rounded-xl font-semibold text-xs transition cursor-pointer ${
               activeManagementTab === 'permissions'
-                ? 'bg-cyan-600 text-slate-950 shadow-md shadow-cyan-900/30'
-                : 'bg-slate-900 text-slate-400 hover:text-white border border-slate-800'
+                ? 'bg-[#3B66F5] text-white border border-[#3B66F5] dark:bg-cyan-600 dark:text-slate-950 dark:border-transparent dark:shadow-md dark:shadow-cyan-900/30'
+                : 'bg-[#F8FAFC] hover:bg-[#E2E8F0] text-[#334155] border border-[#CBD5E1] dark:bg-slate-900 dark:text-slate-400 dark:hover:text-white dark:border-slate-800'
             }`}
           >
-            <ShieldCheck className="w-4 h-4 text-emerald-400" />
+            <ShieldCheck className={`w-4 h-4 ${activeManagementTab === 'permissions' ? 'text-white dark:text-slate-950' : 'text-[#166534] dark:text-emerald-400'}`} />
             <span>Granular Feature &amp; Permission Matrix</span>
-            <span className="px-1.5 py-0.2 rounded text-[10px] bg-slate-950 text-cyan-300 font-mono font-bold">
+            <span className={`px-1.5 py-0.5 rounded text-[10px] font-mono font-semibold ${
+              activeManagementTab === 'permissions'
+                ? 'bg-white/20 text-white dark:bg-slate-950 dark:text-cyan-300'
+                : 'bg-[#E0E7FF] text-[#3730A3] border border-[#C7D2FE] dark:bg-slate-950 dark:text-cyan-300 dark:border-transparent'
+            }`}>
               RBAC
             </span>
           </button>

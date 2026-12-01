@@ -28,7 +28,17 @@ import {
   ArrowUpDown,
   AtSign,
   User,
+  CloudUpload,
+  ExternalLink,
+  Loader2,
+  X,
 } from 'lucide-react';
+import {
+  apiGetGoogleDriveBackupStatus,
+  apiTriggerGoogleDriveBackup,
+  DriveBackupRecord,
+  isSafeExternalHttpsUrl,
+} from '../lib/googleDriveBackupClient';
 import { supabase, SupabaseInvoice } from '../services/supabaseClient';
 import { useISP } from '../context/ISPContext';
 import { isExpiryOrBlockedProfile } from '../lib/mikrotikProfileSync';
@@ -158,6 +168,88 @@ export const UsersTable: React.FC<UsersTableProps> = ({
   const [gisSchemaNotice, setGisSchemaNotice] = useState<string | null>(null);
   const [copiedGisSql, setCopiedGisSql] = useState(false);
 
+  // Google Drive Database Backup State
+  const [driveBackupRecord, setDriveBackupRecord] = useState<DriveBackupRecord | null>(null);
+  const [isBackingUpDrive, setIsBackingUpDrive] = useState(false);
+  const [driveToast, setDriveToast] = useState<{
+    type: 'success' | 'error';
+    title: string;
+    message: string;
+    fileUrl?: string | null;
+    csvUrl?: string | null;
+  } | null>(null);
+
+  const loadDriveBackupStatus = useCallback(async () => {
+    try {
+      const res = await apiGetGoogleDriveBackupStatus();
+      if (res.ok && res.backup) {
+        setDriveBackupRecord(res.backup);
+      }
+    } catch {
+      // Non-blocking status check
+    }
+  }, []);
+
+  const handleBackupToGoogleDrive = useCallback(async () => {
+    if (isBackingUpDrive) return;
+    setIsBackingUpDrive(true);
+    setDriveToast(null);
+    try {
+      const res = await apiTriggerGoogleDriveBackup();
+      if (res.ok) {
+        const backedUpAt = res.backedUpAt || new Date().toISOString();
+        setDriveBackupRecord((prev) => ({
+          tenantId: res.tenantId || prev?.tenantId || 'youth-net',
+          status: 'success',
+          lastBackupAt: backedUpAt,
+          lastAttemptAt: backedUpAt,
+          lastTrigger: 'manual',
+          fileName: res.fileName || prev?.fileName || null,
+          fileUrl: res.fileUrl || null,
+          csvUrl: res.csvUrl || null,
+          dateStr: res.dateStr || null,
+          counts: res.counts || null,
+          error: null,
+        }));
+        const subCount = res.counts?.subscribers ?? 0;
+        const invCount = res.counts?.invoices ?? 0;
+        setDriveToast({
+          type: 'success',
+          title: 'Google Drive Backup Completed',
+          message: `${res.fileName || 'Database snapshot'} saved (${subCount} subscribers, ${invCount} invoices).`,
+          fileUrl: res.fileUrl || null,
+          csvUrl: res.csvUrl || null,
+        });
+      } else {
+        setDriveToast({
+          type: 'error',
+          title: 'Google Drive Backup Failed',
+          message: res.error || 'Unable to upload database snapshot to Google Drive.',
+        });
+      }
+    } catch (err: any) {
+      setDriveToast({
+        type: 'error',
+        title: 'Google Drive Backup Failed',
+        message: err?.message || 'Unexpected network error while triggering backup.',
+      });
+    } finally {
+      setIsBackingUpDrive(false);
+    }
+  }, [isBackingUpDrive]);
+
+  const formatLastDriveBackupLabel = (iso?: string | null): string => {
+    if (!iso) return 'Not yet backed up';
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return 'Not yet backed up';
+    return d.toLocaleString(undefined, {
+      month: 'short',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+  };
+
   // 2. Fetch Users strictly from Supabase PostgreSQL portal_users table (No Mock Fallbacks)
   const fetchUsers = useCallback(async () => {
     setIsLoading(true);
@@ -201,6 +293,9 @@ export const UsersTable: React.FC<UsersTableProps> = ({
   // 3. Supabase Realtime Listener (Replace / update by unique ID, never duplicate)
   useEffect(() => {
     fetchUsers();
+    if (!resellerScope.isIsolated) {
+      void loadDriveBackupStatus();
+    }
 
     const channel = supabase
       .channel('portal_users_realtime_users_table')
@@ -681,18 +776,18 @@ export const UsersTable: React.FC<UsersTableProps> = ({
               <button
                 key={tab.id}
                 onClick={() => setActiveTab(tab.id)}
-                className={`px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap transition cursor-pointer flex items-center gap-1.5 ${
+                className={`px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap transition cursor-pointer flex items-center gap-1.5 border ${
                   activeTab === tab.id
-                    ? 'bg-cyan-600 text-slate-950 font-bold shadow-md shadow-cyan-950/40'
-                    : 'bg-slate-950 text-slate-400 hover:text-slate-200 border border-slate-800'
+                    ? 'bg-[#3B66F5] text-white border-[#3B66F5] dark:bg-cyan-600 dark:text-slate-950 dark:border-cyan-500 font-semibold dark:shadow-md dark:shadow-cyan-950/40'
+                    : 'bg-[#F8FAFC] hover:bg-[#E2E8F0] text-[#334155] border-[#CBD5E1] dark:bg-slate-950 dark:text-slate-400 dark:hover:text-slate-200 dark:border-slate-800'
                 }`}
               >
                 <span>{tab.label}</span>
                 <span
                   className={`px-1.5 py-0.2 rounded-full text-[10px] font-mono ${
                     activeTab === tab.id
-                      ? 'bg-slate-950 text-cyan-300 font-bold'
-                      : 'bg-slate-800 text-slate-400'
+                      ? 'bg-white/20 text-white dark:bg-slate-950 dark:text-cyan-300 font-bold'
+                      : 'bg-[#F1F5F9] text-[#475569] border border-[#D5DEE8] dark:bg-slate-800 dark:text-slate-400 dark:border-transparent'
                   }`}
                 >
                   {tab.count}
@@ -758,22 +853,66 @@ export const UsersTable: React.FC<UsersTableProps> = ({
           <button
             type="button"
             onClick={() => handleExportAccounts('csv')}
-            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 bg-cyan-950/60 hover:bg-cyan-900/75 border border-cyan-700/70 rounded-lg text-cyan-300 font-semibold text-xs transition cursor-pointer whitespace-nowrap"
+            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 bg-[#F8FAFC] hover:bg-[#E2E8F0] text-[#334155] border border-[#CBD5E1] dark:bg-cyan-950/60 dark:hover:bg-cyan-900/75 dark:border-cyan-700/70 dark:text-cyan-300 rounded-lg font-semibold text-xs transition cursor-pointer whitespace-nowrap"
             title="Export filtered accounts to CSV (includes Net Arrears, Password & Package)"
           >
-            <Download className="w-3.5 h-3.5 text-cyan-400" />
+            <Download className="w-3.5 h-3.5 text-[#475569] dark:text-cyan-400" />
             <span>Export CSV</span>
           </button>
 
           <button
             type="button"
             onClick={() => handleExportAccounts('xlsx')}
-            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 bg-emerald-950/60 hover:bg-emerald-900/75 border border-emerald-700/70 rounded-lg text-emerald-300 font-semibold text-xs transition cursor-pointer whitespace-nowrap"
+            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 bg-[#ECFDF5] hover:bg-[#D1FAE5] text-[#065F46] border border-[#A7F3D0] dark:bg-emerald-950/60 dark:hover:bg-emerald-900/75 dark:border-emerald-700/70 dark:text-emerald-300 rounded-lg font-semibold text-xs transition cursor-pointer whitespace-nowrap"
             title="Export filtered accounts to Excel (.xlsx)"
           >
-            <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-400" />
+            <FileSpreadsheet className="w-3.5 h-3.5 text-[#065F46] dark:text-emerald-400" />
             <span>Export Excel</span>
           </button>
+
+          {!resellerScope.isIsolated && (
+            <button
+              type="button"
+              onClick={() => void handleBackupToGoogleDrive()}
+              disabled={isBackingUpDrive}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 bg-[#EEF2FF] hover:bg-[#E0E7FF] text-[#3730A3] border border-[#C7D2FE] dark:bg-indigo-950/60 dark:hover:bg-indigo-900/75 dark:border-indigo-700/70 dark:text-indigo-300 rounded-lg font-semibold text-xs transition cursor-pointer whitespace-nowrap disabled:opacity-60"
+              title="Export full Supabase database snapshot + subscribers CSV to Google Drive (auto-runs daily at 03:00 AM PKT)"
+            >
+              {isBackingUpDrive ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-[#3730A3] dark:text-indigo-300" />
+              ) : (
+                <CloudUpload className="w-3.5 h-3.5 text-[#3730A3] dark:text-indigo-400" />
+              )}
+              <span>{isBackingUpDrive ? 'Backing up...' : 'Backup to Google Drive'}</span>
+            </button>
+          )}
+
+          {!resellerScope.isIsolated && (
+            <span
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-mono bg-[#F1F5F9] text-[#475569] border border-[#CBD5E1] dark:bg-slate-950 dark:text-slate-400 dark:border-slate-800 whitespace-nowrap"
+              title="Automated daily backup runs at 03:00 AM PKT (Asia/Karachi)"
+            >
+              <span
+                className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                  driveBackupRecord?.lastBackupAt
+                    ? 'bg-emerald-500'
+                    : 'bg-slate-400 dark:bg-slate-600'
+                }`}
+              />
+              <span>Last Drive Backup: {formatLastDriveBackupLabel(driveBackupRecord?.lastBackupAt)}</span>
+              {isSafeExternalHttpsUrl(driveBackupRecord?.fileUrl) && (
+                <a
+                  href={driveBackupRecord!.fileUrl!}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center text-[#3730A3] hover:underline dark:text-indigo-300 ml-0.5"
+                  title="Open latest backup file in Google Drive"
+                >
+                  <ExternalLink className="w-3 h-3" />
+                </a>
+              )}
+            </span>
+          )}
 
           <button
             onClick={() => {
@@ -781,10 +920,10 @@ export const UsersTable: React.FC<UsersTableProps> = ({
               if (onRefresh) onRefresh();
             }}
             disabled={isLoading}
-            className="p-1.5 bg-slate-950 hover:bg-slate-800 border border-slate-700 rounded-lg text-slate-400 hover:text-white transition cursor-pointer disabled:opacity-50"
+            className="p-1.5 bg-[#F8FAFC] hover:bg-[#E2E8F0] text-[#334155] border border-[#CBD5E1] dark:bg-slate-950 dark:hover:bg-slate-800 dark:border-slate-700 rounded-lg dark:text-slate-400 dark:hover:text-white transition cursor-pointer disabled:opacity-60"
             title="Refresh from Supabase"
           >
-            <RefreshCw className={`w-3.5 h-3.5 ${isLoading ? 'animate-spin text-cyan-400' : ''}`} />
+            <RefreshCw className={`w-3.5 h-3.5 ${isLoading ? 'animate-spin text-[#3B66F5] dark:text-cyan-400' : ''}`} />
           </button>
         </div>
       </div>
@@ -843,8 +982,8 @@ export const UsersTable: React.FC<UsersTableProps> = ({
               disabled={!hasActiveFilters}
               className={`w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold border transition whitespace-nowrap ${
                 hasActiveFilters
-                  ? 'bg-rose-950/60 hover:bg-rose-900/70 border-rose-700/80 text-rose-200 cursor-pointer'
-                  : 'bg-slate-950 border-slate-800 text-slate-500 cursor-not-allowed opacity-60'
+                  ? 'bg-[#FEF2F2] hover:bg-[#FEE2E2] border-[#FECACA] text-[#991B1B] dark:bg-rose-950/60 dark:hover:bg-rose-900/70 dark:border-rose-700/80 dark:text-rose-200 cursor-pointer'
+                  : 'bg-[#F1F5F9] border-[#E2E8F0] text-[#94A3B8] dark:bg-slate-950 dark:border-slate-800 dark:text-slate-500 cursor-not-allowed'
               }`}
               title="Reset Full Name, Username, Status, Area, Owner & Sort filters"
             >
@@ -855,7 +994,7 @@ export const UsersTable: React.FC<UsersTableProps> = ({
         </div>
 
         {/* Status Filter Pills with Live Counts */}
-        <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-800/80">
+        <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[#D5DEE8] dark:border-slate-800/80">
           <div className="flex flex-wrap items-center gap-1.5">
             {(
               [
@@ -863,48 +1002,48 @@ export const UsersTable: React.FC<UsersTableProps> = ({
                   id: 'ALL' as const,
                   label: 'All',
                   count: statusCounts.all,
-                  activeClass: 'bg-cyan-600 text-slate-950 border-cyan-400 font-bold',
-                  idleClass: 'bg-slate-950 text-slate-300 border-slate-800 hover:border-slate-700',
-                  badgeActive: 'bg-slate-950 text-cyan-300',
-                  badgeIdle: 'bg-slate-800 text-slate-300',
+                  activeClass: 'bg-[#3B66F5] text-white border-[#3B66F5] dark:bg-cyan-600 dark:text-slate-950 dark:border-cyan-400 font-semibold',
+                  idleClass: 'bg-[#F8FAFC] hover:bg-[#E2E8F0] text-[#334155] border-[#CBD5E1] dark:bg-slate-950 dark:text-slate-300 dark:border-slate-800 dark:hover:border-slate-700',
+                  badgeActive: 'bg-white/20 text-white dark:bg-slate-950 dark:text-cyan-300',
+                  badgeIdle: 'bg-[#F1F5F9] text-[#475569] dark:bg-slate-800 dark:text-slate-300',
                 },
                 {
                   id: 'ACTIVE' as const,
                   label: 'ACTIVE',
                   count: statusCounts.active,
-                  activeClass: 'bg-emerald-600 text-slate-950 border-emerald-400 font-bold',
-                  idleClass: 'bg-slate-950 text-emerald-300 border-emerald-900/70 hover:border-emerald-700',
-                  badgeActive: 'bg-slate-950 text-emerald-300',
-                  badgeIdle: 'bg-emerald-950 text-emerald-300',
+                  activeClass: 'bg-emerald-700 text-white border-emerald-700 dark:bg-emerald-600 dark:text-slate-950 dark:border-emerald-400 font-semibold',
+                  idleClass: 'bg-[#DCFCE7] hover:bg-[#BBF7D0] text-[#166534] border-[#BBF7D0] dark:bg-slate-950 dark:text-emerald-300 dark:border-emerald-900/70 dark:hover:border-emerald-700',
+                  badgeActive: 'bg-white/20 text-white dark:bg-slate-950 dark:text-emerald-300',
+                  badgeIdle: 'bg-[#F8FAFC]/80 text-[#166534] dark:bg-emerald-950 dark:text-emerald-300',
                 },
                 {
                   id: 'EXPIRED' as const,
                   label: 'EXPIRED (Expiry Pool)',
                   count: statusCounts.expired,
-                  activeClass: 'bg-amber-500 text-slate-950 border-amber-300 font-bold',
-                  idleClass: 'bg-slate-950 text-amber-300 border-amber-900/70 hover:border-amber-700',
-                  badgeActive: 'bg-slate-950 text-amber-300',
-                  badgeIdle: 'bg-amber-950 text-amber-300',
+                  activeClass: 'bg-amber-700 text-white border-amber-700 dark:bg-amber-500 dark:text-slate-950 dark:border-amber-300 font-semibold',
+                  idleClass: 'bg-[#FEF3C7] hover:bg-[#FDE68A] text-[#92400E] border-[#FDE68A] dark:bg-slate-950 dark:text-amber-300 dark:border-amber-900/70 dark:hover:border-amber-700',
+                  badgeActive: 'bg-white/20 text-white dark:bg-slate-950 dark:text-amber-300',
+                  badgeIdle: 'bg-[#F8FAFC]/80 text-[#92400E] dark:bg-amber-950 dark:text-amber-300',
                 },
                 {
                   id: 'ONLINE' as const,
                   label: 'ONLINE',
                   count: statusCounts.online,
                   icon: Wifi,
-                  activeClass: 'bg-sky-500 text-slate-950 border-sky-300 font-bold',
-                  idleClass: 'bg-slate-950 text-sky-300 border-sky-900/70 hover:border-sky-700',
-                  badgeActive: 'bg-slate-950 text-sky-300',
-                  badgeIdle: 'bg-sky-950 text-sky-300',
+                  activeClass: 'bg-[#3B66F5] text-white border-[#3B66F5] dark:bg-sky-500 dark:text-slate-950 dark:border-sky-300 font-semibold',
+                  idleClass: 'bg-[#E0E7FF] hover:bg-[#C7D2FE] text-[#3730A3] border-[#C7D2FE] dark:bg-slate-950 dark:text-sky-300 dark:border-sky-900/70 dark:hover:border-sky-700',
+                  badgeActive: 'bg-white/20 text-white dark:bg-slate-950 dark:text-sky-300',
+                  badgeIdle: 'bg-[#F8FAFC]/80 text-[#3730A3] dark:bg-sky-950 dark:text-sky-300',
                 },
                 {
                   id: 'OFFLINE' as const,
                   label: 'OFFLINE',
                   count: statusCounts.offline,
                   icon: WifiOff,
-                  activeClass: 'bg-slate-600 text-white border-slate-400 font-bold',
-                  idleClass: 'bg-slate-950 text-slate-400 border-slate-800 hover:border-slate-700',
-                  badgeActive: 'bg-slate-950 text-slate-200',
-                  badgeIdle: 'bg-slate-800 text-slate-400',
+                  activeClass: 'bg-slate-600 text-white border-slate-600 dark:bg-slate-600 dark:text-white dark:border-slate-400 font-semibold',
+                  idleClass: 'bg-[#F1F5F9] hover:bg-[#E2E8F0] text-[#475569] border-[#CBD5E1] dark:bg-slate-950 dark:text-slate-400 dark:border-slate-800 dark:hover:border-slate-700',
+                  badgeActive: 'bg-white/20 text-white dark:bg-slate-950 dark:text-slate-200',
+                  badgeIdle: 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-400',
                 },
               ]
             ).map((pill) => {
@@ -1334,6 +1473,79 @@ export const UsersTable: React.FC<UsersTableProps> = ({
           </table>
         </div>
       </div>
+
+      {/* Google Drive Backup Toast Notification with Direct Drive Link */}
+      {driveToast && (
+        <div
+          role="status"
+          aria-live="polite"
+          className={`fixed bottom-5 right-5 z-50 max-w-sm w-[calc(100vw-2.5rem)] rounded-xl border p-4 shadow-lg transition-all ${
+            driveToast.type === 'success'
+              ? 'bg-[#F8FAFC] border-[#BBF7D0] text-[#1E293B] dark:bg-slate-900 dark:border-emerald-700/80 dark:text-slate-100'
+              : 'bg-[#F8FAFC] border-[#FECACA] text-[#1E293B] dark:bg-slate-900 dark:border-rose-700/80 dark:text-slate-100'
+          }`}
+        >
+          <div className="flex items-start gap-3">
+            <div
+              className={`p-1.5 rounded-lg shrink-0 mt-0.5 ${
+                driveToast.type === 'success'
+                  ? 'bg-[#DCFCE7] text-[#166534] dark:bg-emerald-950 dark:text-emerald-300'
+                  : 'bg-[#FEE2E2] text-[#991B1B] dark:bg-rose-950 dark:text-rose-300'
+              }`}
+            >
+              {driveToast.type === 'success' ? (
+                <CheckCircle2 className="w-4 h-4" />
+              ) : (
+                <XCircle className="w-4 h-4" />
+              )}
+            </div>
+            <div className="min-w-0 flex-1 space-y-1.5">
+              <div className="flex items-start justify-between gap-2">
+                <p className="text-xs font-bold text-[#1E293B] dark:text-white">
+                  {driveToast.title}
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setDriveToast(null)}
+                  className="text-[#64748B] hover:text-[#1E293B] dark:text-slate-400 dark:hover:text-white transition cursor-pointer p-0.5"
+                  aria-label="Dismiss backup notification"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+              <p className="text-[11px] text-[#475569] dark:text-slate-300 leading-relaxed break-words">
+                {driveToast.message}
+              </p>
+              {(isSafeExternalHttpsUrl(driveToast.fileUrl) || isSafeExternalHttpsUrl(driveToast.csvUrl)) && (
+                <div className="flex flex-wrap items-center gap-2 pt-1">
+                  {isSafeExternalHttpsUrl(driveToast.fileUrl) && (
+                    <a
+                      href={driveToast.fileUrl!}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#EEF2FF] hover:bg-[#E0E7FF] text-[#3730A3] border border-[#C7D2FE] dark:bg-indigo-600/20 dark:hover:bg-indigo-600/30 dark:text-indigo-300 dark:border-indigo-500/40 text-[11px] font-semibold transition"
+                    >
+                      <ExternalLink className="w-3 h-3" />
+                      <span>Open Backup in Google Drive</span>
+                    </a>
+                  )}
+                  {isSafeExternalHttpsUrl(driveToast.csvUrl) && (
+                    <a
+                      href={driveToast.csvUrl!}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#ECFDF5] hover:bg-[#D1FAE5] text-[#065F46] border border-[#A7F3D0] dark:bg-emerald-600/20 dark:hover:bg-emerald-600/30 dark:text-emerald-300 dark:border-emerald-500/40 text-[11px] font-semibold transition"
+                    >
+                      <ExternalLink className="w-3 h-3" />
+                      <span>Open Subscribers CSV</span>
+                    </a>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

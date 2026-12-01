@@ -65,6 +65,7 @@ import {
   getTodayDateInputValue,
 } from '../lib/dateFilter';
 import { useCurrency } from '../context/CurrencyContext';
+import { useTheme } from '../context/ThemeContext';
 import { SystemRole, UserAccount } from '../types/auth';
 import { getStoredUser } from '../lib/auth';
 
@@ -87,6 +88,7 @@ export const DailyCashReportView: React.FC<DailyCashReportViewProps> = ({
   currentRole: propRole,
 }) => {
   const { formatCurrency } = useCurrency();
+  const { isDark } = useTheme();
   const activeUser = propUser || getStoredUser();
   const effectiveRole: SystemRole = propRole || activeUser?.role || 'ADMIN';
   const isAdmin = effectiveRole === 'ADMIN';
@@ -684,16 +686,16 @@ export const DailyCashReportView: React.FC<DailyCashReportViewProps> = ({
                     <stop offset="95%" stopColor="#38bdf8" stopOpacity={0.0} />
                   </linearGradient>
                 </defs>
-                <CartesianGrid stroke="#1e293b" strokeDasharray="3 3" vertical={false} />
+                <CartesianGrid stroke={isDark ? '#1e293b' : '#E2E8F0'} strokeDasharray="3 3" vertical={false} />
                 <XAxis
                   dataKey="label"
-                  stroke="#64748b"
+                  stroke={isDark ? '#64748b' : '#475569'}
                   fontSize={11}
                   tickLine={false}
                   fontFamily="monospace"
                 />
                 <YAxis
-                  stroke="#64748b"
+                  stroke={isDark ? '#64748b' : '#475569'}
                   fontSize={11}
                   tickLine={false}
                   fontFamily="monospace"
@@ -701,7 +703,10 @@ export const DailyCashReportView: React.FC<DailyCashReportViewProps> = ({
                     Math.abs(v) >= 1000 ? `${(v / 1000).toFixed(v % 1000 === 0 ? 0 : 1)}k` : `${v}`
                   }
                 />
-                <Tooltip content={<CustomCashflowTooltip />} cursor={{ fill: 'rgba(56,189,248,0.06)' }} />
+                <Tooltip
+                  content={<CustomCashflowTooltip />}
+                  cursor={{ fill: isDark ? 'rgba(56,189,248,0.06)' : 'rgba(37,99,235,0.06)' }}
+                />
                 <Legend
                   verticalAlign="top"
                   align="right"
@@ -729,7 +734,7 @@ export const DailyCashReportView: React.FC<DailyCashReportViewProps> = ({
                   strokeWidth={2.5}
                   fill="url(#dailyNetAreaGrad)"
                   dot={{ r: 3, fill: '#38bdf8', strokeWidth: 0 }}
-                  activeDot={{ r: 5, fill: '#38bdf8', stroke: '#0f172a', strokeWidth: 2 }}
+                  activeDot={{ r: 5, fill: '#38bdf8', stroke: isDark ? '#0f172a' : '#FFFFFF', strokeWidth: 2 }}
                 />
               </ComposedChart>
             </ResponsiveContainer>

@@ -117,7 +117,7 @@ export const PWAInstallPrompt: React.FC<PWAInstallPromptProps> = ({
         <button
           type="button"
           onClick={handleInstallClick}
-          className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-slate-950 font-bold text-xs transition shadow-md shadow-emerald-950/40 cursor-pointer active:scale-95"
+          className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#ECFDF5] hover:bg-[#D1FAE5] text-[#065F46] border border-[#A7F3D0] dark:bg-emerald-600 dark:hover:bg-emerald-500 dark:text-slate-950 dark:border-transparent font-semibold text-xs transition shadow-none dark:shadow-md dark:shadow-emerald-950/40 cursor-pointer active:scale-95"
           title="Install Youth Net NOC on your home screen"
         >
           <Download className="w-3.5 h-3.5" />

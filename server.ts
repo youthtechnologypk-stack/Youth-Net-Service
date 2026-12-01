@@ -80,6 +80,7 @@ import {
 } from './src/services/supabaseClient.ts';
 import { registerTenantUsersApi } from './src/server/tenantUsersApi.ts';
 import { registerOltBridgeApi } from './src/server/oltBridgeApi.ts';
+import { registerGoogleDriveBackupApi } from './src/server/googleDriveBackupApi.ts';
 import {
   evaluateStrictPrepaidWalletGate,
   formatInsufficientWalletError,
@@ -162,6 +163,9 @@ registerTenantUsersApi(app, serverSupabase, {
 
 // Register Universal Zero-Reboot OLT Bridge Cloud Receiver & Pairing APIs
 registerOltBridgeApi(app, serverSupabase);
+
+// Register Automated & One-Click Google Drive Database Export API + 03:00 AM PKT Daily Scheduler
+registerGoogleDriveBackupApi(app, serverSupabase);
 
 /**
  * Authoritatively resolves the caller's multi-tier Dealer / Sub-Dealer isolation scope

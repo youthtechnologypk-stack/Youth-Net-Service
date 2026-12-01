@@ -1959,9 +1959,9 @@ export const BillingView: React.FC<BillingViewProps> = ({
           <button
             type="button"
             onClick={() => setIsPaymentAccountsOpen(true)}
-            className="px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-cyan-300 border border-slate-700 text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap shrink-0 self-start sm:self-auto"
+            className="px-3 py-1.5 rounded-lg bg-[#F8FAFC] hover:bg-[#E2E8F0] text-[#334155] border border-[#CBD5E1] dark:bg-slate-900 dark:hover:bg-slate-800 dark:text-cyan-300 dark:border-slate-700 text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap shrink-0 self-start sm:self-auto"
           >
-            <Landmark className="w-3.5 h-3.5 text-emerald-400" />
+            <Landmark className="w-3.5 h-3.5 text-[#166534] dark:text-emerald-400" />
             <span>Edit Accounts ({activePaymentAccounts.length} Active)</span>
           </button>
         </div>
@@ -2006,20 +2006,20 @@ export const BillingView: React.FC<BillingViewProps> = ({
                   </div>
                 </div>
 
-                <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-800/80">
+                <div className="flex items-center justify-end gap-2 pt-2 border-t border-[#D5DEE8] dark:border-slate-800/80">
                   <button
                     type="button"
                     onClick={() => handleCopyPreExpiryReminder(item)}
-                    className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-xs font-semibold flex items-center gap-1 transition cursor-pointer whitespace-nowrap"
+                    className="px-2.5 py-1.5 rounded-lg bg-[#F8FAFC] hover:bg-[#E2E8F0] text-[#334155] border border-[#CBD5E1] dark:bg-slate-800 dark:hover:bg-slate-700 dark:text-slate-200 dark:border-slate-700 text-xs font-semibold flex items-center gap-1 transition cursor-pointer whitespace-nowrap"
                   >
                     {copiedReminderKey === item.key ? (
                       <>
-                        <Check className="w-3.5 h-3.5 text-emerald-400" />
-                        <span className="text-emerald-400">Copied</span>
+                        <Check className="w-3.5 h-3.5 text-[#166534] dark:text-emerald-400" />
+                        <span className="text-[#166534] dark:text-emerald-400">Copied</span>
                       </>
                     ) : (
                       <>
-                        <Copy className="w-3.5 h-3.5" />
+                        <Copy className="w-3.5 h-3.5 text-[#475569] dark:text-slate-300" />
                         <span>Copy Message</span>
                       </>
                     )}
@@ -2028,9 +2028,9 @@ export const BillingView: React.FC<BillingViewProps> = ({
                   <button
                     type="button"
                     onClick={() => handleSendPreExpiryReminder(item)}
-                    className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap shadow-sm"
+                    className="px-3 py-1.5 rounded-lg bg-[#ECFDF5] hover:bg-[#D1FAE5] text-[#065F46] border border-[#A7F3D0] dark:bg-emerald-600 dark:hover:bg-emerald-500 dark:text-white dark:border-transparent font-semibold text-xs flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap"
                   >
-                    <Send className="w-3.5 h-3.5" />
+                    <Send className="w-3.5 h-3.5 text-[#065F46] dark:text-white" />
                     <span>Send WhatsApp Reminder</span>
                   </button>
                 </div>
@@ -2735,10 +2735,10 @@ export const BillingView: React.FC<BillingViewProps> = ({
                         )}
                       </td>
                       <td
-                        className={`py-2 px-2.5 text-right whitespace-nowrap sticky right-0 z-10 border-l border-slate-800/80 shadow-[-6px_0_12px_-6px_rgba(0,0,0,0.65)] ${
+                        className={`py-2 px-2.5 text-right whitespace-nowrap sticky right-0 z-10 border-l border-[#D5DEE8] dark:border-slate-800/80 shadow-[-6px_0_12px_-6px_rgba(15,23,42,0.05)] dark:shadow-[-6px_0_12px_-6px_rgba(0,0,0,0.65)] ${
                           isChecked
-                            ? 'bg-[#0D2322] group-hover:bg-[#112C2A]'
-                            : 'bg-[#111A2E] group-hover:bg-[#18243E]'
+                            ? 'bg-[#ECFDF5] group-hover:bg-[#D1FAE5] dark:bg-[#0D2322] dark:group-hover:bg-[#112C2A]'
+                            : 'bg-[#F8FAFC] group-hover:bg-[#F1F5F9] dark:bg-[#111A2E] dark:group-hover:bg-[#18243E]'
                         }`}
                       >
                         <div className="flex items-center justify-end gap-1">

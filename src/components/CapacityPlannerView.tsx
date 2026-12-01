@@ -49,6 +49,7 @@ import { PcqSubnetPoolManager } from './PcqSubnetPoolManager';
 import { safeMikrotikFetch } from '../services/mikrotikRestClient';
 import { useISP } from '../context/ISPContext';
 import { useAuth } from '../context/AuthContext';
+import { useTheme } from '../context/ThemeContext';
 import {
   CONTENTION_RATIOS,
   ContentionRatioOption,
@@ -135,6 +136,7 @@ function normalizePackageTierLabel(raw?: string | null): string {
 }
 
 export const CapacityPlannerView: React.FC = () => {
+  const { isDark } = useTheme();
   const { routers, selectedRouterId } = useISP();
   const { currentUser } = useAuth();
   const activeRouter = routers.find((r) => r.id === selectedRouterId) || routers[0];
@@ -1186,17 +1188,21 @@ export const CapacityPlannerView: React.FC = () => {
                           <stop offset="95%" stopColor="#10b981" stopOpacity={0.0} />
                         </linearGradient>
                       </defs>
-                      <CartesianGrid stroke="#1e293b" strokeDasharray="3 3" opacity={0.65} />
+                      <CartesianGrid
+                        stroke={isDark ? '#1e293b' : '#E2E8F0'}
+                        strokeDasharray="3 3"
+                        opacity={isDark ? 0.65 : 0.95}
+                      />
                       <XAxis
                         dataKey="time"
-                        stroke="#64748b"
+                        stroke={isDark ? '#64748b' : '#475569'}
                         fontSize={10}
                         tickLine={false}
                         fontFamily="monospace"
                       />
                       <YAxis
                         domain={[0, yAxisUpper]}
-                        stroke="#64748b"
+                        stroke={isDark ? '#64748b' : '#475569'}
                         fontSize={10}
                         tickLine={false}
                         fontFamily="monospace"

@@ -63,16 +63,22 @@ html.dark {
 }
 
 /* ==========================================================================
-   LIGHT MODE COLOR TOKENS & HIGH-CONTRAST SURFACES (Auto-adapting NOC views)
+   LIGHT MODE COLOR TOKENS & EYE-COMFORT DAYLIGHT SURFACES
+   Calm low-glare enterprise palette (Notion / Linear / Stripe inspired)
    ========================================================================== */
 :root:not(.dark),
 html.light,
 [data-theme="light"] {
-  --bg-app: #f8fafc;
-  --bg-card: #ffffff;
-  --border-card: #e2e8f0;
-  --text-main: #0f172a;
+  --bg-app: #EAEFF4;
+  --bg-card: #F8FAFC;
+  --bg-subcard: #F1F5F9;
+  --border-card: #D5DEE8;
+  --border-subcard: #CBD5E1;
+  --text-main: #1E293B;
   --text-muted: #475569;
+  --text-caption: #64748B;
+  --accent-primary: #3B66F5;
+  --accent-primary-hover: #2F58E0;
 }
 
 html.dark,
@@ -84,7 +90,13 @@ html.dark,
   --text-muted: #94a3b8;
 }
 
-/* Light Mode: Crisp white cards & subtle inner wells */
+/* Light Mode: Soft Warm-Cool Stone Grey App Canvas (Eliminates Pure White Glare) */
+:root:not(.dark) body {
+  background-color: #EAEFF4;
+  color: #1E293B;
+}
+
+/* Light Mode: Primary Cards & Panels -> Soft Off-White Ivory-Slate (#F8FAFC) + Gentle Border (#D5DEE8) */
 :root:not(.dark) .bg-slate-900,
 :root:not(.dark) .bg-slate-900\/95,
 :root:not(.dark) .bg-slate-900\/90,
@@ -93,22 +105,71 @@ html.dark,
 :root:not(.dark) .bg-slate-900\/75,
 :root:not(.dark) .bg-slate-900\/70,
 :root:not(.dark) .bg-slate-900\/60,
+:root:not(.dark) .bg-slate-900\/50,
+:root:not(.dark) .bg-gray-900,
+:root:not(.dark) .bg-gray-900\/90,
 :root:not(.dark) .bg-\[\#111A2E\],
-:root:not(.dark) .bg-\[\#0B111E\] {
-  background-color: #ffffff;
-  border-color: #e2e8f0;
-  color: #0f172a;
+:root:not(.dark) .bg-\[\#0B111E\],
+:root:not(.dark) .bg-\[\#0B111E\]\/90,
+:root:not(.dark) .bg-\[\#0B1221\],
+:root:not(.dark) .bg-\[\#0F172A\],
+:root:not(.dark) .bg-\[\#0F172A\]\/95,
+:root:not(.dark) .bg-\[\#0F172A\]\/90,
+:root:not(.dark) .bg-\[\#0f172a\],
+:root:not(.dark) .bg-\[\#0d1117\],
+:root:not(.dark) .bg-\[\#090d14\],
+:root:not(.dark) .bg-\[\#0b141a\],
+:root:not(.dark) .bg-\[\#18243E\],
+:root:not(.dark) .bg-white,
+:root:not(.dark) .bg-white\/95 {
+  background-color: #F8FAFC;
+  border-color: #D5DEE8;
+  color: #1E293B;
 }
 
+:root:not(.dark) .bg-\[\#0D2322\],
+:root:not(.dark) .bg-\[\#112C2A\] {
+  background-color: #ECFDF5;
+  border-color: #A7F3D0;
+  color: #1E293B;
+}
+
+/* Primary Card Flat Subtle Elevation & Gentle Border in Light Mode (Remove Heavy Dark Drop-Shadows) */
 :root:not(.dark) .rounded-xl.bg-slate-900,
+:root:not(.dark) .rounded-xl.bg-slate-900\/95,
 :root:not(.dark) .rounded-xl.bg-slate-900\/90,
+:root:not(.dark) .rounded-xl.bg-slate-900\/80,
 :root:not(.dark) .rounded-xl.bg-\[\#111A2E\],
+:root:not(.dark) .rounded-xl.bg-\[\#0F172A\]\/90,
+:root:not(.dark) .rounded-xl.bg-\[\#0f172a\],
+:root:not(.dark) .rounded-xl.bg-\[\#0d1117\],
 :root:not(.dark) .rounded-2xl.bg-slate-900,
+:root:not(.dark) .rounded-2xl.bg-slate-900\/95,
 :root:not(.dark) .rounded-2xl.bg-slate-900\/90,
-:root:not(.dark) .rounded-2xl.bg-\[\#111A2E\] {
-  box-shadow: 0 1px 3px 0 rgba(15, 23, 42, 0.06), 0 1px 2px -1px rgba(15, 23, 42, 0.04);
+:root:not(.dark) .rounded-2xl.bg-slate-900\/80,
+:root:not(.dark) .rounded-2xl.bg-\[\#111A2E\],
+:root:not(.dark) .rounded-2xl.bg-\[\#0F172A\]\/90,
+:root:not(.dark) .rounded-2xl.bg-\[\#0f172a\],
+:root:not(.dark) .rounded-2xl.bg-\[\#0d1117\],
+:root:not(.dark) .rounded-xl.bg-white,
+:root:not(.dark) .rounded-2xl.bg-white,
+:root:not(.dark) .rounded-xl.bg-\[\#F8FAFC\],
+:root:not(.dark) .rounded-2xl.bg-\[\#F8FAFC\] {
+  border-color: #D5DEE8;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
 }
 
+/* Soften heavy card shadows in Light Mode for calm flat enterprise feel */
+:root:not(.dark) .rounded-xl.shadow-xl,
+:root:not(.dark) .rounded-2xl.shadow-xl,
+:root:not(.dark) .rounded-xl.shadow-lg,
+:root:not(.dark) .rounded-2xl.shadow-lg,
+:root:not(.dark) .rounded-xl.shadow-md,
+:root:not(.dark) .rounded-2xl.shadow-md {
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+}
+
+/* Nested Sub-Panels & Inner Containers -> Muted #F1F5F9 + #CBD5E1 Border */
 :root:not(.dark) .bg-slate-950:not(.fixed),
 :root:not(.dark) .bg-slate-950\/95:not(.fixed),
 :root:not(.dark) .bg-slate-950\/90:not(.fixed),
@@ -118,24 +179,168 @@ html.dark,
 :root:not(.dark) .bg-slate-950\/70:not(.fixed),
 :root:not(.dark) .bg-slate-950\/60:not(.fixed),
 :root:not(.dark) .bg-slate-950\/50:not(.fixed),
-:root:not(.dark) .bg-slate-950\/40:not(.fixed) {
-  background-color: #f8fafc;
-  border-color: #e2e8f0;
-  color: #0f172a;
+:root:not(.dark) .bg-slate-950\/40:not(.fixed),
+:root:not(.dark) .bg-slate-950\/30:not(.fixed) {
+  background-color: #F1F5F9;
+  border-color: #CBD5E1;
+  color: #1E293B;
 }
 
 :root:not(.dark) div.bg-slate-800,
+:root:not(.dark) div.bg-slate-800\/90,
 :root:not(.dark) div.bg-slate-800\/80,
 :root:not(.dark) div.bg-slate-800\/70,
 :root:not(.dark) div.bg-slate-800\/60,
+:root:not(.dark) div.bg-slate-800\/50,
+:root:not(.dark) div.bg-slate-800\/40,
 :root:not(.dark) span.bg-slate-800,
-:root:not(.dark) span.bg-slate-800\/80 {
-  background-color: #f1f5f9;
-  border-color: #cbd5e1;
-  color: #1e293b;
+:root:not(.dark) span.bg-slate-800\/80,
+:root:not(.dark) span.bg-slate-800\/60,
+:root:not(.dark) pre.bg-slate-950,
+:root:not(.dark) code.bg-slate-950,
+:root:not(.dark) code.bg-slate-900 {
+  background-color: #F1F5F9;
+  border-color: #CBD5E1;
+  color: #1E293B;
 }
 
-/* Light Mode: Tinted 950 badges/banners become clean light tinted surfaces */
+/* Light Mode: Neutral / Secondary Dark-Authored Buttons -> Calm #F8FAFC Surface + #CBD5E1 Border + #334155 Ink */
+:root:not(.dark) button.bg-slate-800,
+:root:not(.dark) button.bg-slate-800\/90,
+:root:not(.dark) button.bg-slate-800\/80,
+:root:not(.dark) button.bg-slate-800\/70,
+:root:not(.dark) button.bg-slate-800\/60,
+:root:not(.dark) button.bg-slate-800\/50,
+:root:not(.dark) button.bg-slate-900,
+:root:not(.dark) button.bg-slate-900\/90,
+:root:not(.dark) button.bg-slate-900\/80,
+:root:not(.dark) button.bg-slate-950,
+:root:not(.dark) button.bg-slate-950\/80,
+:root:not(.dark) button.bg-slate-950\/70,
+:root:not(.dark) button.bg-slate-950\/60 {
+  background-color: #F8FAFC;
+  border-color: #CBD5E1;
+  color: #334155;
+}
+
+:root:not(.dark) button.bg-slate-800:hover:not(:disabled),
+:root:not(.dark) button.bg-slate-800\/90:hover:not(:disabled),
+:root:not(.dark) button.bg-slate-800\/80:hover:not(:disabled),
+:root:not(.dark) button.bg-slate-800\/70:hover:not(:disabled),
+:root:not(.dark) button.bg-slate-800\/60:hover:not(:disabled),
+:root:not(.dark) button.bg-slate-800\/50:hover:not(:disabled),
+:root:not(.dark) button.bg-slate-900:hover:not(:disabled),
+:root:not(.dark) button.bg-slate-900\/90:hover:not(:disabled),
+:root:not(.dark) button.bg-slate-900\/80:hover:not(:disabled),
+:root:not(.dark) button.bg-slate-950:hover:not(:disabled),
+:root:not(.dark) button.bg-slate-950\/80:hover:not(:disabled),
+:root:not(.dark) button.bg-slate-950\/70:hover:not(:disabled),
+:root:not(.dark) button.bg-slate-950\/60:hover:not(:disabled) {
+  background-color: #E2E8F0;
+  border-color: #94A3B8;
+  color: #1E293B;
+}
+
+/* Light Mode: Disabled Buttons -> Clear, Crisp, Legible Muted State */
+:root:not(.dark) button:disabled,
+:root:not(.dark) button:disabled * {
+  background-color: #F1F5F9;
+  color: #94A3B8;
+  border-color: #E2E8F0;
+}
+
+:root:not(.dark) button:disabled svg,
+:root:not(.dark) button:disabled span {
+  background-color: transparent;
+}
+
+/* Light Mode: Muted, Harmonious Pastel Status Badges & Tinted Action Buttons */
+/* Online / Active / Paid -> #DCFCE7 bg, #166534 text, #BBF7D0 border */
+:root:not(.dark) .bg-emerald-950,
+:root:not(.dark) .bg-emerald-950\/90,
+:root:not(.dark) .bg-emerald-950\/80,
+:root:not(.dark) .bg-emerald-950\/70,
+:root:not(.dark) .bg-emerald-950\/60,
+:root:not(.dark) .bg-emerald-950\/50,
+:root:not(.dark) .bg-emerald-950\/40,
+:root:not(.dark) .bg-emerald-900\/60,
+:root:not(.dark) .bg-emerald-500\/10,
+:root:not(.dark) .bg-emerald-500\/15,
+:root:not(.dark) .bg-emerald-500\/20,
+:root:not(.dark) .bg-emerald-600\/15,
+:root:not(.dark) .bg-emerald-600\/20 {
+  background-color: #DCFCE7;
+  border-color: #BBF7D0;
+  color: #166534;
+}
+
+:root:not(.dark) button.bg-emerald-950:hover:not(:disabled),
+:root:not(.dark) button.bg-emerald-950\/70:hover:not(:disabled),
+:root:not(.dark) button.bg-emerald-950\/60:hover:not(:disabled),
+:root:not(.dark) button.bg-emerald-600\/15:hover:not(:disabled),
+:root:not(.dark) button.bg-emerald-500\/15:hover:not(:disabled) {
+  background-color: #D1FAE5;
+  border-color: #86EFAC;
+  color: #065F46;
+}
+
+/* Warning / Expired / Pending -> #FEF3C7 bg, #92400E text, #FDE68A border */
+:root:not(.dark) .bg-amber-950,
+:root:not(.dark) .bg-amber-950\/90,
+:root:not(.dark) .bg-amber-950\/80,
+:root:not(.dark) .bg-amber-950\/75,
+:root:not(.dark) .bg-amber-950\/70,
+:root:not(.dark) .bg-amber-950\/60,
+:root:not(.dark) .bg-amber-950\/40,
+:root:not(.dark) .bg-amber-950\/30,
+:root:not(.dark) .bg-amber-500\/10,
+:root:not(.dark) .bg-amber-500\/15,
+:root:not(.dark) .bg-amber-500\/20,
+:root:not(.dark) .bg-amber-600\/15,
+:root:not(.dark) .bg-amber-600\/20 {
+  background-color: #FEF3C7;
+  border-color: #FDE68A;
+  color: #92400E;
+}
+
+:root:not(.dark) button.bg-amber-950:hover:not(:disabled),
+:root:not(.dark) button.bg-amber-600\/15:hover:not(:disabled),
+:root:not(.dark) button.bg-amber-500\/15:hover:not(:disabled) {
+  background-color: #FDE68A;
+  border-color: #FCD34D;
+  color: #78350F;
+}
+
+/* Critical / Danger -> #FEE2E2 bg, #991B1B text, #FECACA border */
+:root:not(.dark) .bg-rose-950,
+:root:not(.dark) .bg-rose-950\/90,
+:root:not(.dark) .bg-rose-950\/80,
+:root:not(.dark) .bg-rose-950\/70,
+:root:not(.dark) .bg-rose-950\/60,
+:root:not(.dark) .bg-rose-950\/40,
+:root:not(.dark) .bg-rose-950\/35,
+:root:not(.dark) .bg-rose-500\/10,
+:root:not(.dark) .bg-rose-500\/15,
+:root:not(.dark) .bg-rose-500\/20,
+:root:not(.dark) .bg-rose-600\/15,
+:root:not(.dark) .bg-rose-600\/20,
+:root:not(.dark) .bg-red-500\/15,
+:root:not(.dark) .bg-red-500\/20 {
+  background-color: #FEE2E2;
+  border-color: #FECACA;
+  color: #991B1B;
+}
+
+:root:not(.dark) button.bg-rose-950:hover:not(:disabled),
+:root:not(.dark) button.bg-rose-950\/60:hover:not(:disabled),
+:root:not(.dark) button.bg-rose-600\/15:hover:not(:disabled),
+:root:not(.dark) button.bg-rose-500\/15:hover:not(:disabled) {
+  background-color: #FECACA;
+  border-color: #FCA5A5;
+  color: #7F1D1D;
+}
+
+/* Info / Role Tags (Live Supabase Sync, RBAC, SaaS, GPON) -> #E0E7FF bg, #3730A3 text, #C7D2FE border */
 :root:not(.dark) .bg-cyan-950,
 :root:not(.dark) .bg-cyan-950\/90,
 :root:not(.dark) .bg-cyan-950\/80,
@@ -146,73 +351,58 @@ html.dark,
 :root:not(.dark) .bg-sky-950,
 :root:not(.dark) .bg-sky-950\/90,
 :root:not(.dark) .bg-sky-950\/80,
-:root:not(.dark) .bg-sky-950\/60 {
-  background-color: #e0f2fe;
-  border-color: #bae6fd;
-  color: #0369a1;
-}
-
-:root:not(.dark) .bg-emerald-950,
-:root:not(.dark) .bg-emerald-950\/90,
-:root:not(.dark) .bg-emerald-950\/80,
-:root:not(.dark) .bg-emerald-950\/60,
-:root:not(.dark) .bg-emerald-950\/50,
-:root:not(.dark) .bg-emerald-950\/40 {
-  background-color: #ecfdf5;
-  border-color: #a7f3d0;
-  color: #047857;
-}
-
-:root:not(.dark) .bg-amber-950,
-:root:not(.dark) .bg-amber-950\/90,
-:root:not(.dark) .bg-amber-950\/80,
-:root:not(.dark) .bg-amber-950\/70,
-:root:not(.dark) .bg-amber-950\/60 {
-  background-color: #fffbeb;
-  border-color: #fde68a;
-  color: #b45309;
-}
-
-:root:not(.dark) .bg-rose-950,
-:root:not(.dark) .bg-rose-950\/90,
-:root:not(.dark) .bg-rose-950\/80,
-:root:not(.dark) .bg-rose-950\/60,
-:root:not(.dark) .bg-rose-950\/40,
-:root:not(.dark) .bg-rose-950\/35 {
-  background-color: #fff1f2;
-  border-color: #fecdd3;
-  color: #be123c;
-}
-
+:root:not(.dark) .bg-sky-950\/60,
 :root:not(.dark) .bg-indigo-950,
 :root:not(.dark) .bg-indigo-950\/90,
 :root:not(.dark) .bg-indigo-950\/80,
 :root:not(.dark) .bg-indigo-950\/60,
-:root:not(.dark) .bg-purple-950 {
-  background-color: #eef2ff;
-  border-color: #c7d2fe;
-  color: #4338ca;
+:root:not(.dark) .bg-purple-950,
+:root:not(.dark) .bg-blue-500\/15,
+:root:not(.dark) .bg-blue-500\/20,
+:root:not(.dark) .bg-sky-500\/15,
+:root:not(.dark) .bg-sky-500\/20,
+:root:not(.dark) .bg-cyan-500\/15,
+:root:not(.dark) .bg-cyan-500\/20,
+:root:not(.dark) .bg-cyan-600\/15,
+:root:not(.dark) .bg-indigo-500\/15,
+:root:not(.dark) .bg-indigo-500\/20 {
+  background-color: #E0E7FF;
+  border-color: #C7D2FE;
+  color: #3730A3;
 }
 
+:root:not(.dark) button.bg-cyan-950:hover:not(:disabled),
+:root:not(.dark) button.bg-cyan-950\/70:hover:not(:disabled),
+:root:not(.dark) button.bg-cyan-950\/60:hover:not(:disabled),
+:root:not(.dark) button.bg-cyan-600\/15:hover:not(:disabled),
+:root:not(.dark) button.bg-indigo-950\/80:hover:not(:disabled) {
+  background-color: #C7D2FE;
+  border-color: #A5B4FC;
+  color: #312E81;
+}
+
+/* Light Mode: Borders & Dividers */
 :root:not(.dark) .border-slate-800,
+:root:not(.dark) .border-slate-800\/90,
 :root:not(.dark) .border-slate-800\/80,
 :root:not(.dark) .border-slate-800\/60,
 :root:not(.dark) .divide-slate-800 > :not(:last-child),
 :root:not(.dark) .divide-slate-800\/80 > :not(:last-child),
 :root:not(.dark) .divide-slate-800\/60 > :not(:last-child) {
-  border-color: #e2e8f0;
+  border-color: #D5DEE8;
 }
 
 :root:not(.dark) .border-slate-700,
 :root:not(.dark) .border-slate-700\/80 {
-  border-color: #cbd5e1;
+  border-color: #CBD5E1;
 }
 
-/* Light Mode: Universal readable text hierarchy across views, headers, banners, tooltips & modals */
+/* Light Mode: Softer Eye-Comfort Typography (#1E293B primary, #475569 body/labels, #64748B captions) */
 :root:not(.dark) .text-white,
 :root:not(.dark) .text-slate-100,
-:root:not(.dark) .text-slate-200 {
-  color: #0f172a;
+:root:not(.dark) .text-slate-200,
+:root:not(.dark) .text-slate-900 {
+  color: #1E293B;
 }
 
 :root:not(.dark) .text-slate-300 {
@@ -223,74 +413,179 @@ html.dark,
   color: #475569;
 }
 
+:root:not(.dark) .text-slate-500 {
+  color: #64748B;
+}
+
+:root:not(.dark) .text-cyan-200,
 :root:not(.dark) .text-cyan-300,
 :root:not(.dark) .text-cyan-400,
 :root:not(.dark) .text-sky-300,
 :root:not(.dark) .text-sky-400 {
-  color: #0369a1;
+  color: #3730A3;
 }
 
+:root:not(.dark) .text-emerald-200,
 :root:not(.dark) .text-emerald-300,
 :root:not(.dark) .text-emerald-400 {
-  color: #047857;
+  color: #166534;
 }
 
+:root:not(.dark) .text-amber-100,
 :root:not(.dark) .text-amber-200,
 :root:not(.dark) .text-amber-300,
 :root:not(.dark) .text-amber-400 {
-  color: #b45309;
+  color: #92400E;
 }
 
 :root:not(.dark) .text-rose-200,
 :root:not(.dark) .text-rose-300,
 :root:not(.dark) .text-rose-400 {
-  color: #be123c;
+  color: #991B1B;
 }
 
+:root:not(.dark) .text-indigo-200,
 :root:not(.dark) .text-indigo-300,
 :root:not(.dark) .text-indigo-400,
 :root:not(.dark) .text-purple-300,
 :root:not(.dark) .text-purple-400 {
-  color: #4338ca;
+  color: #3730A3;
 }
 
-/* Light mode secondary dark-surface buttons stay light on hover */
-:root:not(.dark) button.bg-slate-900:hover,
-:root:not(.dark) button.bg-slate-950:hover,
-:root:not(.dark) button.bg-slate-950\/60:hover,
-:root:not(.dark) button.bg-slate-950\/70:hover {
-  background-color: #f1f5f9;
-  color: #0f172a;
-}
-
-/* Light mode form inputs & controls */
+/* Light mode form inputs & controls -> Muted #F1F5F9 well + #CBD5E1 border */
 :root:not(.dark) input:not([type="checkbox"]):not([type="radio"]):not([type="submit"]):not([type="button"]),
 :root:not(.dark) select,
 :root:not(.dark) textarea {
-  background-color: #ffffff;
-  border-color: #cbd5e1;
-  color: #0f172a;
+  background-color: #F1F5F9;
+  border-color: #CBD5E1;
+  color: #1E293B;
 }
 
 :root:not(.dark) input::placeholder,
 :root:not(.dark) textarea::placeholder {
-  color: #64748b;
+  color: #64748B;
 }
 
-/* Light mode tables */
+/* Light mode tables -> Soft ivory-slate header + gentle row dividers */
 :root:not(.dark) table thead,
 :root:not(.dark) table thead tr {
-  background-color: #f1f5f9;
-  border-color: #e2e8f0;
-  color: #334155;
+  background-color: #F1F5F9;
+  border-color: #D5DEE8;
+  color: #475569;
 }
 
 :root:not(.dark) table tbody tr {
-  border-color: #e2e8f0;
+  border-color: #E2E8F0;
 }
 
 :root:not(.dark) table tbody tr:hover {
-  background-color: #f8fafc;
+  background-color: #F1F5F9;
+}
+
+/* Light mode Recharts gridlines, axes & legend legibility */
+:root:not(.dark) .recharts-cartesian-grid line {
+  stroke: #D5DEE8;
+  stroke-opacity: 0.9;
+}
+
+:root:not(.dark) .recharts-cartesian-axis-tick-value,
+:root:not(.dark) .recharts-cartesian-axis-tick text {
+  fill: #475569;
+}
+
+:root:not(.dark) .recharts-legend-item-text {
+  color: #475569 !important;
+}
+
+/* Light mode Single Calm Primary Accent (#3B66F5) & Solid CTA Buttons -> Crisp White Text & Icons (EXACT classes only, never matching dark:/hover:) */
+:root:not(.dark) .bg-\[\#3B66F5\],
+:root:not(.dark) .bg-\[\#3B66F5\] *,
+:root:not(.dark) .bg-\[\#2F58E0\],
+:root:not(.dark) .bg-\[\#2F58E0\] *,
+:root:not(.dark) .bg-blue-600,
+:root:not(.dark) .bg-blue-600 *,
+:root:not(.dark) .bg-blue-700,
+:root:not(.dark) .bg-blue-700 *,
+:root:not(.dark) .bg-sky-600,
+:root:not(.dark) .bg-sky-600 *,
+:root:not(.dark) .bg-sky-500,
+:root:not(.dark) .bg-sky-500 *,
+:root:not(.dark) .bg-cyan-600,
+:root:not(.dark) .bg-cyan-600 *,
+:root:not(.dark) .bg-indigo-600,
+:root:not(.dark) .bg-indigo-600 *,
+:root:not(.dark) .bg-emerald-600,
+:root:not(.dark) .bg-emerald-600 *,
+:root:not(.dark) .bg-green-600,
+:root:not(.dark) .bg-green-600 *,
+:root:not(.dark) .bg-teal-600,
+:root:not(.dark) .bg-teal-600 *,
+:root:not(.dark) .bg-rose-600,
+:root:not(.dark) .bg-rose-600 *,
+:root:not(.dark) .bg-rose-600\/90,
+:root:not(.dark) .bg-rose-600\/90 *,
+:root:not(.dark) .bg-red-600,
+:root:not(.dark) .bg-red-600 *,
+:root:not(.dark) .bg-amber-600,
+:root:not(.dark) .bg-amber-600 *,
+:root:not(.dark) .bg-amber-500,
+:root:not(.dark) .bg-amber-500 *,
+:root:not(.dark) .bg-purple-600,
+:root:not(.dark) .bg-purple-600 *,
+:root:not(.dark) .bg-violet-600,
+:root:not(.dark) .bg-violet-600 *,
+:root:not(.dark) .bg-slate-600,
+:root:not(.dark) .bg-slate-600 *,
+:root:not(.dark) .bg-gradient-to-r,
+:root:not(.dark) .bg-gradient-to-r *,
+:root:not(.dark) .bg-gradient-to-tr,
+:root:not(.dark) .bg-gradient-to-tr *,
+:root:not(.dark) .bg-gradient-to-br,
+:root:not(.dark) .bg-gradient-to-br * {
+  color: #FFFFFF;
+}
+
+/* Light Mode: Dark slate-900 gradient card wrappers become calm ivory-slate cards */
+:root:not(.dark) .bg-gradient-to-r.from-slate-900,
+:root:not(.dark) .bg-gradient-to-r.from-slate-900\/90,
+:root:not(.dark) .bg-gradient-to-br.from-slate-900,
+:root:not(.dark) .bg-gradient-to-br.from-slate-900\/90 {
+  background-image: none;
+  background-color: #F8FAFC;
+  border-color: #D5DEE8;
+  color: #1E293B;
+}
+
+:root:not(.dark) .bg-gradient-to-r.from-slate-900 *,
+:root:not(.dark) .bg-gradient-to-r.from-slate-900\/90 *,
+:root:not(.dark) .bg-gradient-to-br.from-slate-900 *,
+:root:not(.dark) .bg-gradient-to-br.from-slate-900\/90 * {
+  color: inherit;
+}
+
+/* Keep light-bg buttons nested inside gradient banners crisp dark text (e.g., Exit Impersonation white button) */
+:root:not(.dark) .bg-gradient-to-r .bg-white,
+:root:not(.dark) .bg-gradient-to-r .bg-white * {
+  color: #1E1B4B;
+}
+
+/* Keep dark-surface modals' header bars readable when using solid brand gradients */
+:root:not(.dark) .bg-gradient-to-r .text-slate-400,
+:root:not(.dark) .bg-gradient-to-r .text-indigo-200,
+:root:not(.dark) .bg-gradient-to-r .text-cyan-200 {
+  color: #E0F2FE;
+}
+
+/* Keep small count pill inside active solid CTA buttons readable */
+:root:not(.dark) button.bg-\[\#3B66F5\] span.rounded-full,
+:root:not(.dark) button.bg-blue-600 span.rounded-full,
+:root:not(.dark) button.bg-cyan-600 span.rounded-full,
+:root:not(.dark) button.bg-emerald-600 span.rounded-full,
+:root:not(.dark) button.bg-sky-500 span.rounded-full,
+:root:not(.dark) button.bg-amber-500 span.rounded-full,
+:root:not(.dark) button.bg-slate-600 span.rounded-full {
+  background-color: rgba(255, 255, 255, 0.22);
+  color: #FFFFFF;
 }
 
 /* ==========================================================================
@@ -320,37 +615,6 @@ html.dark table thead {
 
 html.dark table tbody tr:hover {
   background-color: rgba(30, 41, 59, 0.5);
-}
-
-/* Solid CTA action buttons & active pills ALWAYS stay crisp white-on-color */
-[class*="bg-sky-600"]:not([class*="bg-sky-600/"]),
-[class*="bg-sky-600"]:not([class*="bg-sky-600/"]) *,
-[class*="bg-blue-600"]:not([class*="bg-blue-600/"]),
-[class*="bg-blue-600"]:not([class*="bg-blue-600/"]) *,
-[class*="bg-indigo-600"]:not([class*="bg-indigo-600/"]),
-[class*="bg-indigo-600"]:not([class*="bg-indigo-600/"]) *,
-[class*="bg-rose-600"]:not([class*="bg-rose-600/"]),
-[class*="bg-rose-600"]:not([class*="bg-rose-600/"]) *,
-[class*="bg-emerald-600"]:not([class*="bg-emerald-600/"]),
-[class*="bg-emerald-600"]:not([class*="bg-emerald-600/"]) *,
-[class*="bg-amber-600"]:not([class*="bg-amber-600/"]),
-[class*="bg-amber-600"]:not([class*="bg-amber-600/"]) *,
-[class*="bg-purple-600"]:not([class*="bg-purple-600/"]),
-[class*="bg-purple-600"]:not([class*="bg-purple-600/"]) *,
-button[class*="bg-gradient-"],
-button[class*="bg-gradient-"] *,
-:root:not(.dark) button[class*="bg-slate-800"]:not([class*="bg-slate-800/"]),
-:root:not(.dark) button[class*="bg-slate-800"]:not([class*="bg-slate-800/"]) *,
-:root:not(.dark) button[class*="bg-slate-800/80"],
-:root:not(.dark) button[class*="bg-slate-800/80"] *,
-:root:not(.dark) [class*="bg-gradient-"],
-:root:not(.dark) [class*="bg-gradient-"] * {
-  color: #ffffff !important;
-}
-
-:root:not(.dark) button[class*="bg-sky-600"]:not([class*="bg-sky-600/"]) .text-sky-100,
-:root:not(.dark) button[class*="bg-sky-600"]:not([class*="bg-sky-600/"]) [class*="text-sky-100"] {
-  color: #e0f2fe !important;
 }
 
 /* Preserve dark-mode active pill highlight contrast regardless of card overrides */

@@ -49,6 +49,7 @@ import {
 } from '../services/supabaseClient';
 import { fetchInventoryItems, fetchInventorySales } from '../services/erpInventoryService';
 import { useCurrency } from '../context/CurrencyContext';
+import { useTheme } from '../context/ThemeContext';
 import { getStoredUser } from '../lib/auth';
 import {
   DateFilterState,
@@ -122,6 +123,7 @@ export const ProfitLossLedgerView: React.FC<ProfitLossLedgerViewProps> = ({
   staffPermissions,
 }) => {
   const { formatCurrency } = useCurrency();
+  const { isDark } = useTheme();
   const currentUser = propUser || getStoredUser();
   const perms = useMemo(
     () => staffPermissions || resolveStaffPermissions(currentUser, currentRole),
@@ -1079,21 +1081,21 @@ export const ProfitLossLedgerView: React.FC<ProfitLossLedgerViewProps> = ({
                     </linearGradient>
                   </defs>
                   <CartesianGrid
-                    stroke="#1e293b"
+                    stroke={isDark ? '#1e293b' : '#E2E8F0'}
                     strokeDasharray="3 3"
-                    opacity={0.5}
+                    opacity={isDark ? 0.5 : 0.95}
                     vertical={false}
                   />
                   <XAxis
                     dataKey="label"
-                    stroke="#64748b"
+                    stroke={isDark ? '#64748b' : '#475569'}
                     fontSize={11}
                     tickLine={false}
                     axisLine={false}
                     fontFamily="monospace"
                   />
                   <YAxis
-                    stroke="#64748b"
+                    stroke={isDark ? '#64748b' : '#475569'}
                     fontSize={11}
                     tickLine={false}
                     axisLine={false}
@@ -1106,7 +1108,7 @@ export const ProfitLossLedgerView: React.FC<ProfitLossLedgerViewProps> = ({
                   />
                   <Tooltip
                     content={<CustomBarTooltip />}
-                    cursor={{ fill: 'rgba(56, 189, 248, 0.06)' }}
+                    cursor={{ fill: isDark ? 'rgba(56, 189, 248, 0.06)' : 'rgba(37, 99, 235, 0.06)' }}
                   />
                   <Legend
                     verticalAlign="top"
