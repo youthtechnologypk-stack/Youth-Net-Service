@@ -1368,6 +1368,22 @@ class MultiTenantBaileysManager {
       accountRole: params.messageVars?.accountRole,
       packageName: params.messageVars?.packageName,
       monthlyFee: params.messageVars?.monthlyFee,
+      baseAmount:
+        params.messageVars?.baseAmount ??
+        (Number(
+          (resolvedSubscriber as any)?.commercial_rate ||
+            (resolvedSubscriber as any)?.monthly_fee ||
+            0
+        ) ||
+          undefined),
+      discountAmount:
+        params.messageVars?.discountAmount ??
+        (Number(
+          (resolvedSubscriber as any)?.discount_amount ??
+            (resolvedSubscriber as any)?.permissions?.monthly_discount ??
+            0
+        ) ||
+          0),
       amountDue: params.messageVars?.amountDue,
       amountPaid: params.messageVars?.amountPaid,
       totalAmount: params.messageVars?.totalAmount,
@@ -1639,11 +1655,12 @@ class MultiTenantBaileysManager {
 
     this.isSweepingPreExpiry = true;
     try {
-      const { runFiveDayPreExpiryAutoBilling } = await import('./expirySweepEngine');
-      const result = await runFiveDayPreExpiryAutoBilling({
+      const { runAutoBillingCycle } = await import('./expirySweepEngine');
+      const result = await runAutoBillingCycle({
         supabaseClient: supabase,
         allowedSubscriberUsernames,
-        daysBeforeExpiry: 5,
+        daysBeforeExpiry: 3,
+        trigger: 'scheduled',
       });
       return {
         scanned: result.scanned,
@@ -1662,10 +1679,10 @@ class MultiTenantBaileysManager {
 
   public startPreExpiryScheduler(supabase: SupabaseClient | null): void {
     if (this.preExpirySweepTimer) return;
-    // Run every 60 minutes to auto-generate & auto-deliver monthly DUE invoices 5 days before expiry
+    // Run every 6 hours to auto-generate & auto-deliver monthly DUE invoices 3 days before expiry
     this.preExpirySweepTimer = setInterval(() => {
       this.runDailyPreExpiryAutoReminders(supabase).catch(() => {});
-    }, 60 * 60 * 1000);
+    }, 6 * 60 * 60 * 1000);
   }
 }
 

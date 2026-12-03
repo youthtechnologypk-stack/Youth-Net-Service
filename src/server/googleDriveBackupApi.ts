@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import type { Express, Request, Response } from 'express';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { verifyJwtToken } from './authMiddleware.ts';
@@ -7,6 +8,7 @@ const DEFAULT_TENANT_ID = 'youth-net';
 const PKT_TIMEZONE = 'Asia/Karachi';
 const DAILY_BACKUP_HOUR_PKT = 3;
 const DAILY_BACKUP_MINUTE_PKT = 0;
+const MAX_HISTORY_PER_TENANT = 50;
 
 export interface DriveBackupCounts {
   portal_users: number;
@@ -18,6 +20,18 @@ export interface DriveBackupCounts {
   packages: number;
   profiles: number;
   tenants: number;
+}
+
+export interface DriveBackupLogEntry {
+  id: string;
+  tenant_id: string;
+  file_name: string;
+  file_url: string | null;
+  csv_url: string | null;
+  created_at: string;
+  trigger_type: 'manual' | 'scheduled';
+  record_counts: DriveBackupCounts | null;
+  total_records: number;
 }
 
 export interface DriveBackupRecord {
@@ -35,9 +49,33 @@ export interface DriveBackupRecord {
 }
 
 const backupStateByTenant = new Map<string, DriveBackupRecord>();
+const backupHistoryByTenant = new Map<string, DriveBackupLogEntry[]>();
 const activeBackupLocks = new Set<string>();
 let dailySchedulerHandle: ReturnType<typeof setInterval> | null = null;
 let lastScheduledPktDateKey: string | null = null;
+
+function computeTotalRecords(counts: DriveBackupCounts | null | undefined): number {
+  if (!counts || typeof counts !== 'object') return 0;
+  return (
+    Number(counts.portal_users || 0) +
+    Number(counts.invoices || 0) +
+    Number(counts.payments || 0) +
+    Number(counts.olts || 0) +
+    Number(counts.olt_onus || 0) +
+    Number(counts.packages || 0) +
+    Number(counts.profiles || 0) +
+    Number(counts.tenants || 0)
+  );
+}
+
+function recordInMemoryBackupHistory(entry: DriveBackupLogEntry): void {
+  const existing = backupHistoryByTenant.get(entry.tenant_id) || [];
+  const filtered = existing.filter(
+    (item) => item.id !== entry.id && !(item.file_name === entry.file_name && item.created_at === entry.created_at)
+  );
+  const next = [entry, ...filtered].slice(0, MAX_HISTORY_PER_TENANT);
+  backupHistoryByTenant.set(entry.tenant_id, next);
+}
 
 function getDefaultBackupRecord(tenantId: string): DriveBackupRecord {
   return {
@@ -378,10 +416,44 @@ function buildSubscribersCsv(
 
 async function persistBackupAuditToSupabase(
   sb: SupabaseClient | null,
-  record: DriveBackupRecord
+  record: DriveBackupRecord,
+  logEntry: DriveBackupLogEntry
 ): Promise<void> {
   if (!sb) return;
-  // Best-effort log into backup_history or activity_logs if table exists (never fails backup)
+  // 1. Primary persistence into backup_logs table (with graceful fallback if schema omits optional columns)
+  try {
+    const primaryInsert = await sb.from('backup_logs').insert([
+      {
+        id: logEntry.id,
+        tenant_id: logEntry.tenant_id,
+        file_name: logEntry.file_name,
+        file_url: logEntry.file_url,
+        csv_url: logEntry.csv_url,
+        created_at: logEntry.created_at,
+        trigger_type: logEntry.trigger_type,
+        record_counts: logEntry.record_counts,
+      },
+    ]);
+    if (primaryInsert.error) {
+      const msg = String(primaryInsert.error.message || '').toLowerCase();
+      if (msg.includes('column') && (msg.includes('csv_url') || msg.includes('tenant_id'))) {
+        await sb.from('backup_logs').insert([
+          {
+            id: logEntry.id,
+            file_name: logEntry.file_name,
+            file_url: logEntry.file_url,
+            created_at: logEntry.created_at,
+            trigger_type: logEntry.trigger_type,
+            record_counts: logEntry.record_counts,
+          },
+        ]);
+      }
+    }
+  } catch {
+    // backup_logs table may not exist yet; in-memory state + activity_logs fallback remain active
+  }
+
+  // 2. Secondary audit log in activity_logs if table exists (never fails backup)
   try {
     await sb.from('activity_logs').insert([
       {
@@ -390,9 +462,11 @@ async function persistBackupAuditToSupabase(
         entity_type: 'database_snapshot',
         actor_username: record.lastTrigger === 'scheduled' ? 'system-scheduler' : 'admin',
         details: JSON.stringify({
+          id: logEntry.id,
           status: record.status,
           fileName: record.fileName,
           fileUrl: record.fileUrl,
+          csvUrl: record.csvUrl,
           dateStr: record.dateStr,
           counts: record.counts,
           trigger: record.lastTrigger,
@@ -406,55 +480,159 @@ async function persistBackupAuditToSupabase(
   }
 }
 
+function normalizeBackupLogRow(row: Record<string, any>, fallbackTenantId: string): DriveBackupLogEntry {
+  const rawCounts =
+    row.record_counts && typeof row.record_counts === 'object'
+      ? (row.record_counts as DriveBackupCounts)
+      : row.counts && typeof row.counts === 'object'
+        ? (row.counts as DriveBackupCounts)
+        : null;
+  const triggerRaw = String(row.trigger_type || row.trigger || 'manual').toLowerCase();
+  const trigger_type: 'manual' | 'scheduled' = triggerRaw === 'scheduled' || triggerRaw === 'auto' ? 'scheduled' : 'manual';
+  return {
+    id: String(row.id || crypto.randomUUID()),
+    tenant_id: sanitizeSlug(String(row.tenant_id || fallbackTenantId)) || fallbackTenantId,
+    file_name: String(row.file_name || row.fileName || 'database-backup.json'),
+    file_url: validateSafeHttpsUrl(row.file_url || row.fileUrl),
+    csv_url: validateSafeHttpsUrl(row.csv_url || row.csvUrl),
+    created_at: String(row.created_at || row.backedUpAt || new Date().toISOString()),
+    trigger_type,
+    record_counts: rawCounts,
+    total_records: computeTotalRecords(rawCounts),
+  };
+}
+
+async function fetchBackupHistoryFromSupabase(
+  sb: SupabaseClient | null,
+  tenantId: string,
+  limit = 25
+): Promise<DriveBackupLogEntry[]> {
+  const safeLimit = Math.min(Math.max(Number(limit) || 25, 1), 100);
+  const collected: DriveBackupLogEntry[] = [];
+
+  if (sb) {
+    let loadedFromBackupLogs = false;
+    try {
+      let queryRes = await sb
+        .from('backup_logs')
+        .select('*')
+        .eq('tenant_id', tenantId)
+        .order('created_at', { ascending: false })
+        .limit(safeLimit);
+
+      if (queryRes.error) {
+        const msg = String(queryRes.error.message || '').toLowerCase();
+        const code = String(queryRes.error.code || '');
+        if ((code === '42703' || msg.includes('tenant_id')) && tenantId === DEFAULT_TENANT_ID) {
+          queryRes = await sb
+            .from('backup_logs')
+            .select('*')
+            .order('created_at', { ascending: false })
+            .limit(safeLimit);
+        }
+      }
+
+      if (!queryRes.error && Array.isArray(queryRes.data)) {
+        loadedFromBackupLogs = true;
+        for (const row of queryRes.data as Record<string, any>[]) {
+          collected.push(normalizeBackupLogRow(row, tenantId));
+        }
+      }
+    } catch {
+      // Fallback below
+    }
+
+    if (!loadedFromBackupLogs || collected.length === 0) {
+      try {
+        const { data, error } = await sb
+          .from('activity_logs')
+          .select('id, details, created_at')
+          .eq('tenant_id', tenantId)
+          .eq('action', 'GOOGLE_DRIVE_BACKUP')
+          .order('created_at', { ascending: false })
+          .limit(safeLimit);
+
+        if (!error && Array.isArray(data)) {
+          for (const row of data as Record<string, any>[]) {
+            let parsed: Record<string, any> = {};
+            if (typeof row.details === 'string') {
+              try {
+                parsed = JSON.parse(row.details);
+              } catch {
+                parsed = {};
+              }
+            } else if (row.details && typeof row.details === 'object') {
+              parsed = row.details;
+            }
+            collected.push(
+              normalizeBackupLogRow(
+                {
+                  id: parsed.id || row.id,
+                  tenant_id: tenantId,
+                  file_name: parsed.fileName,
+                  file_url: parsed.fileUrl,
+                  csv_url: parsed.csvUrl,
+                  created_at: parsed.backedUpAt || row.created_at,
+                  trigger_type: parsed.trigger,
+                  record_counts: parsed.counts,
+                },
+                tenantId
+              )
+            );
+          }
+        }
+      } catch {
+        // Ignore if activity_logs does not exist
+      }
+    }
+  }
+
+  // Merge with in-memory history and deduplicate
+  const memEntries = backupHistoryByTenant.get(tenantId) || [];
+  const mergedMap = new Map<string, DriveBackupLogEntry>();
+  for (const item of [...memEntries, ...collected]) {
+    const dedupeKey = item.id || `${item.file_name}|${item.created_at}`;
+    if (!mergedMap.has(dedupeKey)) {
+      mergedMap.set(dedupeKey, item);
+    }
+  }
+
+  const merged = Array.from(mergedMap.values())
+    .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime())
+    .slice(0, safeLimit);
+
+  if (merged.length > 0) {
+    backupHistoryByTenant.set(tenantId, merged.slice(0, MAX_HISTORY_PER_TENANT));
+    const current = getTenantBackupRecord(tenantId);
+    if (!current.lastBackupAt) {
+      const latest = merged[0];
+      backupStateByTenant.set(tenantId, {
+        tenantId,
+        status: 'success',
+        lastBackupAt: latest.created_at,
+        lastAttemptAt: latest.created_at,
+        lastTrigger: latest.trigger_type,
+        fileName: latest.file_name,
+        fileUrl: latest.file_url,
+        csvUrl: latest.csv_url,
+        dateStr: latest.created_at.slice(0, 10),
+        counts: latest.record_counts,
+        error: null,
+      });
+    }
+  }
+
+  return merged;
+}
+
 async function hydrateLastBackupFromSupabase(
   sb: SupabaseClient | null,
   tenantId: string
 ): Promise<DriveBackupRecord> {
   const current = getTenantBackupRecord(tenantId);
   if (current.lastBackupAt || !sb) return current;
-
-  try {
-    const { data, error } = await sb
-      .from('activity_logs')
-      .select('details, created_at')
-      .eq('tenant_id', tenantId)
-      .eq('action', 'GOOGLE_DRIVE_BACKUP')
-      .order('created_at', { ascending: false })
-      .limit(1);
-
-    if (!error && Array.isArray(data) && data.length > 0) {
-      const row = data[0] as any;
-      let parsed: Record<string, any> = {};
-      if (typeof row.details === 'string') {
-        try {
-          parsed = JSON.parse(row.details);
-        } catch {
-          parsed = {};
-        }
-      } else if (row.details && typeof row.details === 'object') {
-        parsed = row.details;
-      }
-      const hydrated: DriveBackupRecord = {
-        tenantId,
-        status: parsed.status === 'error' ? 'error' : 'success',
-        lastBackupAt: parsed.backedUpAt || row.created_at || null,
-        lastAttemptAt: parsed.backedUpAt || row.created_at || null,
-        lastTrigger: parsed.trigger === 'scheduled' ? 'scheduled' : 'manual',
-        fileName: typeof parsed.fileName === 'string' ? parsed.fileName : null,
-        fileUrl: validateSafeHttpsUrl(parsed.fileUrl),
-        csvUrl: validateSafeHttpsUrl(parsed.csvUrl),
-        dateStr: typeof parsed.dateStr === 'string' ? parsed.dateStr : null,
-        counts: parsed.counts && typeof parsed.counts === 'object' ? parsed.counts : null,
-        error: null,
-      };
-      backupStateByTenant.set(tenantId, hydrated);
-      return hydrated;
-    }
-  } catch {
-    // ignore if activity_logs does not exist
-  }
-
-  return current;
+  await fetchBackupHistoryFromSupabase(sb, tenantId, 10);
+  return getTenantBackupRecord(tenantId);
 }
 
 export async function runGoogleDriveBackup(
@@ -473,6 +651,7 @@ export async function runGoogleDriveBackup(
   backedUpAt: string | null;
   trigger: 'manual' | 'scheduled';
   counts: DriveBackupCounts | null;
+  backupLog?: DriveBackupLogEntry | null;
   error?: string;
 }> {
   const tenantId = sanitizeSlug(tenantIdInput) || DEFAULT_TENANT_ID;
@@ -693,13 +872,14 @@ export async function runGoogleDriveBackup(
       null;
 
     const completedAt = new Date().toISOString();
+    const resolvedFileName = String(parsedBody.fileName || fileName);
     const nextRecord: DriveBackupRecord = {
       tenantId,
       status: 'success',
       lastBackupAt: completedAt,
       lastAttemptAt: completedAt,
       lastTrigger: trigger,
-      fileName: String(parsedBody.fileName || fileName),
+      fileName: resolvedFileName,
       fileUrl,
       csvUrl,
       dateStr,
@@ -707,8 +887,21 @@ export async function runGoogleDriveBackup(
       error: null,
     };
 
+    const logEntry: DriveBackupLogEntry = {
+      id: crypto.randomUUID(),
+      tenant_id: tenantId,
+      file_name: resolvedFileName,
+      file_url: fileUrl,
+      csv_url: csvUrl,
+      created_at: completedAt,
+      trigger_type: trigger,
+      record_counts: counts,
+      total_records: computeTotalRecords(counts),
+    };
+
     backupStateByTenant.set(tenantId, nextRecord);
-    await persistBackupAuditToSupabase(sb, nextRecord);
+    recordInMemoryBackupHistory(logEntry);
+    await persistBackupAuditToSupabase(sb, nextRecord, logEntry);
 
     return {
       ok: true,
@@ -716,12 +909,13 @@ export async function runGoogleDriveBackup(
       statusCode: 200,
       tenantId,
       dateStr,
-      fileName: nextRecord.fileName || fileName,
+      fileName: resolvedFileName,
       fileUrl: nextRecord.fileUrl,
       csvUrl: nextRecord.csvUrl,
       backedUpAt: completedAt,
       trigger,
       counts,
+      backupLog: logEntry,
     };
   } catch (err: any) {
     const errMsg =
@@ -820,6 +1014,40 @@ export function registerGoogleDriveBackupApi(app: Express, sb: SupabaseClient | 
   app.get('/api/backup/google-drive/status', handleGetStatus);
   app.get('/api/backup/status', handleGetStatus);
 
+  const handleGetHistory = async (req: Request, res: Response) => {
+    const caller = resolveBackupCaller(req);
+    if (!caller.authenticated) {
+      return res.status(401).json({
+        ok: false,
+        error: 'Authentication required to view Google Drive backup history.',
+      });
+    }
+    if (!caller.authorized) {
+      return res.status(403).json({
+        ok: false,
+        error: 'Only ISP administrators and managers can view Google Drive backup history.',
+      });
+    }
+
+    const limitParam = Number(req.query?.limit || 25);
+    const history = await fetchBackupHistoryFromSupabase(sb, caller.tenantId, limitParam);
+    const webhookConfigured = Boolean(String(process.env.GDRIVE_BACKUP_WEBHOOK_URL || '').trim());
+
+    return res.json({
+      ok: true,
+      success: true,
+      tenantId: caller.tenantId,
+      configured: webhookConfigured,
+      schedule: 'Daily at 03:00 AM PKT (Asia/Karachi)',
+      history,
+      backups: history,
+      latest: history[0] || null,
+    });
+  };
+
+  app.get('/api/backup/history', handleGetHistory);
+  app.get('/api/backup/google-drive/history', handleGetHistory);
+
   app.post('/api/backup/google-drive', async (req: Request, res: Response) => {
     const caller = resolveBackupCaller(req);
     if (!caller.authenticated) {
@@ -849,6 +1077,7 @@ export function registerGoogleDriveBackupApi(app: Express, sb: SupabaseClient | 
       backedUpAt: result.backedUpAt,
       trigger: result.trigger,
       counts: result.counts,
+      backupLog: result.backupLog || null,
       error: result.error,
     });
   });

@@ -39,6 +39,7 @@ import {
   SupabasePaymentTransaction,
   SupabasePaymentAccount,
   SupabaseWhatsappBillingConfig,
+  resolveSubscriberDiscountAmount,
 } from '../services/supabaseClient';
 import { useISP } from '../context/ISPContext';
 import { useCurrency } from '../context/CurrencyContext';
@@ -64,7 +65,9 @@ import {
   safeUpdateInvoiceInSupabase,
   syncSubscriberPackageAndRestoreIfPaid,
   generateNextMonthBillOnShift,
-  runFiveDayPreExpiryAutoBillingClient,
+  runAutoBillingCycleClient,
+  fetchAutoBillingCronStatus,
+  type AutoBillingCronStatus,
 } from '../lib/billingAndNetwork';
 import {
   buildLiveMikrotikPlanOptions,
@@ -167,6 +170,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
   const [sortDirection, setSortDirection] = useState<SortDirection>('asc');
   const [isAddFieldAgentModalOpen, setIsAddFieldAgentModalOpen] = useState<boolean>(false);
   const [isRunningCron, setIsRunningCron] = useState<boolean>(false);
+  const [autoBillingStatus, setAutoBillingStatus] = useState<AutoBillingCronStatus | null>(null);
   const [paymentAccounts, setPaymentAccounts] = useState<SupabasePaymentAccount[]>([]);
   const [whatsappConfig, setWhatsappConfig] = useState<SupabaseWhatsappBillingConfig>(() =>
     getDefaultWhatsappConfig()
@@ -353,25 +357,30 @@ export const BillingView: React.FC<BillingViewProps> = ({
     setIsRunningCron(true);
     try {
       const userTier = String(currentUser?.tier_level || currentUser?.role || '').toUpperCase();
-      const summary = await runFiveDayPreExpiryAutoBillingClient({
-        daysBeforeExpiry: 5,
+      const summary = await runAutoBillingCycleClient({
+        daysBeforeExpiry: 3,
         dealerId: userTier === 'DEALER' ? String(currentUser?.id || '') : undefined,
         subDealerId: userTier === 'SUB_DEALER' ? String(currentUser?.id || '') : undefined,
       });
       setActionNotice(
         summary.invoicesGenerated > 0
-          ? `5-Day Pre-Expiry Auto-Billing: Generated ${summary.invoicesGenerated} DUE invoice${
+          ? `3-Day Pre-Expiry Auto-Billing: Generated ${summary.invoicesGenerated} DUE invoice${
               summary.invoicesGenerated === 1 ? '' : 's'
             } (${formatCurrency(summary.totalBilled)}) • WhatsApp Delivered: ${summary.whatsappSent} • Skipped: ${summary.skippedExisting}${
               summary.failed > 0 ? ` • Failed: ${summary.failed}` : ''
             }.`
-          : `5-Day Pre-Expiry Auto-Billing: Scanned ${summary.scanned} active subscriber${
+          : `3-Day Pre-Expiry Auto-Billing: Scanned ${summary.scanned} active subscriber${
               summary.scanned === 1 ? '' : 's'
             } — 0 new invoices needed (${summary.skippedExisting} already billed).`
       );
-      await fetchInvoices();
+      await Promise.all([
+        fetchInvoices(),
+        fetchAutoBillingCronStatus().then((st) => {
+          if (st) setAutoBillingStatus(st);
+        }),
+      ]);
     } catch (err: any) {
-      setActionNotice(`5-Day Pre-Expiry Auto-Billing notice: ${err?.message || 'Unable to run auto-billing'}`);
+      setActionNotice(`3-Day Pre-Expiry Auto-Billing notice: ${err?.message || 'Unable to run auto-billing'}`);
     } finally {
       setIsRunningCron(false);
     }
@@ -379,6 +388,11 @@ export const BillingView: React.FC<BillingViewProps> = ({
 
   useEffect(() => {
     fetchInvoices();
+    fetchAutoBillingCronStatus()
+      .then((st) => {
+        if (st) setAutoBillingStatus(st);
+      })
+      .catch(() => {});
 
     // Auto-run Creation-Date Anniversary Billing check cleanly on load
     runAnniversaryInvoicingCron(supabase)
@@ -1581,6 +1595,8 @@ export const BillingView: React.FC<BillingViewProps> = ({
         expiryDate: item.expiryDate,
         invoiceNo: item.invoiceNo,
         amountDue: item.amountDue,
+        baseAmount: item.baseAmount,
+        discountAmount: item.discountAmount,
         paymentAccounts: activePaymentAccounts,
       },
     });
@@ -1614,6 +1630,8 @@ export const BillingView: React.FC<BillingViewProps> = ({
       expiryDate: item.expiryDate,
       invoiceNo: item.invoiceNo,
       amountDue: item.amountDue,
+      baseAmount: item.baseAmount,
+      discountAmount: item.discountAmount,
       activePaymentAccounts,
       supportWhatsapp,
     });
@@ -1637,7 +1655,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
         try {
           const { data: freshSub } = await supabase
             .from('portal_users')
-            .select('id, username, full_name, phone, package_speed, dealer_id, sub_dealer_id')
+            .select('*')
             .ilike('username', inv.subscriber_username)
             .maybeSingle();
           if (freshSub) {
@@ -1664,6 +1682,28 @@ export const BillingView: React.FC<BillingViewProps> = ({
       const totalAmount = Number(inv.amount) || 0;
       const paidAmount = Number(inv.paid_amount) || 0;
       const balanceDue = Math.max(0, totalAmount - paidAmount);
+      const invDiscountRaw = Math.max(0, Number((inv as any).discount_amount) || 0);
+      const subProfileDiscount = resolvedClient
+        ? resolveSubscriberDiscountAmount(resolvedClient as any)
+        : 0;
+      const subProfileBase =
+        Number((resolvedClient as any)?.commercial_rate) > 0
+          ? Number((resolvedClient as any).commercial_rate)
+          : Number(resolvedClient?.monthly_fee) || 0;
+      const resolvedDiscount =
+        invDiscountRaw > 0
+          ? invDiscountRaw
+          : subProfileDiscount > 0 &&
+              subProfileBase > 0 &&
+              Math.round(totalAmount) === Math.max(0, Math.round(subProfileBase - subProfileDiscount))
+            ? subProfileDiscount
+            : 0;
+      const resolvedBaseAmount =
+        Number((inv as any).base_amount) > 0
+          ? Number((inv as any).base_amount)
+          : resolvedDiscount > 0
+            ? totalAmount + resolvedDiscount
+            : totalAmount;
       const isPaid = balanceDue <= 0 || (inv.status || '').toUpperCase() === 'PAID';
       const displayName = resolvedClient?.full_name || inv.subscriber_username;
       const formattedPhone = formatWhatsAppDisplayPhone(resolvedPhone);
@@ -1700,6 +1740,8 @@ export const BillingView: React.FC<BillingViewProps> = ({
           amountPaid: isPaid ? (paidAmount > 0 ? paidAmount : totalAmount) : paidAmount,
           amountDue: isPaid ? 0 : balanceDue,
           totalAmount,
+          baseAmount: resolvedBaseAmount,
+          discountAmount: resolvedDiscount,
           remainingBalance: balanceDue,
           dueDate: inv.due_date,
           expiryDate: inv.due_date,
@@ -1749,6 +1791,22 @@ export const BillingView: React.FC<BillingViewProps> = ({
               <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span>
               Live PostgreSQL
             </span>
+            <span
+              className="px-2.5 py-0.5 rounded text-[11px] font-semibold bg-[#EEF2FF] text-[#3730A3] border border-[#C7D2FE] dark:bg-cyan-950/70 dark:text-cyan-300 dark:border-cyan-800/80 flex items-center gap-1.5 shrink-0"
+              title={
+                autoBillingStatus?.lastRunAt
+                  ? `Last auto-billing run: ${new Date(autoBillingStatus.lastRunAt).toLocaleString()} (${autoBillingStatus.lastTrigger || 'scheduled'}) • Scanned ${autoBillingStatus.lastScanned}`
+                  : 'Automatic 3-day pre-expiry scheduler runs on startup and every 6 hours (Asia/Karachi)'
+              }
+            >
+              <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
+              <span>
+                Auto-Billing Cron: Active ({autoBillingStatus?.daysBeforeExpiry ?? 3} Days Before Expiry)
+                {autoBillingStatus?.lastRunAt
+                  ? ` · Last run: ${autoBillingStatus.lastInvoicesGenerated} generated`
+                  : ''}
+              </span>
+            </span>
           </div>
           <p className="text-slate-400 text-sm mt-1">
             Realtime invoice lifecycle, automated collections reconciliation, and field agent cash settlement.
@@ -1771,10 +1829,10 @@ export const BillingView: React.FC<BillingViewProps> = ({
             onClick={handleRunAnniversaryCron}
             disabled={isRunningCron}
             className="px-3.5 py-2.5 rounded-xl border border-cyan-700/60 bg-cyan-950/50 hover:bg-cyan-900/60 text-cyan-300 font-semibold text-xs flex items-center gap-2 transition cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-50"
-            title="Scan active subscribers expiring within 5 days, generate DUE invoices, and auto-deliver via Baileys WhatsApp"
+            title="Scan active subscribers expiring within 3 days, generate discounted DUE invoices, and auto-deliver via Baileys WhatsApp"
           >
             <RefreshCw className={`w-4 h-4 text-cyan-400 shrink-0 ${isRunningCron ? 'animate-spin' : ''}`} />
-            <span>{isRunningCron ? 'Running Auto-Billing...' : 'Run 5-Day Pre-Expiry Auto-Billing'}</span>
+            <span>{isRunningCron ? 'Running Auto-Billing...' : 'Run 3-Day Pre-Expiry Auto-Billing'}</span>
           </button>
 
           <button
@@ -1994,6 +2052,12 @@ export const BillingView: React.FC<BillingViewProps> = ({
                     <div className="font-bold text-amber-400">
                       {formatCurrency(item.amountDue, 0)}
                     </div>
+                    {item.discountAmount > 0 && (
+                      <div className="text-[10px] text-emerald-400/90">
+                        Base: Rs. {Math.round(item.baseAmount).toLocaleString()} • Disc: -Rs.{' '}
+                        {Math.round(item.discountAmount).toLocaleString()}
+                      </div>
+                    )}
                     <div
                       className={`text-[11px] font-semibold ${
                         item.daysRemaining === 0 ? 'text-rose-400' : 'text-amber-300'
@@ -2233,6 +2297,26 @@ export const BillingView: React.FC<BillingViewProps> = ({
             const isSelectable = balanceDue > 0 && !isPaid;
             const isChecked = Boolean(isSelectable && selectedInvoiceIds[inv.id]);
             const clientMatch = clientByUsername[(inv.subscriber_username || '').trim().toLowerCase()] || null;
+            const explicitInvDiscount = Math.max(0, Number((inv as any).discount_amount) || 0);
+            const subProfileDiscount = clientMatch ? resolveSubscriberDiscountAmount(clientMatch) : 0;
+            const subProfileBase =
+              Number((clientMatch as any)?.commercial_rate) > 0
+                ? Number((clientMatch as any).commercial_rate)
+                : Number(clientMatch?.monthly_fee) || 0;
+            const rowDiscount =
+              explicitInvDiscount > 0
+                ? explicitInvDiscount
+                : subProfileDiscount > 0 &&
+                    subProfileBase > 0 &&
+                    Math.round(totalAmount) === Math.max(0, Math.round(subProfileBase - subProfileDiscount))
+                  ? subProfileDiscount
+                  : 0;
+            const rowBase =
+              Number((inv as any).base_amount) > 0
+                ? Number((inv as any).base_amount)
+                : rowDiscount > 0
+                  ? totalAmount + rowDiscount
+                  : totalAmount;
             const hasGrace = !isPaid && hasSubscriberActiveGrace(clientMatch);
             const graceIso = hasGrace ? getSubscriberGraceUntilIso(clientMatch) : null;
             const isShifted = !isPaid && isSubscriberShiftedNextMonth(clientMatch, inv);
@@ -2311,6 +2395,12 @@ export const BillingView: React.FC<BillingViewProps> = ({
                     <span className="font-mono font-bold text-white text-sm">
                       {formatCurrency(totalAmount)}
                     </span>
+                    {rowDiscount > 0 && (
+                      <span className="block text-[10px] font-mono text-emerald-400/90 mt-0.5">
+                        Base: Rs. {Math.round(rowBase).toLocaleString()} • Disc: -Rs.{' '}
+                        {Math.round(rowDiscount).toLocaleString()}
+                      </span>
+                    )}
                   </div>
                   <div className="min-w-0 text-right">
                     <span className="text-[11px] text-slate-400 block">Paid</span>
@@ -2627,6 +2717,26 @@ export const BillingView: React.FC<BillingViewProps> = ({
                   const isSelectable = balanceDue > 0 && displayStatus !== 'PAID';
                   const isChecked = Boolean(isSelectable && selectedInvoiceIds[inv.id]);
                   const clientMatch = clientByUsername[(inv.subscriber_username || '').trim().toLowerCase()] || null;
+                  const explicitInvDiscount = Math.max(0, Number((inv as any).discount_amount) || 0);
+                  const subProfileDiscount = clientMatch ? resolveSubscriberDiscountAmount(clientMatch) : 0;
+                  const subProfileBase =
+                    Number((clientMatch as any)?.commercial_rate) > 0
+                      ? Number((clientMatch as any).commercial_rate)
+                      : Number(clientMatch?.monthly_fee) || 0;
+                  const rowDiscount =
+                    explicitInvDiscount > 0
+                      ? explicitInvDiscount
+                      : subProfileDiscount > 0 &&
+                          subProfileBase > 0 &&
+                          Math.round(totalAmount) === Math.max(0, Math.round(subProfileBase - subProfileDiscount))
+                        ? subProfileDiscount
+                        : 0;
+                  const rowBase =
+                    Number((inv as any).base_amount) > 0
+                      ? Number((inv as any).base_amount)
+                      : rowDiscount > 0
+                        ? totalAmount + rowDiscount
+                        : totalAmount;
                   const isPaidRow = displayStatus === 'PAID' || balanceDue <= 0;
                   const hasGrace = !isPaidRow && hasSubscriberActiveGrace(clientMatch);
                   const graceIso = hasGrace ? getSubscriberGraceUntilIso(clientMatch) : null;
@@ -2704,6 +2814,12 @@ export const BillingView: React.FC<BillingViewProps> = ({
                         <div className="font-mono font-bold text-white text-xs">
                           {formatCurrency(totalAmount)}
                         </div>
+                        {rowDiscount > 0 && (
+                          <div className="text-[10px] text-emerald-400/90 font-mono mt-0.5">
+                            Base: Rs. {Math.round(rowBase).toLocaleString()} • Disc: -Rs.{' '}
+                            {Math.round(rowDiscount).toLocaleString()}
+                          </div>
+                        )}
                         <div className="text-[10px] text-slate-400 font-mono mt-0.5">
                           {isPaidRow ? (
                             <span className="text-emerald-400/90">Settled</span>

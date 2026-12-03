@@ -113,6 +113,7 @@ export const CreateAccountModal: React.FC<CreateAccountModalProps> = ({
       tariffMap: { ...getCachedPackageTariffs(), ...(profilePriceMap || {}) },
     }).pricePkr
   );
+  const [discountAmount, setDiscountAmount] = useState<number>(0);
 
   // Agent & Area specific fields
   const [networkAreas, setNetworkAreas] = useState<NetworkAreaNode[]>([]);
@@ -174,6 +175,7 @@ export const CreateAccountModal: React.FC<CreateAccountModalProps> = ({
 
     setPassword(generateRandomPassword());
     setErrorMessage(null);
+    setDiscountAmount(0);
 
     if (propSubscribers && propSubscribers.length > 0) {
       setLiveSubscribers(propSubscribers);
@@ -522,6 +524,13 @@ export const CreateAccountModal: React.FC<CreateAccountModalProps> = ({
       const creatorSubDealerId =
         creatorTier === 'SUB_DEALER' ? String(creator?.id || '') : null;
 
+      const safeDiscountAmount = Math.max(0, Number(discountAmount) || 0);
+      const effectiveNetBilling = Math.max(0, resolvedMonthlyFee - safeDiscountAmount);
+      const clientPermsWithDiscount =
+        role === 'CLIENT'
+          ? { ...effectivePerms, monthly_discount: safeDiscountAmount }
+          : effectivePerms;
+
       const newUserPayload: Record<string, any> = {
         username: cleanUsername,
         password: plainPass,
@@ -533,7 +542,7 @@ export const CreateAccountModal: React.FC<CreateAccountModalProps> = ({
         cash_in_hand: 0,
         can_access_gis_map: effectivePerms.gis_map !== 'none',
         gis_map_permission: effectivePerms.gis_map,
-        permissions: effectivePerms,
+        permissions: clientPermsWithDiscount,
         ...(role === 'CLIENT'
           ? {
               account_status: 'EXPIRED',
@@ -542,7 +551,8 @@ export const CreateAccountModal: React.FC<CreateAccountModalProps> = ({
               expiry_date: nowIso,
               next_billing_date: todayYmd,
               monthly_fee: resolvedMonthlyFee,
-              net_balance: resolvedMonthlyFee,
+              discount_amount: safeDiscountAmount,
+              net_balance: effectiveNetBilling,
               mikrotik_synced: mikrotikSynced,
               ...(chosenPaidPkg
                 ? {
@@ -922,7 +932,7 @@ export const CreateAccountModal: React.FC<CreateAccountModalProps> = ({
 
                 {/* Package Plan (Live MikroTik Profile) & Auto-Fetched Monthly Fee */}
                 <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 pt-2 border-t border-slate-800/80">
-                  <div className="sm:col-span-8">
+                  <div className="sm:col-span-6">
                     <label className="text-slate-300 font-medium block mb-1 text-xs">
                       Package Plan (MikroTik PPPoE Profile) *
                     </label>
@@ -946,22 +956,66 @@ export const CreateAccountModal: React.FC<CreateAccountModalProps> = ({
                     </span>
                   </div>
 
-                  <div className="sm:col-span-4">
+                  <div className="sm:col-span-3">
                     <label className="text-slate-300 font-medium block mb-1 text-xs">
-                      Monthly Fee (Rs.) *
+                      Package Rate (Rs.) *
                     </label>
                     <input
                       type="number"
                       min="1"
                       required
                       value={monthlyFee}
-                      onChange={(e) => setMonthlyFee(Number(e.target.value) || 0)}
+                      onChange={(e) => setMonthlyFee(Math.max(0, Number(e.target.value) || 0))}
                       className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-emerald-300 font-mono font-bold tabular-nums text-xs focus:outline-none focus:border-cyan-500"
                     />
                     <span className="text-[10px] text-emerald-400/80 font-mono block mt-1">
-                      Auto-fetched from Package Tariffs (editable)
+                      Auto-fetched (editable)
                     </span>
                   </div>
+
+                  <div className="sm:col-span-3">
+                    <label className="text-slate-300 font-medium block mb-1 text-xs">
+                      Monthly Discount (Rs.)
+                    </label>
+                    <input
+                      type="number"
+                      min="0"
+                      step="1"
+                      value={discountAmount}
+                      onChange={(e) => setDiscountAmount(Math.max(0, Number(e.target.value) || 0))}
+                      placeholder="0"
+                      className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-amber-300 font-mono font-bold tabular-nums text-xs focus:outline-none focus:border-amber-500"
+                    />
+                    <span className="text-[10px] text-slate-400 font-mono block mt-1">
+                      Optional recurring discount
+                    </span>
+                  </div>
+                </div>
+
+                {/* Live Net Billing Preview */}
+                <div className="px-3 py-2 rounded-xl bg-slate-900/90 border border-slate-800 flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono tabular-nums">
+                  <span className="text-slate-300">
+                    Package Rate:{' '}
+                    <strong className="text-white">
+                      Rs. {Math.max(0, Number(monthlyFee) || 0).toLocaleString()}
+                    </strong>
+                  </span>
+                  <span className="text-slate-600">|</span>
+                  <span className="text-amber-300">
+                    Discount:{' '}
+                    <strong>Rs. {Math.max(0, Number(discountAmount) || 0).toLocaleString()}</strong>
+                  </span>
+                  <span className="text-slate-600">|</span>
+                  <span className="text-emerald-300 font-bold">
+                    Final Net Billing:{' '}
+                    <strong>
+                      Rs.{' '}
+                      {Math.max(
+                        0,
+                        (Number(monthlyFee) || 0) - Math.max(0, Number(discountAmount) || 0)
+                      ).toLocaleString()}
+                    </strong>
+                  </span>
                 </div>
 
                 <AreaNodeSelector

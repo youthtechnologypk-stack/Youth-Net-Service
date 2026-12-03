@@ -34,11 +34,14 @@ import {
   X,
 } from 'lucide-react';
 import {
+  apiGetGoogleDriveBackupHistory,
   apiGetGoogleDriveBackupStatus,
   apiTriggerGoogleDriveBackup,
+  DriveBackupLogEntry,
   DriveBackupRecord,
   isSafeExternalHttpsUrl,
 } from '../lib/googleDriveBackupClient';
+import { GoogleDriveBackupVault } from './GoogleDriveBackupVault';
 import { supabase, SupabaseInvoice } from '../services/supabaseClient';
 import { useISP } from '../context/ISPContext';
 import { isExpiryOrBlockedProfile } from '../lib/mikrotikProfileSync';
@@ -168,8 +171,12 @@ export const UsersTable: React.FC<UsersTableProps> = ({
   const [gisSchemaNotice, setGisSchemaNotice] = useState<string | null>(null);
   const [copiedGisSql, setCopiedGisSql] = useState(false);
 
-  // Google Drive Database Backup State
+  // Google Drive Database Backup State & History Vault
   const [driveBackupRecord, setDriveBackupRecord] = useState<DriveBackupRecord | null>(null);
+  const [driveBackupHistory, setDriveBackupHistory] = useState<DriveBackupLogEntry[]>([]);
+  const [isLoadingDriveHistory, setIsLoadingDriveHistory] = useState(false);
+  const [driveBackupConfigured, setDriveBackupConfigured] = useState(false);
+  const [driveBackupSchedule, setDriveBackupSchedule] = useState('Daily at 03:00 AM PKT (Asia/Karachi)');
   const [isBackingUpDrive, setIsBackingUpDrive] = useState(false);
   const [driveToast, setDriveToast] = useState<{
     type: 'success' | 'error';
@@ -180,13 +187,47 @@ export const UsersTable: React.FC<UsersTableProps> = ({
   } | null>(null);
 
   const loadDriveBackupStatus = useCallback(async () => {
+    setIsLoadingDriveHistory(true);
     try {
-      const res = await apiGetGoogleDriveBackupStatus();
-      if (res.ok && res.backup) {
-        setDriveBackupRecord(res.backup);
+      const [statusRes, historyRes] = await Promise.all([
+        apiGetGoogleDriveBackupStatus(),
+        apiGetGoogleDriveBackupHistory(25),
+      ]);
+      if (statusRes.ok) {
+        if (statusRes.backup) setDriveBackupRecord(statusRes.backup);
+        if (typeof statusRes.configured === 'boolean') setDriveBackupConfigured(statusRes.configured);
+        if (statusRes.schedule) setDriveBackupSchedule(statusRes.schedule);
+      }
+      if (historyRes.ok) {
+        const list = Array.isArray(historyRes.history)
+          ? historyRes.history
+          : Array.isArray(historyRes.backups)
+            ? historyRes.backups
+            : [];
+        setDriveBackupHistory(list);
+        if (typeof historyRes.configured === 'boolean') setDriveBackupConfigured(historyRes.configured);
+        if (historyRes.schedule) setDriveBackupSchedule(historyRes.schedule);
+        if (!statusRes.backup?.lastBackupAt && list.length > 0) {
+          const latest = list[0];
+          setDriveBackupRecord({
+            tenantId: latest.tenant_id || 'youth-net',
+            status: 'success',
+            lastBackupAt: latest.created_at,
+            lastAttemptAt: latest.created_at,
+            lastTrigger: latest.trigger_type,
+            fileName: latest.file_name,
+            fileUrl: latest.file_url,
+            csvUrl: latest.csv_url || null,
+            dateStr: latest.created_at.slice(0, 10),
+            counts: latest.record_counts,
+            error: null,
+          });
+        }
       }
     } catch {
-      // Non-blocking status check
+      // Non-blocking status/history check
+    } finally {
+      setIsLoadingDriveHistory(false);
     }
   }, []);
 
@@ -198,6 +239,7 @@ export const UsersTable: React.FC<UsersTableProps> = ({
       const res = await apiTriggerGoogleDriveBackup();
       if (res.ok) {
         const backedUpAt = res.backedUpAt || new Date().toISOString();
+        setDriveBackupConfigured(true);
         setDriveBackupRecord((prev) => ({
           tenantId: res.tenantId || prev?.tenantId || 'youth-net',
           status: 'success',
@@ -211,6 +253,20 @@ export const UsersTable: React.FC<UsersTableProps> = ({
           counts: res.counts || null,
           error: null,
         }));
+        const newLogEntry: DriveBackupLogEntry = res.backupLog || {
+          id: `manual-${Date.now()}`,
+          tenant_id: res.tenantId || 'youth-net',
+          file_name: res.fileName || 'database-backup.json',
+          file_url: res.fileUrl || null,
+          csv_url: res.csvUrl || null,
+          created_at: backedUpAt,
+          trigger_type: 'manual',
+          record_counts: res.counts || null,
+        };
+        setDriveBackupHistory((prev) => [
+          newLogEntry,
+          ...prev.filter((item) => item.id !== newLogEntry.id),
+        ]);
         const subCount = res.counts?.subscribers ?? 0;
         const invCount = res.counts?.invoices ?? 0;
         setDriveToast({
@@ -220,6 +276,7 @@ export const UsersTable: React.FC<UsersTableProps> = ({
           fileUrl: res.fileUrl || null,
           csvUrl: res.csvUrl || null,
         });
+        void loadDriveBackupStatus();
       } else {
         setDriveToast({
           type: 'error',
@@ -236,18 +293,18 @@ export const UsersTable: React.FC<UsersTableProps> = ({
     } finally {
       setIsBackingUpDrive(false);
     }
-  }, [isBackingUpDrive]);
+  }, [isBackingUpDrive, loadDriveBackupStatus]);
 
   const formatLastDriveBackupLabel = (iso?: string | null): string => {
-    if (!iso) return 'Not yet backed up';
+    if (!iso) return 'Ready to Sync';
     const d = new Date(iso);
-    if (Number.isNaN(d.getTime())) return 'Not yet backed up';
-    return d.toLocaleString(undefined, {
+    if (Number.isNaN(d.getTime())) return 'Ready to Sync';
+    return `Last Backup: ${d.toLocaleString(undefined, {
       month: 'short',
       day: 'numeric',
       hour: '2-digit',
       minute: '2-digit',
-    });
+    })}`;
   };
 
   // 2. Fetch Users strictly from Supabase PostgreSQL portal_users table (No Mock Fallbacks)
@@ -896,10 +953,10 @@ export const UsersTable: React.FC<UsersTableProps> = ({
                 className={`w-1.5 h-1.5 rounded-full shrink-0 ${
                   driveBackupRecord?.lastBackupAt
                     ? 'bg-emerald-500'
-                    : 'bg-slate-400 dark:bg-slate-600'
+                    : 'bg-indigo-400 dark:bg-indigo-500'
                 }`}
               />
-              <span>Last Drive Backup: {formatLastDriveBackupLabel(driveBackupRecord?.lastBackupAt)}</span>
+              <span>{formatLastDriveBackupLabel(driveBackupRecord?.lastBackupAt)}</span>
               {isSafeExternalHttpsUrl(driveBackupRecord?.fileUrl) && (
                 <a
                   href={driveBackupRecord!.fileUrl!}
@@ -1474,6 +1531,19 @@ export const UsersTable: React.FC<UsersTableProps> = ({
         </div>
       </div>
 
+      {/* Google Drive Backup History Vault Card */}
+      {!resellerScope.isIsolated && (
+        <GoogleDriveBackupVault
+          history={driveBackupHistory}
+          isLoading={isLoadingDriveHistory}
+          isBackingUp={isBackingUpDrive}
+          configured={driveBackupConfigured}
+          scheduleLabel={driveBackupSchedule}
+          onRefresh={() => void loadDriveBackupStatus()}
+          onTriggerBackup={() => void handleBackupToGoogleDrive()}
+        />
+      )}
+
       {/* Google Drive Backup Toast Notification with Direct Drive Link */}
       {driveToast && (
         <div
@@ -1526,7 +1596,7 @@ export const UsersTable: React.FC<UsersTableProps> = ({
                       className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#EEF2FF] hover:bg-[#E0E7FF] text-[#3730A3] border border-[#C7D2FE] dark:bg-indigo-600/20 dark:hover:bg-indigo-600/30 dark:text-indigo-300 dark:border-indigo-500/40 text-[11px] font-semibold transition"
                     >
                       <ExternalLink className="w-3 h-3" />
-                      <span>Open Backup in Google Drive</span>
+                      <span>Open in Google Drive</span>
                     </a>
                   )}
                   {isSafeExternalHttpsUrl(driveToast.csvUrl) && (

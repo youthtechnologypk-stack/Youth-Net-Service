@@ -414,10 +414,24 @@ function buildAutomatedMessage(eventType, vars = {}) {
           .join('\n')}`
       : '';
 
-  const primaryAmount =
+  const baseAmountNum = Math.max(0, Math.round(Number(vars.baseAmount ?? 0)));
+  const discountAmountNum = Math.max(0, Math.round(Number(vars.discountAmount ?? 0)));
+  const rawPrimaryAmount =
     eventType === 'PAYMENT_RESTORED' || eventType === 'AGENT_PAYMENT_RECEIPT'
       ? Math.round(Number(vars.amountPaid ?? vars.totalAmount ?? vars.amountDue ?? 0))
       : Math.round(Number(vars.amountDue ?? vars.totalAmount ?? vars.monthlyFee ?? 0));
+  const primaryAmount =
+    eventType === 'PAYMENT_RESTORED' || eventType === 'AGENT_PAYMENT_RECEIPT'
+      ? rawPrimaryAmount
+      : baseAmountNum > 0 && discountAmountNum > 0 && rawPrimaryAmount === baseAmountNum
+        ? Math.max(0, baseAmountNum - discountAmountNum)
+        : rawPrimaryAmount;
+  const effectiveBaseAmount =
+    baseAmountNum > 0
+      ? baseAmountNum
+      : discountAmountNum > 0
+        ? primaryAmount + discountAmountNum
+        : primaryAmount;
 
   const renderValues = {
     client_name: clientName,
@@ -425,6 +439,10 @@ function buildAutomatedMessage(eventType, vars = {}) {
     password: vars.password || 'As configured',
     package: vars.packageName || vars.accountRole || 'Fiber Broadband',
     amount: formatMoneyValue(primaryAmount),
+    bill_amount: formatMoneyValue(primaryAmount),
+    net_amount: formatMoneyValue(primaryAmount),
+    base_amount: formatMoneyValue(effectiveBaseAmount),
+    discount_amount: formatMoneyValue(discountAmountNum),
     due_date: vars.dueDate || vars.expiryDate || 'Current Cycle',
     grace_date: vars.graceDate || vars.dueDate || 'Within 3 days',
     expiry_date: vars.expiryDate || vars.dueDate || 'Active',
@@ -456,6 +474,15 @@ function buildAutomatedMessage(eventType, vars = {}) {
         ? customText
         : DEFAULT_TEMPLATE_MAP[tplKey];
     let rendered = renderTemplateText(tplBody, renderValues);
+    if (
+      discountAmountNum > 0 &&
+      (eventType === 'INVOICE_GENERATED' ||
+        eventType === 'PRE_EXPIRY_3D' ||
+        eventType === 'GRACE_PERIOD_3D') &&
+      !rendered.includes('Discount:')
+    ) {
+      rendered += `\n• *Billing Breakdown:* Package: Rs. ${effectiveBaseAmount.toLocaleString()} | Discount: Rs. ${discountAmountNum.toLocaleString()} | Net Payable: Rs. ${primaryAmount.toLocaleString()}`;
+    }
     const prevUnpaid = Math.max(0, Math.round(Number(vars.previousUnpaidBalance || 0)));
     if (eventType === 'INVOICE_GENERATED' && prevUnpaid > 0) {
       const combinedDue = Math.round(primaryAmount + prevUnpaid);
@@ -1777,8 +1804,30 @@ async function sendAutomatedMessage({
     recipientDigits = jid || formatWhatsAppDigits(rawPhone) || String(rawPhone || 'unknown');
   }
 
+  const resolvedSubDiscount =
+    messageVars.discountAmount !== undefined && messageVars.discountAmount !== null
+      ? Math.max(0, Number(messageVars.discountAmount) || 0)
+      : resolvedSub
+        ? Math.max(
+            0,
+            Number(
+              resolvedSub.discount_amount ?? resolvedSub.permissions?.monthly_discount ?? 0
+            ) || 0
+          )
+        : 0;
+  const resolvedSubBase =
+    messageVars.baseAmount !== undefined && messageVars.baseAmount !== null
+      ? Math.max(0, Number(messageVars.baseAmount) || 0)
+      : Number(resolvedSub?.commercial_rate) > 0
+        ? Number(resolvedSub.commercial_rate)
+        : Number(resolvedSub?.monthly_fee) > 0
+          ? Number(resolvedSub.monthly_fee)
+          : undefined;
+
   const messageBody = buildAutomatedMessage(eventType, {
     ...messageVars,
+    baseAmount: resolvedSubBase,
+    discountAmount: resolvedSubDiscount,
     companyName: sender.companyName,
     supportPhone: messageVars.supportPhone || sender.supportPhone,
     subscriberName: messageVars.subscriberName || resolvedSub?.full_name || subscriberUsername,
@@ -2855,7 +2904,68 @@ app.get('/api/whatsapp/logs', async (req, res) => {
   }
 });
 
-// 8. 5-Day Pre-Expiry Auto-Billing & Automated WhatsApp Invoice Delivery
+// 8. Automated 3-Day Pre-Expiry Auto-Billing & Discounted WhatsApp Invoice Delivery
+const STANDALONE_AUTO_BILLING_INTERVAL_MS = 6 * 60 * 60 * 1000; // Every 6 hours
+const STANDALONE_AUTO_BILLING_BOOT_DELAY_MS = 15_000; // 15 seconds after startup
+let preExpiryBootTimerHandle = null;
+const standaloneAutoBillingStatus = {
+  cronActive: true,
+  daysBeforeExpiry: 3,
+  intervalHours: 6,
+  timezone: 'Asia/Karachi',
+  lastRunAt: null,
+  lastTrigger: null,
+  lastScanned: 0,
+  lastInvoicesGenerated: 0,
+  lastWhatsappSent: 0,
+  lastSkippedExisting: 0,
+  lastFailed: 0,
+  lastTotalBilled: 0,
+  nextScheduledRunAt: null,
+};
+
+function getStandalonePktTodayYmd(now = new Date()) {
+  try {
+    const parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Karachi',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).formatToParts(now);
+    const map = {};
+    for (const p of parts) map[p.type] = p.value;
+    if (map.year && map.month && map.day) return `${map.year}-${map.month}-${map.day}`;
+  } catch {
+    // fallback below
+  }
+  return now.toISOString().slice(0, 10);
+}
+
+function standaloneYmdToUtcMs(ymd) {
+  const clean = String(ymd || '').trim().slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(clean)) return null;
+  const [y, m, d] = clean.split('-').map(Number);
+  if (!y || !m || !d) return null;
+  return Date.UTC(y, m - 1, d);
+}
+
+function resolveStandaloneUpcomingDueYmd(sub, todayYmd, todayUtcMs) {
+  const direct = String(sub.expiry_date || sub.next_billing_date || '').trim().slice(0, 10);
+  if (/^\d{4}-\d{2}-\d{2}$/.test(direct)) return direct;
+  const rawDay = Number(sub.billing_day ?? sub.billing_anchor_day ?? 0);
+  if (!Number.isFinite(rawDay) || rawDay < 1 || rawDay > 31) return null;
+  const [ty, tm] = todayYmd.split('-').map(Number);
+  const daysThis = new Date(Date.UTC(ty, tm, 0)).getUTCDate();
+  const cThis = `${ty}-${String(tm).padStart(2, '0')}-${String(Math.min(Math.round(rawDay), daysThis)).padStart(2, '0')}`;
+  const cThisMs = standaloneYmdToUtcMs(cThis);
+  if (cThisMs !== null && cThisMs >= todayUtcMs - 3 * 86_400_000) return cThis;
+  const nextM = new Date(Date.UTC(ty, tm, 1));
+  const ny = nextM.getUTCFullYear();
+  const nm = nextM.getUTCMonth() + 1;
+  const daysNext = new Date(Date.UTC(ny, nm, 0)).getUTCDate();
+  return `${ny}-${String(nm).padStart(2, '0')}-${String(Math.min(Math.round(rawDay), daysNext)).padStart(2, '0')}`;
+}
+
 function resolveStandalonePackageRate(pkgName) {
   const s = String(pkgName || '').toUpperCase();
   if (s.includes('100')) return 5000;
@@ -2873,12 +2983,16 @@ async function safeInsertDueInvoiceStandalone(payload) {
     'tenant_id',
     'package_profile',
     'package_name',
+    'base_amount',
+    'discount_amount',
+    'net_amount',
+    'auto_generated',
     'shifted_to_next_month',
     'sub_dealer_id',
     'dealer_id',
     'created_by_id',
   ]);
-  for (let attempt = 0; attempt < 8; attempt++) {
+  for (let attempt = 0; attempt < 12; attempt++) {
     const { data, error } = await supabase.from('invoices').insert([working]).select().maybeSingle();
     if (!error) return { data, error: null };
     const msg = String(error.message || error.details || '');
@@ -2894,7 +3008,7 @@ async function safeInsertDueInvoiceStandalone(payload) {
   return { data: null, error: new Error('Failed to insert invoice') };
 }
 
-async function runPreExpirySweep(actorCtx = null, daysBeforeExpiry = 5) {
+async function runPreExpirySweep(actorCtx = null, daysBeforeExpiry = 3, trigger = 'manual') {
   if (!supabase) {
     return {
       scanned: 0,
@@ -2905,17 +3019,21 @@ async function runPreExpirySweep(actorCtx = null, daysBeforeExpiry = 5) {
       skippedExisting: 0,
       failed: 0,
       totalBilled: 0,
+      daysBeforeExpiry: 3,
+      timezone: 'Asia/Karachi',
+      trigger,
     };
   }
   const [{ data: clients }, { data: invoices }] = await Promise.all([
     supabase.from('portal_users').select('*').eq('role', 'CLIENT'),
     supabase
       .from('invoices')
-      .select('id, invoice_no, subscriber_username, amount, paid_amount, status, due_date, created_at'),
+      .select('id, invoice_no, subscriber_username, amount, paid_amount, status, due_date, created_at, tenant_id'),
   ]);
 
   const openNonMaterialByUser = new Set();
-  const existingDueKeys = new Set();
+  const existingMonthsByUser = new Set();
+  const existingDueMsByUser = new Map();
   for (const inv of invoices || []) {
     const uname = String(inv.subscriber_username || '').trim().toLowerCase();
     if (!uname) continue;
@@ -2927,16 +3045,21 @@ async function runPreExpirySweep(actorCtx = null, daysBeforeExpiry = 5) {
     }
     const dueYmd = String(inv.due_date || '').trim().slice(0, 10);
     if (/^\d{4}-\d{2}-\d{2}$/.test(dueYmd)) {
-      existingDueKeys.add(`${uname}::${dueYmd}`);
+      existingMonthsByUser.add(`${uname}::${dueYmd.slice(0, 7)}`);
+      const ms = standaloneYmdToUtcMs(dueYmd);
+      if (ms !== null) {
+        const arr = existingDueMsByUser.get(uname) || [];
+        arr.push(ms);
+        existingDueMsByUser.set(uname, arr);
+      }
     }
   }
 
   const now = new Date();
   const nowIso = now.toISOString();
-  const todayYmd = nowIso.slice(0, 10);
-  const [ty, tm, td] = todayYmd.split('-').map(Number);
-  const todayUtcMs = Date.UTC(ty, (tm || 1) - 1, td || 1);
-  const leadDays = Math.max(1, Math.min(15, Number(daysBeforeExpiry || 5)));
+  const todayYmd = getStandalonePktTodayYmd(now);
+  const todayUtcMs = standaloneYmdToUtcMs(todayYmd) ?? Date.now();
+  const leadDays = Math.max(1, Math.min(15, Number(daysBeforeExpiry || 3)));
 
   let scanned = 0;
   let invoicesGenerated = 0;
@@ -2953,8 +3076,8 @@ async function runPreExpirySweep(actorCtx = null, daysBeforeExpiry = 5) {
   for (const sub of scopedClients) {
     const acct = String(sub.account_status || 'ACTIVE').toUpperCase();
     const bil = String(sub.billing_status || 'ACTIVE').toUpperCase();
-    if (sub.is_suspended === true) continue;
-    if (['SUSPENDED', 'EXPIRED', 'DELETED', 'PENDING_RECHARGE'].includes(acct)) continue;
+    if (sub.is_suspended === true || sub.disabled === true || sub.is_active === false) continue;
+    if (['SUSPENDED', 'DISABLED', 'DELETED', 'PENDING_RECHARGE'].includes(acct)) continue;
     if (['SUSPENDED_EXPIRED', 'PENDING_RECHARGE'].includes(bil)) continue;
     if (actorCtx && actorCtx.effectiveTier === 'DEALER') {
       if (String(sub.dealer_id || '') !== String(actorCtx.actor.id)) continue;
@@ -2964,15 +3087,18 @@ async function runPreExpirySweep(actorCtx = null, daysBeforeExpiry = 5) {
     if (!uname) continue;
     scanned++;
 
-    const expiryRaw = String(sub.expiry_date || sub.next_billing_date || '').trim().slice(0, 10);
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(expiryRaw)) continue;
+    const expiryRaw = resolveStandaloneUpcomingDueYmd(sub, todayYmd, todayUtcMs);
+    if (!expiryRaw) continue;
 
-    const [ey, em, ed] = expiryRaw.split('-').map(Number);
-    const expUtcMs = Date.UTC(ey, (em || 1) - 1, ed || 1);
+    const expUtcMs = standaloneYmdToUtcMs(expiryRaw);
+    if (expUtcMs === null) continue;
     const daysUntilExpiry = Math.round((expUtcMs - todayUtcMs) / 86_400_000);
-    if (daysUntilExpiry > leadDays || daysUntilExpiry < -30) continue;
+    if (daysUntilExpiry > leadDays || daysUntilExpiry < -3) continue;
 
-    if (openNonMaterialByUser.has(uname) || existingDueKeys.has(`${uname}::${expiryRaw}`)) {
+    const monthKey = `${uname}::${expiryRaw.slice(0, 7)}`;
+    const existingDates = existingDueMsByUser.get(uname) || [];
+    const hasWithinTenDays = existingDates.some((ms) => Math.abs(ms - expUtcMs) <= 10 * 86_400_000);
+    if (openNonMaterialByUser.has(uname) || existingMonthsByUser.has(monthKey) || hasWithinTenDays) {
       skippedExisting++;
       continue;
     }
@@ -2986,13 +3112,20 @@ async function runPreExpirySweep(actorCtx = null, daysBeforeExpiry = 5) {
           'Fiber Broadband'
       ).trim() || 'Fiber Broadband';
 
-    const amount =
-      Number(sub.monthly_fee) > 0 ? Number(sub.monthly_fee) : resolveStandalonePackageRate(pkgName);
-    if (amount <= 0) continue;
+    const baseRate =
+      Number(sub.commercial_rate) > 0
+        ? Number(sub.commercial_rate)
+        : Number(sub.monthly_fee) > 0
+          ? Number(sub.monthly_fee)
+          : resolveStandalonePackageRate(pkgName);
+    const rawDiscount = Number(sub.discount_amount ?? sub.permissions?.monthly_discount ?? 0);
+    const discount = Number.isFinite(rawDiscount) && rawDiscount > 0 ? rawDiscount : 0;
+    const finalPayable = Math.max(0, baseRate - discount);
+    if (baseRate <= 0) continue;
 
     const compactYm = expiryRaw.slice(0, 7).replace('-', '');
     const invoiceNo = `INV-${compactYm}-${Math.floor(1000 + Math.random() * 9000)}`;
-    const anchorDay = Number(sub.billing_anchor_day) || ed || now.getUTCDate();
+    const anchorDay = Number(sub.billing_day ?? sub.billing_anchor_day) || Number(expiryRaw.slice(8, 10)) || now.getUTCDate();
 
     const subTenantId = sanitizeTenantId(sub.tenant_id) || targetTenantId || DEFAULT_TENANT_ID;
     const { error: insertErr } = await safeInsertDueInvoiceStandalone({
@@ -3001,7 +3134,11 @@ async function runPreExpirySweep(actorCtx = null, daysBeforeExpiry = 5) {
       subscriber_username: uname,
       assigned_agent_id: null,
       assigned_agent_name: null,
-      amount,
+      amount: finalPayable,
+      base_amount: baseRate,
+      discount_amount: discount,
+      net_amount: finalPayable,
+      auto_generated: true,
       paid_amount: 0,
       status: 'DUE',
       due_date: expiryRaw,
@@ -3019,9 +3156,11 @@ async function runPreExpirySweep(actorCtx = null, daysBeforeExpiry = 5) {
     }
 
     invoicesGenerated++;
-    totalBilled += amount;
+    totalBilled += finalPayable;
     openNonMaterialByUser.add(uname);
-    existingDueKeys.add(`${uname}::${expiryRaw}`);
+    existingMonthsByUser.add(monthKey);
+    existingDates.push(expUtcMs);
+    existingDueMsByUser.set(uname, existingDates);
 
     if (sub.phone) {
       const res = await sendAutomatedMessage({
@@ -3035,10 +3174,13 @@ async function runPreExpirySweep(actorCtx = null, daysBeforeExpiry = 5) {
           phone: sub.phone,
           packageName: pkgName,
           invoiceNo,
-          amountDue: amount,
-          totalAmount: amount,
+          baseAmount: baseRate,
+          discountAmount: discount,
+          amountDue: finalPayable,
+          totalAmount: finalPayable,
           dueDate: expiryRaw,
           expiryDate: expiryRaw,
+          daysRemaining: Math.max(0, daysUntilExpiry),
         },
       });
 
@@ -3050,6 +3192,19 @@ async function runPreExpirySweep(actorCtx = null, daysBeforeExpiry = 5) {
     }
   }
 
+  standaloneAutoBillingStatus.lastRunAt = nowIso;
+  standaloneAutoBillingStatus.lastTrigger = trigger;
+  standaloneAutoBillingStatus.lastScanned = scanned;
+  standaloneAutoBillingStatus.lastInvoicesGenerated = invoicesGenerated;
+  standaloneAutoBillingStatus.lastWhatsappSent = whatsappSent;
+  standaloneAutoBillingStatus.lastSkippedExisting = skippedExisting;
+  standaloneAutoBillingStatus.lastFailed = failed;
+  standaloneAutoBillingStatus.lastTotalBilled = totalBilled;
+  standaloneAutoBillingStatus.daysBeforeExpiry = leadDays;
+  standaloneAutoBillingStatus.nextScheduledRunAt = new Date(
+    Date.now() + STANDALONE_AUTO_BILLING_INTERVAL_MS
+  ).toISOString();
+
   return {
     scanned,
     invoicesGenerated,
@@ -3059,6 +3214,9 @@ async function runPreExpirySweep(actorCtx = null, daysBeforeExpiry = 5) {
     skippedExisting,
     failed,
     totalBilled,
+    daysBeforeExpiry: leadDays,
+    timezone: 'Asia/Karachi',
+    trigger,
   };
 }
 
@@ -3068,19 +3226,40 @@ const handlePreExpiryAutoBilling = async (req, res) => {
     if (!ctx.ok || !ctx.actor) {
       return res.status(ctx.statusCode || 401).json({ success: false, error: ctx.error });
     }
-    if (ctx.effectiveTier !== 'ADMIN' && ctx.effectiveTier !== 'DEALER') {
+    const actorRole = String(ctx.actor.role || '').toUpperCase();
+    const isAllowed =
+      ctx.effectiveTier === 'ADMIN' ||
+      ctx.effectiveTier === 'DEALER' ||
+      actorRole === 'MANAGER' ||
+      actorRole === 'SUPER_ADMIN' ||
+      actorRole === 'OWNER';
+    if (!isAllowed) {
       return res
         .status(403)
-        .json({ success: false, error: 'Only Master Admin or Dealers can trigger 5-day pre-expiry auto-billing.' });
+        .json({ success: false, error: 'Only Master Admin, Managers, or Dealers can trigger 3-day pre-expiry auto-billing.' });
     }
-    const daysBeforeExpiry = Number(req.body?.daysBeforeExpiry || 5);
-    const summary = await runPreExpirySweep(ctx, daysBeforeExpiry);
-    return res.json({ success: true, ...summary });
+    const daysBeforeExpiry = Number(req.body?.daysBeforeExpiry || 3);
+    const summary = await runPreExpirySweep(ctx, daysBeforeExpiry, 'manual');
+    return res.json({ success: true, ...summary, cronStatus: standaloneAutoBillingStatus });
   } catch (err) {
-    return res.status(500).json({ success: false, error: err?.message || '5-day pre-expiry auto-billing failed.' });
+    return res.status(500).json({ success: false, error: err?.message || '3-day pre-expiry auto-billing failed.' });
   }
 };
 
+app.get('/api/billing/auto-cycle-status', async (req, res) => {
+  try {
+    const ctx = await resolveActor(req);
+    if (!ctx.ok || !ctx.actor) {
+      return res.status(ctx.statusCode || 401).json({ success: false, error: ctx.error });
+    }
+    return res.json({ success: true, ...standaloneAutoBillingStatus });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to read auto-billing status.' });
+  }
+});
+
+app.post('/api/billing/run-auto-cycle', handlePreExpiryAutoBilling);
+app.post('/api/billing/run-3day-pre-expiry-billing', handlePreExpiryAutoBilling);
 app.post('/api/whatsapp/cron/pre-expiry', handlePreExpiryAutoBilling);
 app.post('/api/billing/run-5day-pre-expiry-billing', handlePreExpiryAutoBilling);
 
@@ -4152,6 +4331,31 @@ const gdriveActiveLocks = new Set();
 let gdriveLastScheduledPktDate = null;
 let gdriveSchedulerIntervalHandle = null;
 
+const gdriveBackupHistoryByTenant = new Map();
+const MAX_GDRIVE_HISTORY = 50;
+
+function computeGdriveTotalRecords(counts) {
+  if (!counts || typeof counts !== 'object') return 0;
+  return (
+    Number(counts.portal_users || 0) +
+    Number(counts.invoices || 0) +
+    Number(counts.payments || 0) +
+    Number(counts.olts || 0) +
+    Number(counts.olt_onus || 0) +
+    Number(counts.packages || 0) +
+    Number(counts.profiles || 0) +
+    Number(counts.tenants || 0)
+  );
+}
+
+function recordGdriveInMemoryHistory(entry) {
+  const existing = gdriveBackupHistoryByTenant.get(entry.tenant_id) || [];
+  const filtered = existing.filter(
+    (item) => item.id !== entry.id && !(item.file_name === entry.file_name && item.created_at === entry.created_at)
+  );
+  gdriveBackupHistoryByTenant.set(entry.tenant_id, [entry, ...filtered].slice(0, MAX_GDRIVE_HISTORY));
+}
+
 function getGdriveDefaultRecord(tenantId) {
   return {
     tenantId,
@@ -4430,49 +4634,149 @@ function resolveGdriveBackupCaller(req) {
   return { tenantId, role, authenticated, authorized };
 }
 
+function normalizeGdriveBackupLogRow(row, fallbackTenantId) {
+  const rawCounts =
+    row.record_counts && typeof row.record_counts === 'object'
+      ? row.record_counts
+      : row.counts && typeof row.counts === 'object'
+        ? row.counts
+        : null;
+  const triggerRaw = String(row.trigger_type || row.trigger || 'manual').toLowerCase();
+  const trigger_type = triggerRaw === 'scheduled' || triggerRaw === 'auto' ? 'scheduled' : 'manual';
+  const rawTenant = String(row.tenant_id || fallbackTenantId || DEFAULT_TENANT_ID).trim().toLowerCase();
+  return {
+    id: String(row.id || crypto.randomUUID()),
+    tenant_id: /^[a-z0-9_-]{2,64}$/.test(rawTenant) ? rawTenant : DEFAULT_TENANT_ID,
+    file_name: String(row.file_name || row.fileName || 'database-backup.json'),
+    file_url: validateGdriveSafeHttpsUrl(row.file_url || row.fileUrl),
+    csv_url: validateGdriveSafeHttpsUrl(row.csv_url || row.csvUrl),
+    created_at: String(row.created_at || row.backedUpAt || new Date().toISOString()),
+    trigger_type,
+    record_counts: rawCounts,
+    total_records: computeGdriveTotalRecords(rawCounts),
+  };
+}
+
+async function fetchGdriveBackupHistoryFromSupabase(tenantId, limit = 25) {
+  const safeLimit = Math.min(Math.max(Number(limit) || 25, 1), 100);
+  const collected = [];
+
+  if (supabase) {
+    let loadedFromBackupLogs = false;
+    try {
+      let queryRes = await supabase
+        .from('backup_logs')
+        .select('*')
+        .eq('tenant_id', tenantId)
+        .order('created_at', { ascending: false })
+        .limit(safeLimit);
+
+      if (queryRes.error) {
+        const msg = String(queryRes.error.message || '').toLowerCase();
+        const code = String(queryRes.error.code || '');
+        if ((code === '42703' || msg.includes('tenant_id')) && tenantId === DEFAULT_TENANT_ID) {
+          queryRes = await supabase
+            .from('backup_logs')
+            .select('*')
+            .order('created_at', { ascending: false })
+            .limit(safeLimit);
+        }
+      }
+
+      if (!queryRes.error && Array.isArray(queryRes.data)) {
+        loadedFromBackupLogs = true;
+        for (const row of queryRes.data) {
+          collected.push(normalizeGdriveBackupLogRow(row, tenantId));
+        }
+      }
+    } catch {
+      // fallback to activity_logs
+    }
+
+    if (!loadedFromBackupLogs || collected.length === 0) {
+      try {
+        const { data, error } = await supabase
+          .from('activity_logs')
+          .select('id, details, created_at')
+          .eq('tenant_id', tenantId)
+          .eq('action', 'GOOGLE_DRIVE_BACKUP')
+          .order('created_at', { ascending: false })
+          .limit(safeLimit);
+
+        if (!error && Array.isArray(data)) {
+          for (const row of data) {
+            let parsed = {};
+            if (typeof row.details === 'string') {
+              try {
+                parsed = JSON.parse(row.details);
+              } catch {
+                parsed = {};
+              }
+            } else if (row.details && typeof row.details === 'object') {
+              parsed = row.details;
+            }
+            collected.push(
+              normalizeGdriveBackupLogRow(
+                {
+                  id: parsed.id || row.id,
+                  tenant_id: tenantId,
+                  file_name: parsed.fileName,
+                  file_url: parsed.fileUrl,
+                  csv_url: parsed.csvUrl,
+                  created_at: parsed.backedUpAt || row.created_at,
+                  trigger_type: parsed.trigger,
+                  record_counts: parsed.counts,
+                },
+                tenantId
+              )
+            );
+          }
+        }
+      } catch {
+        // ignore if activity_logs table does not exist
+      }
+    }
+  }
+
+  const memEntries = gdriveBackupHistoryByTenant.get(tenantId) || [];
+  const mergedMap = new Map();
+  for (const item of [...memEntries, ...collected]) {
+    const key = item.id || `${item.file_name}|${item.created_at}`;
+    if (!mergedMap.has(key)) mergedMap.set(key, item);
+  }
+  const merged = Array.from(mergedMap.values())
+    .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime())
+    .slice(0, safeLimit);
+
+  if (merged.length > 0) {
+    gdriveBackupHistoryByTenant.set(tenantId, merged.slice(0, MAX_GDRIVE_HISTORY));
+    const current = getGdriveTenantRecord(tenantId);
+    if (!current.lastBackupAt) {
+      const latest = merged[0];
+      gdriveBackupStateByTenant.set(tenantId, {
+        tenantId,
+        status: 'success',
+        lastBackupAt: latest.created_at,
+        lastAttemptAt: latest.created_at,
+        lastTrigger: latest.trigger_type,
+        fileName: latest.file_name,
+        fileUrl: latest.file_url,
+        csvUrl: latest.csv_url,
+        dateStr: latest.created_at.slice(0, 10),
+        counts: latest.record_counts,
+        error: null,
+      });
+    }
+  }
+
+  return merged;
+}
+
 async function hydrateGdriveStatusFromSupabase(tenantId) {
   const current = getGdriveTenantRecord(tenantId);
   if (current.lastBackupAt || !supabase) return current;
-  try {
-    const { data, error } = await supabase
-      .from('activity_logs')
-      .select('details, created_at')
-      .eq('tenant_id', tenantId)
-      .eq('action', 'GOOGLE_DRIVE_BACKUP')
-      .order('created_at', { ascending: false })
-      .limit(1);
-    if (!error && Array.isArray(data) && data.length > 0) {
-      const row = data[0];
-      let parsed = {};
-      if (typeof row.details === 'string') {
-        try {
-          parsed = JSON.parse(row.details);
-        } catch {
-          parsed = {};
-        }
-      } else if (row.details && typeof row.details === 'object') {
-        parsed = row.details;
-      }
-      const hydrated = {
-        tenantId,
-        status: parsed.status === 'error' ? 'error' : 'success',
-        lastBackupAt: parsed.backedUpAt || row.created_at || null,
-        lastAttemptAt: parsed.backedUpAt || row.created_at || null,
-        lastTrigger: parsed.trigger === 'scheduled' ? 'scheduled' : 'manual',
-        fileName: typeof parsed.fileName === 'string' ? parsed.fileName : null,
-        fileUrl: validateGdriveSafeHttpsUrl(parsed.fileUrl),
-        csvUrl: validateGdriveSafeHttpsUrl(parsed.csvUrl),
-        dateStr: typeof parsed.dateStr === 'string' ? parsed.dateStr : null,
-        counts: parsed.counts && typeof parsed.counts === 'object' ? parsed.counts : null,
-        error: null,
-      };
-      gdriveBackupStateByTenant.set(tenantId, hydrated);
-      return hydrated;
-    }
-  } catch {
-    // ignore if activity_logs table does not exist
-  }
-  return current;
+  await fetchGdriveBackupHistoryFromSupabase(tenantId, 10);
+  return getGdriveTenantRecord(tenantId);
 }
 
 async function runGatewayGoogleDriveBackup(tenantIdInput = DEFAULT_TENANT_ID, trigger = 'manual') {
@@ -4684,20 +4988,65 @@ async function runGatewayGoogleDriveBackup(tenantIdInput = DEFAULT_TENANT_ID, tr
       null;
 
     const completedAt = new Date().toISOString();
+    const resolvedFileName = String(parsedBody.fileName || fileName);
     const nextRecord = {
       tenantId,
       status: 'success',
       lastBackupAt: completedAt,
       lastAttemptAt: completedAt,
       lastTrigger: trigger,
-      fileName: String(parsedBody.fileName || fileName),
+      fileName: resolvedFileName,
       fileUrl,
       csvUrl,
       dateStr,
       counts,
       error: null,
     };
+    const logEntry = {
+      id: crypto.randomUUID(),
+      tenant_id: tenantId,
+      file_name: resolvedFileName,
+      file_url: fileUrl,
+      csv_url: csvUrl,
+      created_at: completedAt,
+      trigger_type: trigger,
+      record_counts: counts,
+      total_records: computeGdriveTotalRecords(counts),
+    };
     gdriveBackupStateByTenant.set(tenantId, nextRecord);
+    recordGdriveInMemoryHistory(logEntry);
+
+    try {
+      const primaryInsert = await supabase.from('backup_logs').insert([
+        {
+          id: logEntry.id,
+          tenant_id: logEntry.tenant_id,
+          file_name: logEntry.file_name,
+          file_url: logEntry.file_url,
+          csv_url: logEntry.csv_url,
+          created_at: logEntry.created_at,
+          trigger_type: logEntry.trigger_type,
+          record_counts: logEntry.record_counts,
+        },
+      ]);
+      if (primaryInsert.error) {
+        const msg = String(primaryInsert.error.message || '').toLowerCase();
+        if (msg.includes('column') && (msg.includes('csv_url') || msg.includes('tenant_id'))) {
+          await supabase.from('backup_logs').insert([
+            {
+              id: logEntry.id,
+              file_name: logEntry.file_name,
+              file_url: logEntry.file_url,
+              created_at: logEntry.created_at,
+              trigger_type: logEntry.trigger_type,
+              record_counts: logEntry.record_counts,
+            },
+          ]);
+        }
+      }
+    } catch {
+      // ignore if backup_logs table does not exist
+    }
 
     try {
       await supabase.from('activity_logs').insert([
@@ -4707,6 +5056,7 @@ async function runGatewayGoogleDriveBackup(tenantIdInput = DEFAULT_TENANT_ID, tr
           entity_type: 'database_snapshot',
           actor_username: trigger === 'scheduled' ? 'system-scheduler' : 'admin',
           details: JSON.stringify({
+            id: logEntry.id,
             status: 'success',
             fileName: nextRecord.fileName,
             fileUrl: nextRecord.fileUrl,
@@ -4735,6 +5085,7 @@ async function runGatewayGoogleDriveBackup(tenantIdInput = DEFAULT_TENANT_ID, tr
       backedUpAt: completedAt,
       trigger,
       counts,
+      backupLog: logEntry,
     };
   } catch (err) {
     const errMsg =
@@ -4796,6 +5147,37 @@ async function handleGdriveBackupStatus(req, res) {
 app.get('/api/backup/google-drive/status', handleGdriveBackupStatus);
 app.get('/api/backup/status', handleGdriveBackupStatus);
 
+async function handleGdriveBackupHistory(req, res) {
+  const caller = resolveGdriveBackupCaller(req);
+  if (!caller.authenticated) {
+    return res.status(401).json({
+      ok: false,
+      error: 'Authentication required to view Google Drive backup history.',
+    });
+  }
+  if (!caller.authorized) {
+    return res.status(403).json({
+      ok: false,
+      error: 'Only ISP administrators and managers can view Google Drive backup history.',
+    });
+  }
+  const limitParam = Number(req.query?.limit || 25);
+  const history = await fetchGdriveBackupHistoryFromSupabase(caller.tenantId, limitParam);
+  return res.json({
+    ok: true,
+    success: true,
+    tenantId: caller.tenantId,
+    configured: Boolean(String(process.env.GDRIVE_BACKUP_WEBHOOK_URL || '').trim()),
+    schedule: 'Daily at 03:00 AM PKT (Asia/Karachi)',
+    history,
+    backups: history,
+    latest: history[0] || null,
+  });
+}
+
+app.get('/api/backup/history', handleGdriveBackupHistory);
+app.get('/api/backup/google-drive/history', handleGdriveBackupHistory);
+
 app.post('/api/backup/google-drive', async (req, res) => {
   const caller = resolveGdriveBackupCaller(req);
   if (!caller.authenticated) {
@@ -4824,6 +5206,7 @@ app.post('/api/backup/google-drive', async (req, res) => {
     backedUpAt: result.backedUpAt,
     trigger: result.trigger,
     counts: result.counts,
+    backupLog: result.backupLog || null,
     error: result.error,
   });
 });
@@ -4900,6 +5283,10 @@ async function handleGracefulShutdown(signal) {
     `[Baileys-Gateway] Received ${signal} — flushing Supabase auth state and closing sockets cleanly (sessions preserved)...`
   );
 
+  if (preExpiryBootTimerHandle) {
+    clearTimeout(preExpiryBootTimerHandle);
+    preExpiryBootTimerHandle = null;
+  }
   if (preExpiryIntervalHandle) {
     clearInterval(preExpiryIntervalHandle);
     preExpiryIntervalHandle = null;
@@ -4961,9 +5348,30 @@ function startGatewayServer(targetPort, allowFallbackTo3001 = true) {
     restorePersistedSessions().catch((err) => {
       console.warn('[Baileys-Gateway] Startup restore error:', err?.message);
     });
+    standaloneAutoBillingStatus.nextScheduledRunAt = new Date(
+      Date.now() + STANDALONE_AUTO_BILLING_BOOT_DELAY_MS
+    ).toISOString();
+    preExpiryBootTimerHandle = setTimeout(() => {
+      runPreExpirySweep(null, 3, 'startup')
+        .then((res) => {
+          console.log(
+            `[Baileys-Gateway][Auto-Billing Startup] Scanned ${res.scanned} | Generated ${res.invoicesGenerated} | WA Sent: ${res.whatsappSent}`
+          );
+        })
+        .catch(() => {});
+    }, STANDALONE_AUTO_BILLING_BOOT_DELAY_MS);
+    preExpiryBootTimerHandle.unref?.();
+
     preExpiryIntervalHandle = setInterval(() => {
-      runPreExpirySweep().catch(() => {});
-    }, 60 * 60 * 1000);
+      runPreExpirySweep(null, 3, 'scheduled')
+        .then((res) => {
+          console.log(
+            `[Baileys-Gateway][Auto-Billing 6h] Scanned ${res.scanned} | Generated ${res.invoicesGenerated} | WA Sent: ${res.whatsappSent}`
+          );
+        })
+        .catch(() => {});
+    }, STANDALONE_AUTO_BILLING_INTERVAL_MS);
+    preExpiryIntervalHandle.unref?.();
 
     // Background 31-day rolling retention cleanup for client PPPoE session logs (initial check + every 6 hours)
     sessionRetentionBootTimer = setTimeout(() => {

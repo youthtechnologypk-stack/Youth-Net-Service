@@ -45,7 +45,10 @@ export const WHATSAPP_TEMPLATE_PLACEHOLDERS: Array<{
   { token: '{username}', label: 'Username', sample: 'bilal_fiber' },
   { token: '{password}', label: 'Password', sample: 'Yn@4821' },
   { token: '{package}', label: 'Package', sample: '20Mbps-Fiber' },
-  { token: '{amount}', label: 'Amount (Rs.)', sample: 'Rs. 2,500' },
+  { token: '{amount}', label: 'Net Payable Amount (Rs.)', sample: 'Rs. 2,500' },
+  { token: '{bill_amount}', label: 'Bill Amount (Net Rs.)', sample: 'Rs. 2,500' },
+  { token: '{base_amount}', label: 'Package Base Rate (Rs.)', sample: 'Rs. 3,000' },
+  { token: '{discount_amount}', label: 'Monthly Discount (Rs.)', sample: 'Rs. 500' },
   { token: '{due_date}', label: 'Due Date', sample: '2026-11-28' },
   { token: '{grace_date}', label: 'Grace End Date', sample: '2026-12-01' },
   { token: '{expiry_date}', label: 'Validity / Expiry', sample: '2026-12-26' },
@@ -95,7 +98,7 @@ Support Helpline: {helpline}`,
     recipientLabel: 'Client',
     category: 'BILLING',
     eventTypes: ['INVOICE_GENERATED'],
-    description: 'Sent automatically 5 days before expiry or when a monthly DUE invoice is generated (package recharges for 31 days once Paid).',
+    description: 'Sent automatically 3 days before expiry or when a monthly DUE invoice is generated (package recharges for 31 days once Paid).',
     defaultBody: `*{company_name} — Monthly Bill Issued*
 
 Dear *{client_name}* ({username}),
@@ -331,6 +334,10 @@ export interface TemplateRenderValues {
   password?: string | null;
   package?: string | null;
   amount?: string | number | null;
+  bill_amount?: string | number | null;
+  net_amount?: string | number | null;
+  base_amount?: string | number | null;
+  discount_amount?: string | number | null;
   due_date?: string | null;
   grace_date?: string | null;
   expiry_date?: string | null;
@@ -374,7 +381,11 @@ export function renderWhatsAppTemplate(
     username: String(values.username || 'N/A').trim(),
     password: String(values.password || 'As configured').trim(),
     package: String(values.package || 'Fiber Broadband').trim(),
-    amount: formatMoneyValue(values.amount),
+    amount: formatMoneyValue(values.amount ?? values.bill_amount ?? values.net_amount),
+    bill_amount: formatMoneyValue(values.bill_amount ?? values.amount ?? values.net_amount),
+    net_amount: formatMoneyValue(values.net_amount ?? values.amount ?? values.bill_amount),
+    base_amount: formatMoneyValue(values.base_amount ?? values.amount),
+    discount_amount: formatMoneyValue(values.discount_amount ?? 0),
     due_date: String(values.due_date || values.expiry_date || 'N/A').trim(),
     grace_date: String(values.grace_date || 'N/A').trim(),
     expiry_date: String(values.expiry_date || values.due_date || 'N/A').trim(),

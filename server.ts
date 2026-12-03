@@ -70,8 +70,10 @@ import {
   SESSION_LOG_CLEANUP_INTERVAL_MS,
 } from './src/server/sessionGeneratorEngine.ts';
 import {
+  getAutoBillingCycleStatus,
+  runAutoBillingCycle,
   runExpirySweep,
-  runFiveDayPreExpiryAutoBilling,
+  startAutoBillingScheduler,
 } from './src/server/expirySweepEngine.ts';
 import { createClient } from '@supabase/supabase-js';
 import {
@@ -3884,43 +3886,74 @@ app.get('/api/whatsapp/logs', async (req: Request, res: Response) => {
   }
 });
 
-const handleRunFiveDayPreExpiryBillingRoute = async (req: Request, res: Response) => {
+const handleRunAutoBillingCycleRoute = async (req: Request, res: Response) => {
   try {
     const ctx = await resolveWhatsAppGatewayActor(req);
     if (!ctx.ok || !ctx.actor) {
       return res.status(ctx.statusCode || 401).json({ success: false, error: ctx.error });
     }
-    if (ctx.effectiveTier !== 'ADMIN' && ctx.effectiveTier !== 'DEALER') {
+    const actorRole = String(ctx.actor.role || '').toUpperCase();
+    const isAllowed =
+      ctx.effectiveTier === 'ADMIN' ||
+      ctx.effectiveTier === 'DEALER' ||
+      actorRole === 'MANAGER' ||
+      actorRole === 'SUPER_ADMIN' ||
+      actorRole === 'OWNER';
+    if (!isAllowed) {
       return res.status(403).json({
         success: false,
-        error: 'Only Master Admin or Dealers can trigger 5-day pre-expiry auto-billing.',
+        error: 'Only Master Admin, Managers, or Dealers can trigger 3-day pre-expiry auto-billing.',
       });
     }
 
     const daysBeforeExpiry = Math.max(
       1,
-      Math.min(15, Number((req.body && req.body.daysBeforeExpiry) || 5))
+      Math.min(15, Number((req.body && req.body.daysBeforeExpiry) || 3))
     );
     const scopedSet = ctx.scope.isIsolated
       ? ctx.scope.allowedSubscriberUsernames || new Set<string>()
       : null;
 
-    const summary = await runFiveDayPreExpiryAutoBilling({
+    const summary = await runAutoBillingCycle({
       supabaseClient: serverSupabase,
       allowedSubscriberUsernames: scopedSet,
       daysBeforeExpiry,
+      trigger: 'manual',
     });
-    return res.json(summary);
+    return res.json({
+      ...summary,
+      cronStatus: getAutoBillingCycleStatus(),
+    });
   } catch (err: any) {
     return res.status(500).json({
       success: false,
-      error: err?.message || '5-day pre-expiry auto-billing failed',
+      error: err?.message || '3-day pre-expiry auto-billing failed',
     });
   }
 };
 
-app.post('/api/whatsapp/cron/pre-expiry', handleRunFiveDayPreExpiryBillingRoute);
-app.post('/api/billing/run-5day-pre-expiry-billing', handleRunFiveDayPreExpiryBillingRoute);
+app.get('/api/billing/auto-cycle-status', async (req: Request, res: Response) => {
+  try {
+    const ctx = await resolveWhatsAppGatewayActor(req);
+    if (!ctx.ok || !ctx.actor) {
+      return res.status(ctx.statusCode || 401).json({ success: false, error: ctx.error });
+    }
+    return res.json({
+      success: true,
+      ...getAutoBillingCycleStatus(),
+    });
+  } catch (err: any) {
+    return res.status(500).json({
+      success: false,
+      error: err?.message || 'Unable to load auto-billing status',
+    });
+  }
+});
+
+app.post('/api/billing/run-auto-cycle', handleRunAutoBillingCycleRoute);
+app.post('/api/billing/run-3day-pre-expiry-billing', handleRunAutoBillingCycleRoute);
+app.post('/api/whatsapp/cron/pre-expiry', handleRunAutoBillingCycleRoute);
+app.post('/api/billing/run-5day-pre-expiry-billing', handleRunAutoBillingCycleRoute);
 
 // ============================================================================
 // SUBSCRIBER INVENTORY LOGS & INVOICES EDIT / DELETE API (RBAC + TENANT SCOPED)
@@ -4498,11 +4531,11 @@ async function startServer() {
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`[NetPulse NOC Server] Ready on http://0.0.0.0:${PORT}`);
-    // Auto-restore persisted multi-tenant Baileys WhatsApp sessions & start hourly 5-day pre-expiry auto-billing
+    // Auto-restore persisted multi-tenant Baileys WhatsApp sessions & start 3-day pre-expiry auto-billing cron (15s boot + every 6h PKT)
     baileysManager.restorePersistedSessions(serverSupabase).catch((err) => {
       console.warn('[Baileys] Startup session restore warning:', err?.message);
     });
-    baileysManager.startPreExpiryScheduler(serverSupabase);
+    startAutoBillingScheduler(serverSupabase);
 
     // Hourly automated expiry & grace-period enforcement (moves unpaid post-grace subscribers to Expiry Pool)
     setInterval(() => {

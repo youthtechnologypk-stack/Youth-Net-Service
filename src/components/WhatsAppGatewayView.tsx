@@ -797,11 +797,11 @@ export const WhatsAppGatewayView: React.FC<WhatsAppGatewayViewProps> = ({
     setFeedback(null);
     try {
       const result = await safeWhatsAppApiFetch<any>(
-        '/api/whatsapp/cron/pre-expiry',
+        '/api/billing/run-auto-cycle',
         {
           method: 'POST',
           headers: buildPortalAuthHeaders(),
-          body: JSON.stringify({}),
+          body: JSON.stringify({ daysBeforeExpiry: 3 }),
         },
         activeGatewayUrl
       );
@@ -816,7 +816,7 @@ export const WhatsAppGatewayView: React.FC<WhatsAppGatewayViewProps> = ({
       if (!result.ok || !json?.success) {
         setFeedback({
           type: 'error',
-          text: result.error || json?.error || 'Failed to run 5-day pre-expiry auto-billing.',
+          text: result.error || json?.error || 'Failed to run 3-day pre-expiry auto-billing.',
         });
       } else {
         const invGen = Number(json.invoicesGenerated ?? 0);
@@ -825,7 +825,7 @@ export const WhatsAppGatewayView: React.FC<WhatsAppGatewayViewProps> = ({
         const failed = Number(json.failed ?? 0);
         setFeedback({
           type: 'success',
-          text: `5-Day Pre-Expiry Auto-Billing complete: ${json.scanned ?? 0} scanned | ${invGen} DUE Invoices Generated | ${waSent} WhatsApp Sent | ${skipped} Skipped | ${failed} Failed.`,
+          text: `3-Day Pre-Expiry Auto-Billing complete: ${json.scanned ?? 0} scanned | ${invGen} DUE Invoices Generated | ${waSent} WhatsApp Sent | ${skipped} Skipped | ${failed} Failed.`,
         });
         await fetchLogs();
       }
@@ -1113,7 +1113,7 @@ export const WhatsAppGatewayView: React.FC<WhatsAppGatewayViewProps> = ({
               ) : (
                 <Sparkles className="w-3.5 h-3.5" />
               )}
-              Run 5-Day Pre-Expiry Auto-Billing
+              Run 3-Day Pre-Expiry Auto-Billing
             </button>
           )}
           <button

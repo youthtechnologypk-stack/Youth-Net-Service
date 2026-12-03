@@ -15,10 +15,14 @@ import {
 } from 'lucide-react';
 import { UserAccount, SystemRole } from '../types/auth';
 import { useISP } from '../context/ISPContext';
-import { supabase } from '../services/supabaseClient';
+import {
+  resolveSubscriberDiscountAmount,
+  supabase,
+} from '../services/supabaseClient';
 import { AreaNodeSelector } from './AreaNodeSelector';
 import { fetchMikrotikPppSecrets } from '../services/mikrotikRestClient';
 import { MikrotikPppSecret } from '../types/isp';
+import { lookupPackageTariffPrice } from '../lib/packageTariffs';
 import {
   ADMIN_FULL_PERMISSIONS,
   CLIENT_NO_PERMISSIONS,
@@ -63,6 +67,8 @@ export const EditUserModal: React.FC<EditUserModalProps> = ({
   const [linkedAgentId, setLinkedAgentId] = useState('');
   const [billingCycleMode, setBillingCycleMode] = useState<BillingCycleMode>('fixed_day');
   const [billingCycleDay, setBillingCycleDay] = useState<number>(new Date().getDate());
+  const [packageRate, setPackageRate] = useState<number>(2000);
+  const [discountAmount, setDiscountAmount] = useState<number>(0);
   const [staffPermissions, setStaffPermissions] = useState<StaffPermissions>(() =>
     getDefaultPermissionsForRole('AGENT')
   );
@@ -108,11 +114,17 @@ export const EditUserModal: React.FC<EditUserModalProps> = ({
       setLinkedCustomerId(user.linkedCustomerId || '');
       setLinkedAgentId(user.linkedAgentId || '');
       setStaffPermissions(resolveStaffPermissions(user, user.role));
+      setDiscountAmount(resolveSubscriberDiscountAmount(user as any));
+      const fallbackPkgRate =
+        Number(user.commercial_rate || user.monthly_fee || 0) > 0
+          ? Number(user.commercial_rate || user.monthly_fee)
+          : lookupPackageTariffPrice(user.package_speed || '').pricePkr;
+      setPackageRate(fallbackPkgRate);
       setError(null);
       if (isOpen && user.role === 'CLIENT') {
         supabase
           .from('portal_users')
-          .select('billing_cycle_mode, billing_anchor_day, installation_date, created_at, permissions')
+          .select('*')
           .ilike('username', user.username)
           .limit(1)
           .maybeSingle()
@@ -122,6 +134,19 @@ export const EditUserModal: React.FC<EditUserModalProps> = ({
                 const resolved = resolveSubscriberBillingCycle(data as any);
                 setBillingCycleMode(resolved.mode);
                 setBillingCycleDay(resolved.cycleDay);
+                const row = data as Record<string, any>;
+                const pkgLabel =
+                  row.original_package_profile ||
+                  row.package_profile_name ||
+                  row.package_name ||
+                  row.package_speed ||
+                  '';
+                const resolvedRate =
+                  Number(row.commercial_rate || row.monthly_fee || 0) > 0
+                    ? Number(row.commercial_rate || row.monthly_fee)
+                    : lookupPackageTariffPrice(pkgLabel).pricePkr;
+                setPackageRate(resolvedRate);
+                setDiscountAmount(resolveSubscriberDiscountAmount(row));
               }
             },
             () => {}
@@ -142,6 +167,9 @@ export const EditUserModal: React.FC<EditUserModalProps> = ({
     setIsSubmitting(true);
     setError(null);
 
+    const safeDiscountAmount = Math.max(0, Number(discountAmount) || 0);
+    const safePackageRate = Math.max(0, Number(packageRate) || 0);
+
     const updated: UserAccount = {
       ...user,
       fullName: fullName.trim(),
@@ -149,6 +177,8 @@ export const EditUserModal: React.FC<EditUserModalProps> = ({
       phone: phone.trim(),
       role,
       isActive,
+      monthly_fee: role === 'CLIENT' ? safePackageRate : user.monthly_fee,
+      discount_amount: role === 'CLIENT' ? safeDiscountAmount : user.discount_amount,
       assignedArea: role === 'AGENT' ? assignedArea : undefined,
       cashLimit: role === 'AGENT' ? Number(cashLimit) : undefined,
       department: role === 'MANAGER' ? department : undefined,
@@ -162,40 +192,53 @@ export const EditUserModal: React.FC<EditUserModalProps> = ({
         role === 'ADMIN'
           ? { ...ADMIN_FULL_PERMISSIONS }
           : role === 'CLIENT'
-          ? { ...CLIENT_NO_PERMISSIONS }
+          ? { ...CLIENT_NO_PERMISSIONS, monthly_discount: safeDiscountAmount }
           : { ...staffPermissions },
     };
 
     try {
       await onSave(updated);
 
-      // Persist CLIENT billing cycle settings & area into portal_users (adaptive column fallback)
+      // Persist CLIENT billing cycle settings, monthly_fee & discount_amount into portal_users (adaptive column fallback)
       if (role === 'CLIENT') {
         try {
           const safeCycleDay = Math.min(31, Math.max(1, Math.round(Number(billingCycleDay) || 1)));
           const anchorValue = billingCycleMode === 'rolling_31' ? 0 : safeCycleDay;
-          const basePatch: Record<string, any> = {
+          const workingPatch: Record<string, any> = {
             ...(linkedCustomerId ? { area: assignedArea || 'Sector G-11' } : {}),
+            ...(safePackageRate > 0 ? { monthly_fee: safePackageRate } : {}),
+            discount_amount: safeDiscountAmount,
             billing_anchor_day: anchorValue,
+            billing_cycle_mode: billingCycleMode,
             permissions: {
               ...CLIENT_NO_PERMISSIONS,
               billing_cycle_mode: billingCycleMode,
               billing_cycle_day: safeCycleDay,
+              monthly_discount: safeDiscountAmount,
             },
           };
-          const fullPatch = {
-            ...basePatch,
-            billing_cycle_mode: billingCycleMode,
-          };
-          const { error: cycleErr } = await supabase
-            .from('portal_users')
-            .update(fullPatch)
-            .ilike('username', user.username);
-          if (cycleErr && isMissingTableOrColumnError(cycleErr)) {
-            await supabase
+
+          for (let attempt = 0; attempt < 6; attempt++) {
+            const { error: cycleErr } = await supabase
               .from('portal_users')
-              .update(basePatch)
+              .update(workingPatch)
               .ilike('username', user.username);
+            if (!cycleErr) break;
+            const msg = String(cycleErr.message || '');
+            const colMatch =
+              msg.match(/Could not find the ['"]([a-zA-Z0-9_]+)['"] column/i) ||
+              msg.match(/column\s+["']?([a-zA-Z0-9_]+)["']?\s+/i);
+            if (colMatch?.[1] && colMatch[1] in workingPatch) {
+              delete workingPatch[colMatch[1]];
+              if (Object.keys(workingPatch).length === 0) break;
+              continue;
+            }
+            if (isMissingTableOrColumnError(cycleErr)) {
+              delete workingPatch.discount_amount;
+              delete workingPatch.billing_cycle_mode;
+              continue;
+            }
+            break;
           }
         } catch (sbErr) {
           console.warn('Supabase update linked subscriber notice:', sbErr);
@@ -451,6 +494,67 @@ export const EditUserModal: React.FC<EditUserModalProps> = ({
                     ))}
                   </div>
                 )}
+              </div>
+
+              {/* Monthly Package Rate & Per-Subscriber Discount */}
+              <div className="pt-3 border-t border-slate-800 space-y-2.5">
+                <div className="text-emerald-400 font-bold flex items-center gap-1.5">
+                  <DollarSign className="w-3.5 h-3.5" />
+                  <span>Monthly Billing Rate &amp; Discount</span>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="text-slate-300 font-medium block mb-1">
+                      Package Rate (Rs.)
+                    </label>
+                    <input
+                      type="number"
+                      min="0"
+                      step="1"
+                      value={packageRate}
+                      onChange={(e) => setPackageRate(Math.max(0, Number(e.target.value) || 0))}
+                      className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-emerald-300 font-mono font-bold tabular-nums text-xs focus:outline-none focus:border-cyan-500"
+                    />
+                  </div>
+                  <div>
+                    <label className="text-slate-300 font-medium block mb-1">
+                      Monthly Discount (Rs.)
+                    </label>
+                    <input
+                      type="number"
+                      min="0"
+                      step="1"
+                      value={discountAmount}
+                      onChange={(e) => setDiscountAmount(Math.max(0, Number(e.target.value) || 0))}
+                      placeholder="0"
+                      className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-amber-300 font-mono font-bold tabular-nums text-xs focus:outline-none focus:border-amber-500"
+                    />
+                  </div>
+                </div>
+                <div className="px-3 py-2 rounded-xl bg-slate-900/90 border border-slate-800 flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono tabular-nums">
+                  <span className="text-slate-300">
+                    Package Rate:{' '}
+                    <strong className="text-white">
+                      Rs. {Math.max(0, Number(packageRate) || 0).toLocaleString()}
+                    </strong>
+                  </span>
+                  <span className="text-slate-600">|</span>
+                  <span className="text-amber-300">
+                    Discount:{' '}
+                    <strong>Rs. {Math.max(0, Number(discountAmount) || 0).toLocaleString()}</strong>
+                  </span>
+                  <span className="text-slate-600">|</span>
+                  <span className="text-emerald-300 font-bold">
+                    Final Net Billing:{' '}
+                    <strong>
+                      Rs.{' '}
+                      {Math.max(
+                        0,
+                        (Number(packageRate) || 0) - Math.max(0, Number(discountAmount) || 0)
+                      ).toLocaleString()}
+                    </strong>
+                  </span>
+                </div>
               </div>
             </div>
           )}

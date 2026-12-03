@@ -1050,7 +1050,7 @@ export async function runExpirySweep(
   };
 }
 
-export interface FiveDayPreExpiryAutoBillingResult {
+export interface AutoBillingCycleResult {
   success: boolean;
   scanned: number;
   invoicesGenerated: number;
@@ -1060,8 +1060,116 @@ export interface FiveDayPreExpiryAutoBillingResult {
   skippedExisting: number;
   failed: number;
   totalBilled: number;
+  daysBeforeExpiry: number;
+  timezone: string;
+  trigger: 'startup' | 'scheduled' | 'manual';
   errors: string[];
   timestamp: string;
+}
+
+export type FiveDayPreExpiryAutoBillingResult = AutoBillingCycleResult;
+
+export interface AutoBillingCronStatus {
+  cronActive: boolean;
+  daysBeforeExpiry: number;
+  intervalHours: number;
+  timezone: string;
+  lastRunAt: string | null;
+  lastTrigger: 'startup' | 'scheduled' | 'manual' | null;
+  lastScanned: number;
+  lastInvoicesGenerated: number;
+  lastWhatsappSent: number;
+  lastSkippedExisting: number;
+  lastFailed: number;
+  lastTotalBilled: number;
+  nextScheduledRunAt: string | null;
+}
+
+const AUTO_BILLING_INTERVAL_MS = 6 * 60 * 60 * 1000; // Every 6 hours
+const AUTO_BILLING_STARTUP_DELAY_MS = 15_000; // 15 seconds after server startup
+const AUTO_BILLING_PKT_TIMEZONE = 'Asia/Karachi';
+
+let autoBillingCronBootTimer: ReturnType<typeof setTimeout> | null = null;
+let autoBillingCronInterval: ReturnType<typeof setInterval> | null = null;
+let autoBillingInProgress = false;
+
+const autoBillingStatusState: AutoBillingCronStatus = {
+  cronActive: false,
+  daysBeforeExpiry: 3,
+  intervalHours: 6,
+  timezone: AUTO_BILLING_PKT_TIMEZONE,
+  lastRunAt: null,
+  lastTrigger: null,
+  lastScanned: 0,
+  lastInvoicesGenerated: 0,
+  lastWhatsappSent: 0,
+  lastSkippedExisting: 0,
+  lastFailed: 0,
+  lastTotalBilled: 0,
+  nextScheduledRunAt: null,
+};
+
+export function getAutoBillingCycleStatus(): AutoBillingCronStatus {
+  return { ...autoBillingStatusState };
+}
+
+function getPktTodayYmd(nowMs: number): string {
+  const d = new Date(nowMs);
+  try {
+    const parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone: AUTO_BILLING_PKT_TIMEZONE,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).formatToParts(d);
+    const map: Record<string, string> = {};
+    for (const p of parts) map[p.type] = p.value;
+    if (map.year && map.month && map.day) {
+      return `${map.year}-${map.month}-${map.day}`;
+    }
+  } catch {
+    // fallback below
+  }
+  return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-${String(
+    d.getUTCDate()
+  ).padStart(2, '0')}`;
+}
+
+function ymdToUtcMs(ymd: string): number | null {
+  const clean = String(ymd || '').trim().slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(clean)) return null;
+  const [y, m, d] = clean.split('-').map(Number);
+  if (!y || !m || !d) return null;
+  return Date.UTC(y, m - 1, d);
+}
+
+function resolveUpcomingDueYmdForSubscriber(
+  sub: Record<string, any>,
+  todayYmd: string,
+  todayUtcMs: number
+): string | null {
+  const directExpiry = extractYmdString(sub.expiry_date || sub.next_billing_date);
+  if (directExpiry) return directExpiry;
+
+  const rawBillingDay = Number(sub.billing_day ?? sub.billing_anchor_day ?? 0);
+  if (!Number.isFinite(rawBillingDay) || rawBillingDay < 1 || rawBillingDay > 31) {
+    return null;
+  }
+  const [ty, tm] = todayYmd.split('-').map(Number);
+  const daysInThisMonth = new Date(Date.UTC(ty, tm, 0)).getUTCDate();
+  const clampedThis = Math.min(Math.round(rawBillingDay), daysInThisMonth);
+  const candidateThis = `${ty}-${String(tm).padStart(2, '0')}-${String(clampedThis).padStart(2, '0')}`;
+  const candidateThisMs = ymdToUtcMs(candidateThis);
+  if (candidateThisMs !== null && candidateThisMs >= todayUtcMs - 3 * 86_400_000) {
+    return candidateThis;
+  }
+
+  const nextMonthDate = new Date(Date.UTC(ty, tm, 1));
+  const ny = nextMonthDate.getUTCFullYear();
+  const nm = nextMonthDate.getUTCMonth() + 1;
+  const daysInNextMonth = new Date(Date.UTC(ny, nm, 0)).getUTCDate();
+  const clampedNext = Math.min(Math.round(rawBillingDay), daysInNextMonth);
+  return `${ny}-${String(nm).padStart(2, '0')}-${String(clampedNext).padStart(2, '0')}`;
 }
 
 async function safeInsertDueInvoiceServer(
@@ -1070,8 +1178,13 @@ async function safeInsertDueInvoiceServer(
 ): Promise<{ data: any; error: any }> {
   const working: Record<string, any> = { ...payload };
   const optionalCols = new Set([
+    'tenant_id',
     'package_profile',
     'package_name',
+    'base_amount',
+    'discount_amount',
+    'net_amount',
+    'auto_generated',
     'shifted_to_next_month',
     'sub_dealer_id',
     'dealer_id',
@@ -1079,7 +1192,7 @@ async function safeInsertDueInvoiceServer(
   ]);
   let lastResult: { data: any; error: any } = { data: null, error: null };
 
-  for (let attempt = 0; attempt < 8; attempt++) {
+  for (let attempt = 0; attempt < 12; attempt++) {
     const { data, error } = await supabase
       .from('invoices')
       .insert([working])
@@ -1112,30 +1225,35 @@ async function safeInsertDueInvoiceServer(
 }
 
 /**
- * 5-Day Pre-Expiry Auto-Billing & Automated Baileys WhatsApp Delivery Engine:
- * - Scans all active subscribers whose `expiry_date` is within 5 days (`expiry_date - today <= 5 days`)
- *   and who do not already have an open `DUE` invoice for the upcoming cycle.
- * - Generates a monthly `DUE` invoice (`due_date = subscriber.expiry_date`, NEVER extending `expiry_date`).
- * - Immediately auto-delivers the generated invoice via Baileys WhatsApp Gateway with tenant branding & helpline.
+ * Automated 3-Day Pre-Expiry Auto-Billing & Discounted WhatsApp Delivery Engine (`runAutoBillingCycle`):
+ * - Uses Asia/Karachi (PKT) date boundaries.
+ * - Iterates active/billable subscribers (`role = 'CLIENT'`, excluding permanently suspended/disabled accounts).
+ * - Triggers whenever `daysUntilExpiry <= 3` (configurable via `daysBeforeExpiry`, default 3).
+ * - Deduplicates against existing invoices in the same `YYYY-MM` cycle OR within ±10 days of `due_date`
+ *   OR any existing open unpaid monthly invoice.
+ * - Computes exact discounted payable:
+ *     baseRate = subscriber.commercial_rate || subscriber.monthly_fee || packageRate
+ *     discount = subscriber.discount_amount (default 0)
+ *     finalPayable = Math.max(0, baseRate - discount)
+ * - Inserts `DUE` invoice with `amount = finalPayable`, `base_amount`, `discount_amount`, `net_amount`,
+ *   `due_date = subscriber.expiry_date`, and `auto_generated = true`.
+ * - Auto-delivers WhatsApp reminder with exact discounted payable amount.
  */
-export async function runFiveDayPreExpiryAutoBilling(options?: {
+export async function runAutoBillingCycle(options?: {
   supabaseClient?: SupabaseClient | null;
   allowedSubscriberUsernames?: Set<string> | null;
+  tenantId?: string | null;
   daysBeforeExpiry?: number;
   nowMs?: number;
   skipWhatsapp?: boolean;
-}): Promise<FiveDayPreExpiryAutoBillingResult> {
+  trigger?: 'startup' | 'scheduled' | 'manual';
+}): Promise<AutoBillingCycleResult> {
   const nowMs = options?.nowMs ?? Date.now();
-  const nowDate = new Date(nowMs);
-  const nowIso = nowDate.toISOString();
-  const todayYmd =
-    extractYmdString(nowIso) ||
-    `${nowDate.getUTCFullYear()}-${String(nowDate.getUTCMonth() + 1).padStart(2, '0')}-${String(
-      nowDate.getUTCDate()
-    ).padStart(2, '0')}`;
-  const [ty, tm, td] = todayYmd.split('-').map(Number);
-  const todayUtcMs = Date.UTC(ty, (tm || 1) - 1, td || 1);
-  const daysBeforeExpiry = Math.max(1, Math.min(15, Number(options?.daysBeforeExpiry ?? 5)));
+  const nowIso = new Date(nowMs).toISOString();
+  const todayYmd = getPktTodayYmd(nowMs);
+  const todayUtcMs = ymdToUtcMs(todayYmd) ?? Date.now();
+  const daysBeforeExpiry = Math.max(1, Math.min(15, Number(options?.daysBeforeExpiry ?? 3)));
+  const trigger = options?.trigger || 'manual';
 
   const supabase = options?.supabaseClient || getServerSupabase();
   if (!supabase) {
@@ -1149,22 +1267,17 @@ export async function runFiveDayPreExpiryAutoBilling(options?: {
       skippedExisting: 0,
       failed: 0,
       totalBilled: 0,
+      daysBeforeExpiry,
+      timezone: AUTO_BILLING_PKT_TIMEZONE,
+      trigger,
       errors: ['Supabase client not initialized.'],
       timestamp: nowIso,
     };
   }
 
-  const [{ data: clients, error: clientErr }, { data: existingInvoices, error: invErr }] =
-    await Promise.all([
-      supabase.from('portal_users').select('*').eq('role', 'CLIENT'),
-      supabase
-        .from('invoices')
-        .select('id, invoice_no, subscriber_username, amount, paid_amount, status, due_date, created_at'),
-    ]);
-
-  if (clientErr) {
+  if (autoBillingInProgress && trigger !== 'manual') {
     return {
-      success: false,
+      success: true,
       scanned: 0,
       invoicesGenerated: 0,
       sent: 0,
@@ -1173,158 +1286,322 @@ export async function runFiveDayPreExpiryAutoBilling(options?: {
       skippedExisting: 0,
       failed: 0,
       totalBilled: 0,
-      errors: [clientErr.message],
+      daysBeforeExpiry,
+      timezone: AUTO_BILLING_PKT_TIMEZONE,
+      trigger,
+      errors: [],
       timestamp: nowIso,
     };
   }
 
-  const errors: string[] = [];
-  if (invErr) errors.push(`Invoices query warning: ${invErr.message}`);
+  autoBillingInProgress = true;
+  try {
+    const [{ data: clients, error: clientErr }, { data: existingInvoices, error: invErr }] =
+      await Promise.all([
+        supabase.from('portal_users').select('*').eq('role', 'CLIENT'),
+        supabase
+          .from('invoices')
+          .select('id, invoice_no, subscriber_username, amount, paid_amount, status, due_date, created_at, tenant_id'),
+      ]);
 
-  const openNonMaterialByUser = new Set<string>();
-  const existingDueDateKeys = new Set<string>();
-  for (const inv of (existingInvoices || []) as Array<Record<string, any>>) {
-    const uname = String(inv.subscriber_username || '').trim().toLowerCase();
-    if (!uname) continue;
-    const invNoUpper = String(inv.invoice_no || '').trim().toUpperCase();
-    if (invNoUpper.startsWith('INV-MAT-')) continue;
-
-    const st = String(inv.status || '').toUpperCase();
-    const bal = Math.max(0, (Number(inv.amount) || 0) - (Number(inv.paid_amount) || 0));
-    if (st !== 'PAID' && st !== 'CANCELLED' && bal > 0) {
-      openNonMaterialByUser.add(uname);
-    }
-    const dueYmd = extractYmdString(inv.due_date);
-    if (dueYmd) {
-      existingDueDateKeys.add(`${uname}::${dueYmd}`);
-    }
-  }
-
-  const activeClients = ((clients || []) as Array<Record<string, any>>).filter((sub) => {
-    const acc = String(sub.account_status || 'ACTIVE').toUpperCase();
-    const bil = String(sub.billing_status || 'ACTIVE').toUpperCase();
-    if (sub.is_suspended === true) return false;
-    if (['EXPIRED', 'SUSPENDED', 'DELETED', 'PENDING_RECHARGE'].includes(acc)) return false;
-    if (['SUSPENDED_EXPIRED', 'PENDING_RECHARGE'].includes(bil)) return false;
-    const uname = String(sub.username || '').trim().toLowerCase();
-    if (!uname) return false;
-    if (options?.allowedSubscriberUsernames && !options.allowedSubscriberUsernames.has(uname)) {
-      return false;
-    }
-    return true;
-  });
-
-  let invoicesGenerated = 0;
-  let whatsappSent = 0;
-  let skippedExisting = 0;
-  let failed = 0;
-  let totalBilled = 0;
-
-  for (const sub of activeClients) {
-    const uname = String(sub.username || '').trim().toLowerCase();
-    const expiryYmd = extractYmdString(sub.expiry_date || sub.next_billing_date);
-    if (!expiryYmd) continue;
-
-    const [ey, em, ed] = expiryYmd.split('-').map(Number);
-    const expUtcMs = Date.UTC(ey, (em || 1) - 1, ed || 1);
-    const daysUntilExpiry = Math.round((expUtcMs - todayUtcMs) / 86_400_000);
-
-    // Scan active subscribers whose expiry_date is <= 5 days away (and not ancient >30d stale)
-    if (daysUntilExpiry > daysBeforeExpiry || daysUntilExpiry < -30) continue;
-
-    if (openNonMaterialByUser.has(uname) || existingDueDateKeys.has(`${uname}::${expiryYmd}`)) {
-      skippedExisting++;
-      continue;
+    if (clientErr) {
+      return {
+        success: false,
+        scanned: 0,
+        invoicesGenerated: 0,
+        sent: 0,
+        whatsappSent: 0,
+        skipped: 0,
+        skippedExisting: 0,
+        failed: 0,
+        totalBilled: 0,
+        daysBeforeExpiry,
+        timezone: AUTO_BILLING_PKT_TIMEZONE,
+        trigger,
+        errors: [clientErr.message],
+        timestamp: nowIso,
+      };
     }
 
-    const pkgName =
-      String(
-        sub.original_package_profile ||
-          sub.package_profile_name ||
-          sub.package_name ||
-          sub.package_speed ||
-          'Fiber Broadband'
-      ).trim() || 'Fiber Broadband';
+    const errors: string[] = [];
+    if (invErr) errors.push(`Invoices query warning: ${invErr.message}`);
 
-    const amount =
-      Number(sub.monthly_fee) > 0 ? Number(sub.monthly_fee) : resolvePackageRate(pkgName);
-    if (amount <= 0) continue;
+    // Build per-subscriber duplicate detection index:
+    // - Open unpaid/due monthly invoices
+    // - Existing billing cycle months (YYYY-MM)
+    // - Existing invoice due dates (UTC ms for ±10 day window check)
+    const openNonMaterialByUser = new Set<string>();
+    const existingMonthsByUser = new Set<string>();
+    const existingDueMsByUser = new Map<string, number[]>();
 
-    const compactYm = expiryYmd.slice(0, 7).replace('-', '');
-    const invoiceNo = `INV-${compactYm}-${Math.floor(1000 + Math.random() * 9000)}`;
-    const anchorDay = computeBillingAnchorDay(sub as any);
+    for (const inv of (existingInvoices || []) as Array<Record<string, any>>) {
+      const uname = String(inv.subscriber_username || '').trim().toLowerCase();
+      if (!uname) continue;
+      const invNoUpper = String(inv.invoice_no || '').trim().toUpperCase();
+      if (invNoUpper.startsWith('INV-MAT-')) continue;
 
-    const { error: insertErr } = await safeInsertDueInvoiceServer(supabase, {
-      invoice_no: invoiceNo,
-      subscriber_username: uname,
-      assigned_agent_id: null,
-      assigned_agent_name: null,
-      amount,
-      paid_amount: 0,
-      status: 'DUE',
-      due_date: expiryYmd,
-      cycle_day: anchorDay,
-      package_profile: pkgName,
-      package_name: pkgName,
-      dealer_id: sub.dealer_id || null,
-      sub_dealer_id: sub.sub_dealer_id || null,
-      created_at: nowIso,
-    });
+      const st = String(inv.status || '').toUpperCase();
+      const bal = Math.max(0, (Number(inv.amount) || 0) - (Number(inv.paid_amount) || 0));
+      if (st !== 'PAID' && st !== 'CANCELLED' && bal > 0) {
+        openNonMaterialByUser.add(uname);
+      }
 
-    if (insertErr) {
-      failed++;
-      errors.push(`Invoice insert failed for @${uname}: ${insertErr.message || 'Unknown error'}`);
-      continue;
-    }
-
-    invoicesGenerated++;
-    totalBilled += amount;
-    openNonMaterialByUser.add(uname);
-    existingDueDateKeys.add(`${uname}::${expiryYmd}`);
-
-    // Immediately auto-deliver generated monthly DUE invoice via Baileys WhatsApp Gateway
-    if (!options?.skipWhatsapp && sub.phone) {
-      try {
-        const waRes = await baileysManager.sendAutomatedMessage({
-          supabase,
-          subscriber: sub as any,
-          subscriberUsername: uname,
-          eventType: 'INVOICE_GENERATED',
-          messageVars: {
-            subscriberName: String(sub.full_name || sub.username || uname),
-            username: uname,
-            phone: String(sub.phone),
-            packageName: pkgName,
-            invoiceNo,
-            amountDue: amount,
-            totalAmount: amount,
-            dueDate: expiryYmd,
-            expiryDate: expiryYmd,
-          },
-        });
-        if (waRes.status === 'SENT') {
-          whatsappSent++;
-        } else if (waRes.status === 'FAILED') {
-          failed++;
+      const dueYmd = extractYmdString(inv.due_date);
+      if (dueYmd) {
+        existingMonthsByUser.add(`${uname}::${dueYmd.slice(0, 7)}`);
+        const ms = ymdToUtcMs(dueYmd);
+        if (ms !== null) {
+          const arr = existingDueMsByUser.get(uname) || [];
+          arr.push(ms);
+          existingDueMsByUser.set(uname, arr);
         }
-      } catch (waErr: any) {
-        failed++;
-        errors.push(`WhatsApp dispatch error for @${uname}: ${waErr?.message || 'Failed'}`);
       }
     }
-  }
 
-  return {
-    success: true,
-    scanned: activeClients.length,
-    invoicesGenerated,
-    sent: whatsappSent,
-    whatsappSent,
-    skipped: skippedExisting,
-    skippedExisting,
-    failed,
-    totalBilled,
-    errors,
-    timestamp: nowIso,
-  };
+    const cleanTenantFilter = options?.tenantId ? String(options.tenantId).trim().toLowerCase() : null;
+
+    const activeClients = ((clients || []) as Array<Record<string, any>>).filter((sub) => {
+      const acc = String(sub.account_status || 'ACTIVE').toUpperCase();
+      const bil = String(sub.billing_status || 'ACTIVE').toUpperCase();
+      if (sub.is_suspended === true || sub.disabled === true || sub.is_active === false) return false;
+      if (['SUSPENDED', 'DISABLED', 'DELETED', 'PENDING_RECHARGE'].includes(acc)) return false;
+      if (['SUSPENDED_EXPIRED', 'PENDING_RECHARGE'].includes(bil)) return false;
+
+      if (cleanTenantFilter) {
+        const rowTenant = String(sub.tenant_id || 'youth-net').trim().toLowerCase();
+        if (rowTenant !== cleanTenantFilter) return false;
+      }
+
+      const uname = String(sub.username || '').trim().toLowerCase();
+      if (!uname) return false;
+      if (options?.allowedSubscriberUsernames && !options.allowedSubscriberUsernames.has(uname)) {
+        return false;
+      }
+      return true;
+    });
+
+    let invoicesGenerated = 0;
+    let whatsappSent = 0;
+    let skippedExisting = 0;
+    let failed = 0;
+    let totalBilled = 0;
+
+    for (const sub of activeClients) {
+      const uname = String(sub.username || '').trim().toLowerCase();
+      const expiryYmd = resolveUpcomingDueYmdForSubscriber(sub, todayYmd, todayUtcMs);
+      if (!expiryYmd) continue;
+
+      const expUtcMs = ymdToUtcMs(expiryYmd);
+      if (expUtcMs === null) continue;
+      const daysUntilExpiry = Math.round((expUtcMs - todayUtcMs) / 86_400_000);
+
+      // Trigger when 3 days before expiry up to expiry date (and small 3-day grace overlap, never ancient >10d)
+      if (daysUntilExpiry > daysBeforeExpiry || daysUntilExpiry < -3) continue;
+
+      const targetMonthKey = `${uname}::${expiryYmd.slice(0, 7)}`;
+      const existingDates = existingDueMsByUser.get(uname) || [];
+      const hasWithinTenDays = existingDates.some(
+        (existingMs) => Math.abs(existingMs - expUtcMs) <= 10 * 86_400_000
+      );
+
+      if (
+        openNonMaterialByUser.has(uname) ||
+        existingMonthsByUser.has(targetMonthKey) ||
+        hasWithinTenDays
+      ) {
+        skippedExisting++;
+        continue;
+      }
+
+      const pkgName =
+        String(
+          sub.original_package_profile ||
+            sub.package_profile_name ||
+            sub.package_name ||
+            sub.package_speed ||
+            'Fiber Broadband'
+        ).trim() || 'Fiber Broadband';
+
+      const baseRate =
+        Number(sub.commercial_rate) > 0
+          ? Number(sub.commercial_rate)
+          : Number(sub.monthly_fee) > 0
+            ? Number(sub.monthly_fee)
+            : resolvePackageRate(pkgName);
+      const rawDiscount = Number(sub.discount_amount ?? sub.permissions?.monthly_discount ?? 0);
+      const discount = Number.isFinite(rawDiscount) && rawDiscount > 0 ? rawDiscount : 0;
+      const finalPayable = Math.max(0, baseRate - discount);
+
+      if (baseRate <= 0) continue;
+
+      const compactYm = expiryYmd.slice(0, 7).replace('-', '');
+      const invoiceNo = `INV-${compactYm}-${Math.floor(1000 + Math.random() * 9000)}`;
+      const anchorDay = computeBillingAnchorDay(sub as any);
+      const subTenantId = String(sub.tenant_id || cleanTenantFilter || 'youth-net').trim().toLowerCase();
+
+      const { error: insertErr } = await safeInsertDueInvoiceServer(supabase, {
+        tenant_id: subTenantId,
+        invoice_no: invoiceNo,
+        subscriber_username: uname,
+        assigned_agent_id: null,
+        assigned_agent_name: null,
+        amount: finalPayable,
+        base_amount: baseRate,
+        discount_amount: discount,
+        net_amount: finalPayable,
+        auto_generated: true,
+        paid_amount: 0,
+        status: 'DUE',
+        due_date: expiryYmd,
+        cycle_day: anchorDay,
+        package_profile: pkgName,
+        package_name: pkgName,
+        dealer_id: sub.dealer_id || null,
+        sub_dealer_id: sub.sub_dealer_id || null,
+        created_at: nowIso,
+      });
+
+      if (insertErr) {
+        failed++;
+        errors.push(`Invoice insert failed for @${uname}: ${insertErr.message || 'Unknown error'}`);
+        continue;
+      }
+
+      invoicesGenerated++;
+      totalBilled += finalPayable;
+      openNonMaterialByUser.add(uname);
+      existingMonthsByUser.add(targetMonthKey);
+      existingDates.push(expUtcMs);
+      existingDueMsByUser.set(uname, existingDates);
+
+      // Immediately auto-deliver generated monthly DUE invoice via Baileys WhatsApp Gateway
+      if (!options?.skipWhatsapp && sub.phone) {
+        try {
+          const waRes = await baileysManager.sendAutomatedMessage({
+            supabase,
+            subscriber: sub as any,
+            subscriberUsername: uname,
+            eventType: 'INVOICE_GENERATED',
+            messageVars: {
+              subscriberName: String(sub.full_name || sub.username || uname),
+              username: uname,
+              phone: String(sub.phone),
+              packageName: pkgName,
+              invoiceNo,
+              baseAmount: baseRate,
+              discountAmount: discount,
+              amountDue: finalPayable,
+              totalAmount: finalPayable,
+              dueDate: expiryYmd,
+              expiryDate: expiryYmd,
+              daysRemaining: Math.max(0, daysUntilExpiry),
+            },
+          });
+          if (waRes.status === 'SENT') {
+            whatsappSent++;
+          } else if (waRes.status === 'FAILED') {
+            failed++;
+          }
+        } catch (waErr: any) {
+          failed++;
+          errors.push(`WhatsApp dispatch error for @${uname}: ${waErr?.message || 'Failed'}`);
+        }
+      }
+    }
+
+    autoBillingStatusState.lastRunAt = nowIso;
+    autoBillingStatusState.lastTrigger = trigger;
+    autoBillingStatusState.lastScanned = activeClients.length;
+    autoBillingStatusState.lastInvoicesGenerated = invoicesGenerated;
+    autoBillingStatusState.lastWhatsappSent = whatsappSent;
+    autoBillingStatusState.lastSkippedExisting = skippedExisting;
+    autoBillingStatusState.lastFailed = failed;
+    autoBillingStatusState.lastTotalBilled = totalBilled;
+    autoBillingStatusState.daysBeforeExpiry = daysBeforeExpiry;
+    if (autoBillingStatusState.cronActive) {
+      autoBillingStatusState.nextScheduledRunAt = new Date(
+        Date.now() + AUTO_BILLING_INTERVAL_MS
+      ).toISOString();
+    }
+
+    return {
+      success: true,
+      scanned: activeClients.length,
+      invoicesGenerated,
+      sent: whatsappSent,
+      whatsappSent,
+      skipped: skippedExisting,
+      skippedExisting,
+      failed,
+      totalBilled,
+      daysBeforeExpiry,
+      timezone: AUTO_BILLING_PKT_TIMEZONE,
+      trigger,
+      errors,
+      timestamp: nowIso,
+    };
+  } finally {
+    autoBillingInProgress = false;
+  }
+}
+
+export async function runFiveDayPreExpiryAutoBilling(options?: {
+  supabaseClient?: SupabaseClient | null;
+  allowedSubscriberUsernames?: Set<string> | null;
+  tenantId?: string | null;
+  daysBeforeExpiry?: number;
+  nowMs?: number;
+  skipWhatsapp?: boolean;
+  trigger?: 'startup' | 'scheduled' | 'manual';
+}): Promise<AutoBillingCycleResult> {
+  return runAutoBillingCycle({
+    ...options,
+    daysBeforeExpiry: options?.daysBeforeExpiry ?? 3,
+  });
+}
+
+export function startAutoBillingScheduler(supabaseClient: SupabaseClient | null): void {
+  if (autoBillingCronInterval || autoBillingCronBootTimer) return;
+  autoBillingStatusState.cronActive = true;
+  autoBillingStatusState.daysBeforeExpiry = 3;
+  autoBillingStatusState.intervalHours = 6;
+  autoBillingStatusState.nextScheduledRunAt = new Date(
+    Date.now() + AUTO_BILLING_STARTUP_DELAY_MS
+  ).toISOString();
+
+  // Run automatically 15 seconds after server startup
+  autoBillingCronBootTimer = setTimeout(() => {
+    runAutoBillingCycle({
+      supabaseClient,
+      daysBeforeExpiry: 3,
+      trigger: 'startup',
+    })
+      .then((res) => {
+        console.log(
+          `[Auto-Billing Cron][Startup] Scanned ${res.scanned} active subscribers | Generated ${res.invoicesGenerated} invoice(s) | WA Sent: ${res.whatsappSent} | Skipped: ${res.skippedExisting}`
+        );
+      })
+      .catch((err) => {
+        console.warn('[Auto-Billing Cron][Startup] Warning:', err?.message || err);
+      });
+  }, AUTO_BILLING_STARTUP_DELAY_MS);
+  autoBillingCronBootTimer.unref?.();
+
+  // Run automatically every 6 hours via setInterval (Asia/Karachi timezone)
+  autoBillingCronInterval = setInterval(() => {
+    runAutoBillingCycle({
+      supabaseClient,
+      daysBeforeExpiry: 3,
+      trigger: 'scheduled',
+    })
+      .then((res) => {
+        console.log(
+          `[Auto-Billing Cron][6h] Scanned ${res.scanned} active subscribers | Generated ${res.invoicesGenerated} invoice(s) | WA Sent: ${res.whatsappSent} | Skipped: ${res.skippedExisting}`
+        );
+      })
+      .catch((err) => {
+        console.warn('[Auto-Billing Cron][6h] Warning:', err?.message || err);
+      });
+  }, AUTO_BILLING_INTERVAL_MS);
+  autoBillingCronInterval.unref?.();
 }

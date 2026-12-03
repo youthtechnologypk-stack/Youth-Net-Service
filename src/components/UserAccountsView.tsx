@@ -283,6 +283,9 @@ export const UserAccountsView: React.FC<UserAccountsViewProps> = ({
       password: row.password,
       package_speed: row.package_speed,
       monthly_fee: row.monthly_fee,
+      commercial_rate: (row as any).commercial_rate,
+      discount_amount:
+        Number((row as any).discount_amount ?? (row.permissions as any)?.monthly_discount ?? 0) || 0,
       package_volume_gb: row.package_volume_gb,
       cnic: row.cnic,
       address: row.address,
@@ -488,20 +491,42 @@ export const UserAccountsView: React.FC<UserAccountsViewProps> = ({
         account_status: updatedUser.isActive ? 'ACTIVE' : 'SUSPENDED',
         can_access_gis_map: resolvedPerms.gis_map !== 'none',
         gis_map_permission: resolvedPerms.gis_map,
-        permissions: resolvedPerms,
+        permissions:
+          updatedUser.role === 'CLIENT'
+            ? {
+                ...resolvedPerms,
+                monthly_discount: Math.max(0, Number(updatedUser.discount_amount || 0)),
+              }
+            : resolvedPerms,
+        ...(updatedUser.role === 'CLIENT' && typeof updatedUser.discount_amount === 'number'
+          ? { discount_amount: Math.max(0, Number(updatedUser.discount_amount) || 0) }
+          : {}),
+        ...(updatedUser.role === 'CLIENT' && Number(updatedUser.monthly_fee) > 0
+          ? { monthly_fee: Number(updatedUser.monthly_fee) }
+          : {}),
       };
-      const { error: updateErr } = await supabase
-        .from('portal_users')
-        .update(updatePayload)
-        .eq('id', updatedUser.id);
-      if (updateErr && isMissingPermissionsColumnError(updateErr)) {
-        const {
-          can_access_gis_map: _c,
-          gis_map_permission: _p,
-          permissions: _perms,
-          ...legacyPayload
-        } = updatePayload;
-        await supabase.from('portal_users').update(legacyPayload).eq('id', updatedUser.id);
+      const workingUpdate: Record<string, any> = { ...updatePayload };
+      for (let attempt = 0; attempt < 6; attempt++) {
+        const { error: updateErr } = await supabase
+          .from('portal_users')
+          .update(workingUpdate)
+          .eq('id', updatedUser.id);
+        if (!updateErr) break;
+        if (isMissingPermissionsColumnError(updateErr)) {
+          delete workingUpdate.can_access_gis_map;
+          delete workingUpdate.gis_map_permission;
+          delete workingUpdate.permissions;
+          continue;
+        }
+        const msg = String(updateErr.message || '');
+        const colMatch =
+          msg.match(/Could not find the ['"]([a-zA-Z0-9_]+)['"] column/i) ||
+          msg.match(/column\s+["']?([a-zA-Z0-9_]+)["']?\s+/i);
+        if (colMatch?.[1] && colMatch[1] in workingUpdate) {
+          delete workingUpdate[colMatch[1]];
+          continue;
+        }
+        break;
       }
       await updatePortalUserPermissions({
         userId: updatedUser.id,

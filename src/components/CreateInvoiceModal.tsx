@@ -15,7 +15,12 @@ import {
   Check,
   Wifi,
 } from 'lucide-react';
-import { supabase, SupabasePortalUser } from '../services/supabaseClient';
+import {
+  supabase,
+  SupabasePortalUser,
+  computeNetBillingAmounts,
+  resolveSubscriberDiscountAmount,
+} from '../services/supabaseClient';
 import { useCurrency } from '../context/CurrencyContext';
 import { useISP } from '../context/ISPContext';
 import { safeMikrotikFetch } from '../services/mikrotikRestClient';
@@ -122,10 +127,16 @@ export const CreateInvoiceModal: React.FC<CreateInvoiceModalProps> = ({
   // Form states - default Due Date = Current Date + 3 days (editable)
   const [selectedSubscriberUsername, setSelectedSubscriberUsername] = useState<string>(lockedSubscriber);
   const [selectedPackageProfile, setSelectedPackageProfile] = useState<string>('');
-  const [amount, setAmount] = useState<number | string>(2000);
+  const [baseRate, setBaseRate] = useState<number | string>(2000);
+  const [discountAmount, setDiscountAmount] = useState<number | string>(0);
   const [anchorDay, setAnchorDay] = useState<number>(() => new Date().getDate());
   const [dueDate, setDueDate] = useState<string>(() => addDaysYmd(new Date(), 3));
   const [selectedAgentId, setSelectedAgentId] = useState<string>('');
+
+  const billingSummary = useMemo(
+    () => computeNetBillingAmounts(Number(baseRate) || 0, Math.max(0, Number(discountAmount) || 0)),
+    [baseRate, discountAmount]
+  );
 
   // Dropdown & Search states for MikroTik PPPoE secrets & live profiles
   const [secretOptions, setSecretOptions] = useState<PPPoESecretOption[]>([]);
@@ -306,15 +317,31 @@ export const CreateInvoiceModal: React.FC<CreateInvoiceModalProps> = ({
           subscriber: clientMatch,
           mikrotikProfiles: fetchedProfiles,
         });
+        if (clientMatch) {
+          const subDiscount = resolveSubscriberDiscountAmount(clientMatch as any);
+          setDiscountAmount(subDiscount);
+          const subBase =
+            Number((clientMatch as any).commercial_rate) > 0
+              ? Number((clientMatch as any).commercial_rate)
+              : Number(clientMatch.monthly_fee) > 0
+                ? Number(clientMatch.monthly_fee)
+                : 0;
+          if (subBase > 0) {
+            setBaseRate(subBase);
+          }
+        }
         if (resolved.selectedProfile) {
           setSelectedPackageProfile(resolved.selectedProfile);
-          if (!(clientMatch?.monthly_fee && Number(clientMatch.monthly_fee) > 0)) {
+          const hasExplicitBase =
+            Number((clientMatch as any)?.commercial_rate) > 0 ||
+            Number(clientMatch?.monthly_fee) > 0;
+          if (!hasExplicitBase) {
             const tariff = resolvePkrTariffForProfile(resolved.selectedProfile, {
               profilePriceMap,
               packages,
               portalClients: fetchedClients,
             });
-            setAmount(tariff.pricePkr);
+            setBaseRate(tariff.pricePkr);
           }
         }
       }
@@ -346,23 +373,23 @@ export const CreateInvoiceModal: React.FC<CreateInvoiceModalProps> = ({
     }
   };
 
-  // Auto-fill rate, MikroTik profile & monthly anniversary due date helper
+  // Auto-fill rate, user discount, MikroTik profile & monthly anniversary due date helper
   const autoFillRateForSubscriber = async (subUsername: string, fallbackProfile?: string) => {
     try {
       const clean = subUsername.trim().toLowerCase();
       const { data } = await supabase
         .from('portal_users')
-        .select(
-          'monthly_fee, package_speed, original_package_profile, package_name, package_profile_name, installation_date, created_at, billing_anchor_day, next_billing_date'
-        )
+        .select('*')
         .eq('username', clean)
         .maybeSingle();
 
       if (data) {
         const subAnchor = computeBillingAnchorDay(data as any);
         setAnchorDay(subAnchor);
+        setDiscountAmount(resolveSubscriberDiscountAmount(data as any));
+      } else {
+        setDiscountAmount(0);
       }
-      // Keep default Due Date at Current Date + 3 days (editable by admin/dealer)
 
       const resolved = resolvePreselectedInvoiceProfile({
         username: clean,
@@ -376,8 +403,15 @@ export const CreateInvoiceModal: React.FC<CreateInvoiceModalProps> = ({
         setSelectedPackageProfile(resolved.selectedProfile);
       }
 
-      if (data?.monthly_fee && Number(data.monthly_fee) > 0) {
-        setAmount(Number(data.monthly_fee));
+      const explicitRate =
+        Number((data as any)?.commercial_rate) > 0
+          ? Number((data as any).commercial_rate)
+          : Number((data as any)?.monthly_fee) > 0
+            ? Number((data as any).monthly_fee)
+            : 0;
+
+      if (explicitRate > 0) {
+        setBaseRate(explicitRate);
         return;
       }
 
@@ -387,14 +421,15 @@ export const CreateInvoiceModal: React.FC<CreateInvoiceModalProps> = ({
           packages,
           portalClients,
         });
-        setAmount(tariff.pricePkr);
+        setBaseRate(tariff.pricePkr);
         return;
       }
 
-      const rate = resolvePackageRate(data?.package_speed || fallbackProfile);
-      setAmount(rate);
+      const rate = resolvePackageRate((data as any)?.package_speed || fallbackProfile);
+      setBaseRate(rate);
     } catch {
-      setAmount(resolvePackageRate(fallbackProfile));
+      setDiscountAmount(0);
+      setBaseRate(resolvePackageRate(fallbackProfile));
     }
   };
 
@@ -501,9 +536,20 @@ export const CreateInvoiceModal: React.FC<CreateInvoiceModalProps> = ({
       return;
     }
 
-    const numAmount = Number(amount);
-    if (isNaN(numAmount) || numAmount <= 0) {
-      setErrorMessage('Please specify an invoice amount greater than 0.');
+    const rawBaseRate = Number(baseRate);
+    const rawDiscount = Math.max(0, Number(discountAmount) || 0);
+    if (isNaN(rawBaseRate) || rawBaseRate <= 0) {
+      setErrorMessage('Please specify a package rate greater than 0.');
+      return;
+    }
+    const {
+      baseAmount: numBaseAmount,
+      discountAmount: numDiscountAmount,
+      netAmount: numNetAmount,
+    } = computeNetBillingAmounts(rawBaseRate, rawDiscount);
+
+    if (numNetAmount <= 0) {
+      setErrorMessage('Net payable amount must be greater than 0 after discount.');
       return;
     }
 
@@ -535,13 +581,17 @@ export const CreateInvoiceModal: React.FC<CreateInvoiceModalProps> = ({
             created_by_id: loggedInUser?.id || null,
           };
 
-      // 3. Exact database schema payload - calendar-month anniversary cycle + ownership stamp
+      // 3. Exact database schema payload - net payable + base/discount breakdown
       const invoicePayload: Record<string, any> = {
         invoice_no: generatedInvoiceNo,
         subscriber_username: subUsername,
         assigned_agent_id: selectedAgentId || null,
         assigned_agent_name: selectedAgent ? selectedAgent.full_name : null,
-        amount: numAmount,
+        amount: numNetAmount,
+        base_amount: numBaseAmount,
+        discount_amount: numDiscountAmount,
+        net_amount: numNetAmount,
+        auto_generated: false,
         paid_amount: 0,
         status: 'DUE',
         due_date: dueDate, // YYYY-MM-DD
@@ -561,8 +611,6 @@ export const CreateInvoiceModal: React.FC<CreateInvoiceModalProps> = ({
       }
 
       // 5. Generating a DUE invoice must NOT extend validity or activate MikroTik internet.
-      //    Save only the planned non-expiry monthly package profile, monthly_fee & net_balance on the subscriber record
-      //    so it activates automatically for +31 days once the invoice is marked PAID.
       if (cleanProfile) {
         syncSubscriberPackageAndRestoreIfPaid({
           username: subUsername,
@@ -575,15 +623,16 @@ export const CreateInvoiceModal: React.FC<CreateInvoiceModalProps> = ({
         }).catch(() => {});
       }
 
-      // Sync subscriber monthly_fee, assigned_package_profile & net_balance in Supabase (adaptive fallback)
+      // Sync subscriber base monthly_fee, discount_amount, assigned_package_profile & net_balance in Supabase
       try {
         const subPatch: Record<string, any> = {
-          monthly_fee: numAmount,
-          net_balance: numAmount,
+          monthly_fee: numBaseAmount,
+          discount_amount: numDiscountAmount,
+          net_balance: numNetAmount,
           ...(cleanProfile ? { assigned_package_profile: cleanProfile } : {}),
         };
         const workingPatch = { ...subPatch };
-        for (let attempt = 0; attempt < 5; attempt++) {
+        for (let attempt = 0; attempt < 6; attempt++) {
           const { error: patchErr } = await supabase
             .from('portal_users')
             .update(workingPatch)
@@ -612,8 +661,9 @@ export const CreateInvoiceModal: React.FC<CreateInvoiceModalProps> = ({
           customerName: subUsername,
           packageId: cleanProfile || undefined,
           packageName: cleanProfile || undefined,
-          totalAmount: numAmount,
-          baseAmount: numAmount,
+          totalAmount: numNetAmount,
+          baseAmount: numBaseAmount,
+          discountAmount: numDiscountAmount,
           taxAmount: 0,
           status: 'unpaid',
           dueDate: dueDate,
@@ -633,8 +683,10 @@ export const CreateInvoiceModal: React.FC<CreateInvoiceModalProps> = ({
           username: subUsername,
           phone: matchedClient?.phone || undefined,
           invoiceNo: generatedInvoiceNo,
-          amountDue: numAmount,
-          totalAmount: numAmount,
+          amountDue: numNetAmount,
+          totalAmount: numNetAmount,
+          baseAmount: numBaseAmount,
+          discountAmount: numDiscountAmount,
           dueDate,
           expiryDate:
             (matchedClient?.expiry_date ? String(matchedClient.expiry_date).slice(0, 10) : '') ||
@@ -838,7 +890,7 @@ export const CreateInvoiceModal: React.FC<CreateInvoiceModalProps> = ({
                   fallbackPrice: fallbackTariff.pricePkr,
                 });
                 if (matched.pricePkr > 0) {
-                  setAmount(matched.pricePkr);
+                  setBaseRate(matched.pricePkr);
                 }
               }}
               className="w-full bg-slate-900 border border-slate-700 text-cyan-200 font-mono p-2 rounded-lg text-xs focus:outline-none focus:border-cyan-500 cursor-pointer"
@@ -862,11 +914,11 @@ export const CreateInvoiceModal: React.FC<CreateInvoiceModalProps> = ({
             </span>
           </div>
 
-          {/* STEP 2: AMOUNT & DUE DATE */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          {/* STEP 2: PACKAGE RATE, USER DISCOUNT & DUE DATE */}
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
             <div>
               <label className="block text-slate-300 font-bold mb-1 font-mono">
-                Invoice Amount ({currencySymbol}) *
+                Package Rate ({currencySymbol}) *
               </label>
               <div className="relative flex items-center">
                 <span className="absolute left-3 text-slate-500 font-mono">Rs.</span>
@@ -875,13 +927,33 @@ export const CreateInvoiceModal: React.FC<CreateInvoiceModalProps> = ({
                   required
                   min="1"
                   step="any"
-                  value={amount}
-                  onChange={(e) => setAmount(e.target.value)}
+                  value={baseRate}
+                  onChange={(e) => setBaseRate(e.target.value)}
                   className="w-full bg-slate-900 border border-slate-700 text-white font-mono font-bold pl-10 pr-3 py-2 rounded-lg text-xs focus:outline-none focus:border-cyan-500"
                 />
               </div>
               <span className="text-[10px] text-slate-500 font-mono mt-0.5 block">
-                Standard monthly broadband charge
+                Base monthly package rate
+              </span>
+            </div>
+
+            <div>
+              <label className="block text-slate-300 font-bold mb-1 font-mono">
+                User Discount (Rs.)
+              </label>
+              <div className="relative flex items-center">
+                <span className="absolute left-3 text-slate-500 font-mono">Rs.</span>
+                <input
+                  type="number"
+                  min="0"
+                  step="any"
+                  value={discountAmount}
+                  onChange={(e) => setDiscountAmount(e.target.value)}
+                  className="w-full bg-slate-900 border border-slate-700 text-emerald-300 font-mono font-bold pl-10 pr-3 py-2 rounded-lg text-xs focus:outline-none focus:border-emerald-500"
+                />
+              </div>
+              <span className="text-[10px] text-emerald-400/80 font-mono mt-0.5 block">
+                Auto-loaded from profile
               </span>
             </div>
 
@@ -900,7 +972,7 @@ export const CreateInvoiceModal: React.FC<CreateInvoiceModalProps> = ({
                 />
               </div>
               <span className="text-[10px] text-cyan-400/90 font-mono mt-0.5 block">
-                Default: Today + 3 days (editable) • +3-day post-due grace
+                Default: Today + 3 days
               </span>
             </div>
           </div>
@@ -928,14 +1000,23 @@ export const CreateInvoiceModal: React.FC<CreateInvoiceModalProps> = ({
           </div>
 
           {/* TOTAL SUMMARY CARD */}
-          <div className="p-3.5 rounded-xl bg-slate-950 border border-slate-800 flex items-center justify-between">
+          <div className="p-3.5 rounded-xl bg-slate-950 border border-slate-800 flex items-center justify-between gap-3">
             <div>
-              <span className="text-[11px] text-slate-400 font-mono uppercase block">Total Payable Bill</span>
-              <span className="text-xl font-bold font-mono text-cyan-300">
-                {formatCurrency(Number(amount) || 0)}
+              <span className="text-[11px] text-slate-400 font-mono uppercase block">
+                Net Payable Bill (Rate − Discount)
               </span>
+              <span className="text-xl font-bold font-mono text-cyan-300">
+                {formatCurrency(billingSummary.netAmount)}
+              </span>
+              {billingSummary.discountAmount > 0 && (
+                <span className="text-[11px] text-emerald-400 font-mono block mt-0.5">
+                  Package: Rs. {billingSummary.baseAmount.toLocaleString()} | Discount: -Rs.{' '}
+                  {billingSummary.discountAmount.toLocaleString()} | Net: Rs.{' '}
+                  {billingSummary.netAmount.toLocaleString()}
+                </span>
+              )}
             </div>
-            <div className="text-right">
+            <div className="text-right shrink-0">
               <span className="px-2 py-0.5 rounded text-[10px] font-mono font-bold bg-rose-950 text-rose-300 border border-rose-800">
                 Initial Status: DUE
               </span>

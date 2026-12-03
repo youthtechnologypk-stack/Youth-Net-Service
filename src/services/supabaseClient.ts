@@ -267,6 +267,8 @@ export interface SupabasePortalUser {
   package_speed?: string | null;
   package_volume_gb?: number | null;
   monthly_fee?: number | null;
+  commercial_rate?: number | null;
+  discount_amount?: number | null;
   onu_device_model?: string | null;
   onu_mac?: string | null;
   onu_pon_serial?: string | null;
@@ -274,6 +276,7 @@ export interface SupabasePortalUser {
   drop_wire_meters?: number | null;
   patch_cord_qty?: number | null;
   installation_date?: string | null;
+  billing_day?: number | null;
   billing_anchor_day?: number | null;
   billing_cycle_mode?: 'fixed_day' | 'rolling_31' | string | null;
   next_billing_date?: string | null;
@@ -396,14 +399,52 @@ export interface SupabaseInvoice {
   package_profile?: string | null;
   package_name?: string | null;
   amount: number;
+  base_amount?: number | null;
+  discount_amount?: number | null;
+  net_amount?: number | null;
+  auto_generated?: boolean | null;
   paid_amount?: number;
-  status: 'DUE' | 'PARTIAL' | 'PAID' | 'OVERDUE';
+  status: 'DUE' | 'PARTIAL' | 'PAID' | 'OVERDUE' | 'UNPAID';
   due_date: string;
   cycle_day: number;
   shifted_to_next_month?: boolean | null;
   notes?: string | null;
   paid_at?: string | null;
   created_at?: string;
+}
+
+export const DISCOUNT_AND_AUTOBILLING_MIGRATION_SQL = `-- Per-Subscriber Monthly Discount & Automated 3-Day Pre-Expiry Billing Schema Migration
+ALTER TABLE public.portal_users
+  ADD COLUMN IF NOT EXISTS discount_amount NUMERIC DEFAULT 0;
+
+ALTER TABLE public.invoices
+  ADD COLUMN IF NOT EXISTS base_amount NUMERIC,
+  ADD COLUMN IF NOT EXISTS discount_amount NUMERIC DEFAULT 0,
+  ADD COLUMN IF NOT EXISTS net_amount NUMERIC,
+  ADD COLUMN IF NOT EXISTS auto_generated BOOLEAN DEFAULT FALSE;
+
+NOTIFY pgrst, 'reload schema';`;
+
+export function resolveSubscriberDiscountAmount(subscriber?: Record<string, any> | null): number {
+  if (!subscriber || typeof subscriber !== 'object') return 0;
+  const raw =
+    subscriber.discount_amount ??
+    subscriber.permissions?.monthly_discount ??
+    0;
+  const num = Number(raw);
+  return Number.isFinite(num) && num > 0 ? Math.round(num * 100) / 100 : 0;
+}
+
+export function computeNetBillingAmounts(baseRateInput: number, discountInput: number): {
+  baseAmount: number;
+  discountAmount: number;
+  netAmount: number;
+} {
+  const baseAmount = Math.max(0, Number.isFinite(Number(baseRateInput)) ? Number(baseRateInput) : 0);
+  const rawDiscount = Math.max(0, Number.isFinite(Number(discountInput)) ? Number(discountInput) : 0);
+  const discountAmount = Math.min(baseAmount, rawDiscount);
+  const netAmount = Math.max(0, baseAmount - rawDiscount);
+  return { baseAmount, discountAmount: rawDiscount, netAmount };
 }
 
 export interface SupabasePaymentTransaction {

@@ -4,6 +4,8 @@ import {
   SupabasePaymentAccount,
   SupabasePortalUser,
   SupabaseWhatsappBillingConfig,
+  computeNetBillingAmounts,
+  resolveSubscriberDiscountAmount,
   supabase,
 } from '../services/supabaseClient';
 import { parseFlexibleDate } from './dateFilter';
@@ -289,6 +291,8 @@ export function buildPreExpiryReminderMessage(params: {
   expiryDate: string;
   invoiceNo: string;
   amountDue: number;
+  baseAmount?: number;
+  discountAmount?: number;
   activePaymentAccounts: SupabasePaymentAccount[];
   supportWhatsapp?: string | null;
 }): string {
@@ -297,13 +301,25 @@ export function buildPreExpiryReminderMessage(params: {
   const supportNo =
     (params.supportWhatsapp || '').trim() || tenant.helpline_phone || DEFAULT_SUPPORT_WHATSAPP;
   const accountsBlock = formatPaymentAccountsBulletList(params.activePaymentAccounts);
+  const netPayable = Math.max(0, Math.round(Number(params.amountDue || 0)));
+  const discountAmt = Math.max(0, Math.round(Number(params.discountAmount || 0)));
+  const baseAmt =
+    Number(params.baseAmount) > 0
+      ? Math.round(Number(params.baseAmount))
+      : discountAmt > 0
+        ? netPayable + discountAmt
+        : netPayable;
+  const breakdownLine =
+    discountAmt > 0
+      ? `\n*Billing Breakdown:* Package: Rs. ${baseAmt.toLocaleString()} | Discount: Rs. ${discountAmt.toLocaleString()} | Net Payable: Rs. ${netPayable.toLocaleString()}`
+      : '';
 
   return `*${brandName.toUpperCase()} — Billing & Expiry Reminder* 🌐
 Dear *${params.fullName}* (\`${params.username}\`),
 Your *${params.packageSpeed}* internet package will expire in *${params.daysRemaining} day(s)* on *${params.expiryDate}*.
 
 *Invoice #:* ${params.invoiceNo}
-*Payable Amount:* Rs. ${Number(params.amountDue || 0).toLocaleString()}
+*Payable Amount:* Rs. ${netPayable.toLocaleString()}${breakdownLine}
 
 *Online Payment Accounts:*
 ${accountsBlock}
@@ -368,6 +384,8 @@ export interface PreExpiryReminderItem {
   invoiceId?: string;
   invoiceNo: string;
   amountDue: number;
+  baseAmount: number;
+  discountAmount: number;
   accountStatus: string;
 }
 
@@ -425,9 +443,36 @@ export function buildPreExpiryReminderQueue(params: {
     const daysRemaining = computeDaysUntilDate(targetDate);
     if (daysRemaining === null || daysRemaining < 0 || daysRemaining > maxDays) continue;
 
-    const amountDue = unpaidInv
-      ? Math.max(0, (Number(unpaidInv.amount) || 0) - (Number(unpaidInv.paid_amount) || 0))
-      : Number(sub.monthly_fee) || 0;
+    const subBase =
+      Number((sub as any).commercial_rate) > 0
+        ? Number((sub as any).commercial_rate)
+        : Number(sub.monthly_fee) || 0;
+    const subDiscount = resolveSubscriberDiscountAmount(sub);
+
+    let amountDue = 0;
+    let baseAmount = subBase;
+    let discountAmount = 0;
+
+    if (unpaidInv) {
+      amountDue = Math.max(0, (Number(unpaidInv.amount) || 0) - (Number(unpaidInv.paid_amount) || 0));
+      const invDiscount = Math.max(0, Number((unpaidInv as any).discount_amount) || 0);
+      const invBase = Number((unpaidInv as any).base_amount) || 0;
+      if (invDiscount > 0) {
+        discountAmount = invDiscount;
+        baseAmount = invBase > 0 ? invBase : (Number(unpaidInv.amount) || 0) + invDiscount;
+      } else if (subDiscount > 0 && subBase > 0 && Math.round(Number(unpaidInv.amount) || 0) === Math.max(0, Math.round(subBase - subDiscount))) {
+        discountAmount = subDiscount;
+        baseAmount = subBase;
+      } else {
+        discountAmount = 0;
+        baseAmount = invBase > 0 ? invBase : Number(unpaidInv.amount) || 0;
+      }
+    } else {
+      const calc = computeNetBillingAmounts(subBase, subDiscount);
+      amountDue = calc.netAmount;
+      baseAmount = calc.baseAmount;
+      discountAmount = calc.discountAmount;
+    }
 
     queue.push({
       key: `sub-${sub.id}-${uname}`,
@@ -441,6 +486,8 @@ export function buildPreExpiryReminderQueue(params: {
       invoiceId: unpaidInv?.id,
       invoiceNo: unpaidInv?.invoice_no || 'UPCOMING-RENEWAL',
       amountDue,
+      baseAmount,
+      discountAmount,
       accountStatus: statusUpper,
     });
   }
@@ -452,6 +499,13 @@ export function buildPreExpiryReminderQueue(params: {
     if (daysRemaining === null || daysRemaining < 0 || daysRemaining > maxDays) continue;
     const sub = subByUsername[uname];
     const amountDue = Math.max(0, (Number(inv.amount) || 0) - (Number(inv.paid_amount) || 0));
+    const invDiscount = Math.max(0, Number((inv as any).discount_amount) || 0);
+    const invBase =
+      Number((inv as any).base_amount) > 0
+        ? Number((inv as any).base_amount)
+        : invDiscount > 0
+          ? (Number(inv.amount) || 0) + invDiscount
+          : Number(inv.amount) || 0;
 
     queue.push({
       key: `inv-${inv.id}`,
@@ -465,6 +519,8 @@ export function buildPreExpiryReminderQueue(params: {
       invoiceId: inv.id,
       invoiceNo: inv.invoice_no,
       amountDue,
+      baseAmount: invBase,
+      discountAmount: invDiscount,
       accountStatus: (sub?.account_status || 'ACTIVE').toUpperCase(),
     });
   }

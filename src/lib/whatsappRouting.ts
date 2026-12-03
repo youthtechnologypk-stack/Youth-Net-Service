@@ -348,6 +348,8 @@ export interface AutomatedMessageTemplateVars {
   accountRole?: string | null;
   packageName?: string | null;
   monthlyFee?: number | null;
+  baseAmount?: number | null;
+  discountAmount?: number | null;
   amountDue?: number | null;
   amountPaid?: number | null;
   totalAmount?: number | null;
@@ -390,10 +392,18 @@ export function buildAutomatedWhatsAppMessage(vars: AutomatedMessageTemplateVars
   const supportLine = vars.supportPhone ? `\nSupport Helpline: ${vars.supportPhone}` : '';
   const paymentBlock = formatPaymentAccountLines(vars.paymentAccounts);
 
-  const primaryAmount =
+  const discountAmt = Math.max(0, Math.round(Number(vars.discountAmount ?? 0)));
+  const rawPrimaryAmount =
     vars.eventType === 'PAYMENT_RESTORED' || vars.eventType === 'AGENT_PAYMENT_RECEIPT'
       ? Math.round(Number(vars.amountPaid ?? vars.totalAmount ?? vars.amountDue ?? 0))
       : Math.round(Number(vars.amountDue ?? vars.totalAmount ?? vars.monthlyFee ?? 0));
+  const primaryAmount = Math.max(0, rawPrimaryAmount);
+  const baseAmt =
+    Number(vars.baseAmount) > 0
+      ? Math.round(Number(vars.baseAmount))
+      : discountAmt > 0
+        ? primaryAmount + discountAmt
+        : primaryAmount;
 
   const renderValues = {
     client_name: clientName,
@@ -401,6 +411,10 @@ export function buildAutomatedWhatsAppMessage(vars: AutomatedMessageTemplateVars
     password: vars.password || 'As configured',
     package: vars.packageName || vars.accountRole || 'Fiber Broadband',
     amount: primaryAmount,
+    bill_amount: primaryAmount,
+    net_amount: primaryAmount,
+    base_amount: baseAmt,
+    discount_amount: discountAmt,
     due_date: vars.dueDate || vars.expiryDate || 'Current Cycle',
     grace_date: vars.graceDate || vars.dueDate || 'Within 3 days',
     expiry_date: vars.expiryDate || vars.dueDate || 'Active',
@@ -434,6 +448,15 @@ export function buildAutomatedWhatsAppMessage(vars: AutomatedMessageTemplateVars
         ? customText
         : DEFAULT_TEMPLATE_MAP[templateKey];
     let rendered = renderWhatsAppTemplate(templateBody, renderValues);
+    if (
+      discountAmt > 0 &&
+      (vars.eventType === 'INVOICE_GENERATED' ||
+        vars.eventType === 'PRE_EXPIRY_3D' ||
+        vars.eventType === 'GRACE_PERIOD_3D') &&
+      !rendered.includes('Net Payable:')
+    ) {
+      rendered += `\n• *Billing Breakdown:* Package: Rs. ${baseAmt.toLocaleString()} | Discount: Rs. ${discountAmt.toLocaleString()} | Net Payable: Rs. ${primaryAmount.toLocaleString()}`;
+    }
     const prevUnpaid = Math.max(0, Math.round(Number(vars.previousUnpaidBalance || 0)));
     if (vars.eventType === 'INVOICE_GENERATED' && prevUnpaid > 0) {
       const combinedDue = Math.round(primaryAmount + prevUnpaid);

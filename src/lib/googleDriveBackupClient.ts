@@ -37,6 +37,30 @@ export interface DriveBackupStatusResponse {
   error?: string;
 }
 
+export interface DriveBackupLogEntry {
+  id: string;
+  tenant_id: string;
+  file_name: string;
+  file_url: string | null;
+  csv_url?: string | null;
+  created_at: string;
+  trigger_type: 'manual' | 'scheduled';
+  record_counts: DriveBackupCounts | null;
+  total_records?: number;
+}
+
+export interface DriveBackupHistoryResponse {
+  ok: boolean;
+  success?: boolean;
+  tenantId?: string;
+  configured?: boolean;
+  schedule?: string;
+  history?: DriveBackupLogEntry[];
+  backups?: DriveBackupLogEntry[];
+  latest?: DriveBackupLogEntry | null;
+  error?: string;
+}
+
 export interface TriggerDriveBackupResponse {
   ok: boolean;
   success?: boolean;
@@ -48,6 +72,7 @@ export interface TriggerDriveBackupResponse {
   backedUpAt?: string | null;
   trigger?: 'manual' | 'scheduled';
   counts?: DriveBackupCounts | null;
+  backupLog?: DriveBackupLogEntry | null;
   error?: string;
 }
 
@@ -151,6 +176,13 @@ async function fetchBackupApi<T>(path: string, init: RequestInit = {}): Promise<
 
 export async function apiGetGoogleDriveBackupStatus(): Promise<DriveBackupStatusResponse> {
   return fetchBackupApi<DriveBackupStatusResponse>('/api/backup/google-drive/status', {
+    method: 'GET',
+  });
+}
+
+export async function apiGetGoogleDriveBackupHistory(limit = 25): Promise<DriveBackupHistoryResponse> {
+  const safeLimit = Math.min(Math.max(Number(limit) || 25, 1), 100);
+  return fetchBackupApi<DriveBackupHistoryResponse>(`/api/backup/history?limit=${safeLimit}`, {
     method: 'GET',
   });
 }

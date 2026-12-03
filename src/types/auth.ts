@@ -40,6 +40,8 @@ export interface UserAccount {
   sendWhatsAppNotice?: boolean;
   package_speed?: string; // Subscribed speed tier (e.g. "20 Mbps")
   monthly_fee?: number; // Monthly fee in PKR
+  commercial_rate?: number; // Custom commercial package rate in PKR
+  discount_amount?: number; // Monthly per-subscriber discount in PKR (default 0)
   package_volume_gb?: number; // FUP data limit in GB (e.g. 1500)
   cnic?: string;
   address?: string;
