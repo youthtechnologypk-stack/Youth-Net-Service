@@ -2000,14 +2000,184 @@ app.put('/api/users/:id/permissions', async (req: Request, res: Response) => {
 });
 
 /**
- * GET /api/mikrotik/profiles
- * Fetch dynamic PPPoE profiles from MikroTik (/ppp/profile/print) with Hybrid Mode fallback
+ * Shared real PPPoE profile & commercial tariff loader for /api/profiles and /api/mikrotik/profiles.
+ * Strictly loads live RouterOS /ppp/profile + real saved Supabase/PostgreSQL packages & tariffs.
+ * Never injects hardcoded dummy packages.
  */
-app.get('/api/mikrotik/profiles', async (req: Request, res: Response) => {
-  try {
-    const routerId = String(req.query.routerId || '');
-    let creds = routerId ? await getRouterCredentials(routerId) : null;
+const SYSTEM_MIKROTIK_PROFILES = new Set([
+  'default',
+  'default-encryption',
+  'expire',
+  'expired',
+  'expired-16-pool',
+  'walled-garden',
+  'walled_garden',
+]);
 
+const DUMMY_PROFILE_NAMES = new Set([
+  '50m_turbo_profile',
+  '100m_gigafiber_profile',
+  '25m_starter_profile',
+  '200m_ultra_corporate',
+  '20m_home_profile',
+  '100m_ultra_profile',
+  '300m_enterprise_profile',
+  'walled_garden_pool',
+  '20 mbps home starter',
+  '50 mbps turbo gamer',
+  '100 mbps ultra stream',
+  '300 mbps enterprise lease',
+  'walled garden restricted (512kbps)',
+  '5m_home',
+  '10m_standard',
+  '20m_ultra',
+  '50m_gaming',
+  '100m_enterprise',
+]);
+
+const DUMMY_PROFILE_IDS = new Set(['pkg-1', 'pkg-2', 'pkg-3', 'pkg-4', 'pkg-wg']);
+
+function isExcludedSystemOrDummyProfile(name?: string | null, id?: string | null): boolean {
+  const cleanName = String(name || '').trim().toLowerCase();
+  const cleanId = String(id || '').trim().toLowerCase();
+  if (!cleanName) return true;
+  if (cleanId && DUMMY_PROFILE_IDS.has(cleanId)) return true;
+  if (DUMMY_PROFILE_NAMES.has(cleanName)) return true;
+  if (SYSTEM_MIKROTIK_PROFILES.has(cleanName)) return true;
+  if (isExpiryOrBlockedProfile(cleanName)) return true;
+  return false;
+}
+
+async function loadRealProfilesAndTariffsForRequest(req: Request): Promise<{
+  source: 'mikrotik' | 'database' | 'empty';
+  profiles: Array<{
+    id: string;
+    name: string;
+    profile_name: string;
+    rateLimit: string;
+    rate_limit: string;
+    commercial_rate: number;
+    pricePkr: number;
+    source: string;
+  }>;
+}> {
+  const rawRouterId = String(req.query.routerId || '').trim();
+  const rawTenantId = String(req.headers['x-tenant-id'] || 'youth-net')
+    .trim()
+    .replace(/[^a-zA-Z0-9_-]/g, '') || 'youth-net';
+
+  const tariffMap = new Map<string, number>();
+  const recordTariff = (rawName: unknown, rawPrice: unknown) => {
+    const clean = String(rawName || '').trim();
+    const num = Math.round(Number(rawPrice));
+    if (clean && !isExcludedSystemOrDummyProfile(clean) && Number.isFinite(num) && num > 0) {
+      tariffMap.set(clean.toLowerCase(), num);
+    }
+  };
+
+  // 1. Load real saved tariffs/packages from Supabase (tenant-scoped when applicable)
+  const dbProfiles: Array<{
+    id: string;
+    name: string;
+    rateLimit: string;
+    commercialRate: number;
+    source: string;
+  }> = [];
+
+  try {
+    const settingsId = rawTenantId !== 'youth-net' ? `global:${rawTenantId}` : 'global';
+    const [tariffsRes, settingsRes] = await Promise.all([
+      serverSupabase.from('package_tariffs').select('*'),
+      serverSupabase.from('system_settings').select('config').eq('id', settingsId).maybeSingle(),
+    ]);
+
+    if (!settingsRes.error && settingsRes.data?.config && typeof settingsRes.data.config === 'object') {
+      const cfg = settingsRes.data.config as Record<string, any>;
+      const pkgMap = cfg.package_tariffs || cfg.packageTariffs;
+      if (pkgMap && typeof pkgMap === 'object') {
+        for (const [k, v] of Object.entries(pkgMap)) {
+          recordTariff(k, v);
+          if (!isExcludedSystemOrDummyProfile(k) && Number(v) > 0) {
+            dbProfiles.push({
+              id: `tariff-${k.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`,
+              name: k.trim(),
+              rateLimit: '',
+              commercialRate: Math.round(Number(v)),
+              source: 'system_settings',
+            });
+          }
+        }
+      }
+    }
+
+    if (!tariffsRes.error && Array.isArray(tariffsRes.data)) {
+      for (const row of tariffsRes.data as Array<Record<string, any>>) {
+        const rowTenant = row.tenant_id ? String(row.tenant_id).trim() : null;
+        if (rowTenant && rowTenant !== rawTenantId && !(rawTenantId === 'youth-net' && !rowTenant)) {
+          continue;
+        }
+        const profName = String(row.profile_name || '').trim();
+        const rateVal = Math.round(Number(row.monthly_rate ?? row.monthly_price ?? row.price_pkr ?? 0));
+        if (!isExcludedSystemOrDummyProfile(profName) && rateVal > 0) {
+          recordTariff(profName, rateVal);
+          dbProfiles.push({
+            id: String(row.id || `pt-${profName}`),
+            name: profName,
+            rateLimit: String(row.rate_limit || '').trim(),
+            commercialRate: rateVal,
+            source: 'package_tariffs',
+          });
+        }
+      }
+    }
+  } catch {
+    // Non-fatal if Supabase tables are unreachable or optional
+  }
+
+  // 2. Load real packages from local PostgreSQL/JSON repository (excluding dummy seed packages)
+  try {
+    const repoPackages = await getAllPackagesFromDb();
+    for (const pkg of repoPackages) {
+      const profName = String(pkg.mikrotikProfile || pkg.name || '').trim();
+      if (isExcludedSystemOrDummyProfile(profName, pkg.id)) continue;
+      if (isExcludedSystemOrDummyProfile(pkg.name, pkg.id)) continue;
+      const rateLimit =
+        (pkg as any).rateLimit ||
+        (pkg.uploadSpeedMbps && pkg.downloadSpeedMbps
+          ? `${pkg.uploadSpeedMbps}M/${pkg.downloadSpeedMbps}M`
+          : '');
+      const price = Math.round(Number(pkg.priceMonthly || 0));
+      if (price > 0) recordTariff(profName, price);
+      dbProfiles.push({
+        id: pkg.id,
+        name: profName,
+        rateLimit: String(rateLimit || '').trim(),
+        commercialRate: price > 0 ? price : tariffMap.get(profName.toLowerCase()) || 0,
+        source: 'packages_db',
+      });
+    }
+  } catch {
+    // ignore local repo error
+  }
+
+  // 3. Query live MikroTik router (/ppp/profile/print)
+  const mergedMap = new Map<
+    string,
+    {
+      id: string;
+      name: string;
+      profile_name: string;
+      rateLimit: string;
+      rate_limit: string;
+      commercial_rate: number;
+      pricePkr: number;
+      source: string;
+    }
+  >();
+
+  let mikrotikSuccess = false;
+  try {
+    let creds = rawRouterId ? await getRouterCredentials(rawRouterId) : null;
     if (!creds) {
       const routers = await getAllRouters();
       if (routers.length > 0) {
@@ -2016,44 +2186,117 @@ app.get('/api/mikrotik/profiles', async (req: Request, res: Response) => {
     }
 
     if (creds) {
-      try {
-        const result = await getMikrotikProfiles({
-          host: creds.host,
-          port: creds.port,
-          username: creds.username,
-          password: creds.password,
-          useSsl: creds.useSsl,
-        });
+      const mkRes = await getMikrotikProfiles({
+        host: creds.host,
+        port: creds.port,
+        username: creds.username,
+        password: creds.password,
+        useSsl: creds.useSsl,
+      });
 
-        if (result.success && Array.isArray(result.profiles) && result.profiles.length > 0) {
-          return res.json(result);
+      if (mkRes.success && Array.isArray(mkRes.profiles)) {
+        mikrotikSuccess = true;
+        for (const p of mkRes.profiles) {
+          const profName = String(p?.name || '').trim();
+          if (isExcludedSystemOrDummyProfile(profName, p?.id)) continue;
+          const rateLimit = String((p as any)?.['rate-limit'] || p?.rateLimit || '').trim();
+          const price = tariffMap.get(profName.toLowerCase()) || 0;
+          mergedMap.set(profName.toLowerCase(), {
+            id: String(p?.id || profName),
+            name: profName,
+            profile_name: profName,
+            rateLimit,
+            rate_limit: rateLimit,
+            commercial_rate: price,
+            pricePkr: price,
+            source: 'mikrotik',
+          });
         }
-      } catch (e: any) {
-        console.warn('Physical profile print timed out, falling back to hybrid profiles:', e.message);
       }
     }
+  } catch (e: any) {
+    console.warn('Live MikroTik profile print skipped:', e?.message || e);
+  }
 
-    // Hybrid Mode Carrier Profiles Fallback
-    const fallbackProfiles = [
-      { id: 'p-50m', name: '50M_Turbo_Profile', rateLimit: '50M/50M' },
-      { id: 'p-100m', name: '100M_GigaFiber_Profile', rateLimit: '100M/100M' },
-      { id: 'p-25m', name: '25M_Starter_Profile', rateLimit: '25M/25M' },
-      { id: 'p-200m', name: '200M_Ultra_Corporate', rateLimit: '200M/200M' },
-      { id: 'p-def', name: 'default', rateLimit: '10M/10M' },
-    ];
+  // 4. Merge DB/tariff records (adding rate/price to router profiles or supplying real DB profiles if router offline)
+  for (const item of dbProfiles) {
+    const key = item.name.toLowerCase();
+    const existing = mergedMap.get(key);
+    if (existing) {
+      if (!existing.rateLimit && item.rateLimit) {
+        existing.rateLimit = item.rateLimit;
+        existing.rate_limit = item.rateLimit;
+      }
+      if (existing.commercial_rate <= 0 && item.commercialRate > 0) {
+        existing.commercial_rate = item.commercialRate;
+        existing.pricePkr = item.commercialRate;
+      }
+    } else if (!mikrotikSuccess || mergedMap.size === 0 || item.source === 'packages_db') {
+      mergedMap.set(key, {
+        id: item.id,
+        name: item.name,
+        profile_name: item.name,
+        rateLimit: item.rateLimit,
+        rate_limit: item.rateLimit,
+        commercial_rate: item.commercialRate,
+        pricePkr: item.commercialRate,
+        source: item.source,
+      });
+    }
+  }
 
-    res.json({ success: true, mode: 'hybrid', profiles: fallbackProfiles });
-  } catch (err: any) {
-    console.warn('Fetch profiles fallback to hybrid:', err.message);
-    res.json({
+  const profiles = Array.from(mergedMap.values());
+  const source: 'mikrotik' | 'database' | 'empty' = mikrotikSuccess
+    ? 'mikrotik'
+    : profiles.length > 0
+    ? 'database'
+    : 'empty';
+
+  return { source, profiles };
+}
+
+/**
+ * GET /api/profiles
+ * Fetch live PPPoE Profiles / Packages from active MikroTik router and real database tables (no dummy plans).
+ */
+app.get('/api/profiles', async (req: Request, res: Response) => {
+  try {
+    const result = await loadRealProfilesAndTariffsForRequest(req);
+    return res.json({
       success: true,
-      mode: 'hybrid',
-      profiles: [
-        { id: 'p-50m', name: '50M_Turbo_Profile', rateLimit: '50M/50M' },
-        { id: 'p-100m', name: '100M_GigaFiber_Profile', rateLimit: '100M/100M' },
-        { id: 'p-25m', name: '25M_Starter_Profile', rateLimit: '25M/25M' },
-        { id: 'p-def', name: 'default', rateLimit: '10M/10M' },
-      ],
+      source: result.source,
+      profiles: result.profiles,
+    });
+  } catch (err: any) {
+    console.error('Error fetching /api/profiles:', err);
+    return res.status(500).json({
+      success: false,
+      source: 'empty',
+      profiles: [],
+      error: err?.message || 'Failed to fetch live profiles',
+    });
+  }
+});
+
+/**
+ * GET /api/mikrotik/profiles
+ * Fetch dynamic PPPoE profiles from MikroTik (/ppp/profile/print) or real DB packages (no dummy plans).
+ */
+app.get('/api/mikrotik/profiles', async (req: Request, res: Response) => {
+  try {
+    const result = await loadRealProfilesAndTariffsForRequest(req);
+    return res.json({
+      success: true,
+      mode: result.source,
+      profiles: result.profiles,
+    });
+  } catch (err: any) {
+    console.warn('Fetch /api/mikrotik/profiles error:', err?.message || err);
+    return res.status(500).json({
+      success: false,
+      mode: 'empty',
+      profiles: [],
+      error: err?.message || 'Failed to fetch MikroTik profiles',
     });
   }
 });

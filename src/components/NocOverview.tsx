@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import {
   Activity,
   Users,
@@ -20,6 +20,7 @@ import {
   Wallet,
   TrendingUp,
   TrendingDown,
+  Calendar,
 } from 'lucide-react';
 import { useISP } from '../context/ISPContext';
 import { useCurrency } from '../context/CurrencyContext';
@@ -37,7 +38,17 @@ import {
   SupabasePaymentTransaction,
   SupabasePortalUser,
 } from '../services/supabaseClient';
-import { createDefaultDateFilter } from '../lib/dateFilter';
+import {
+  createDefaultDateFilter,
+  formatPktDateLabel,
+  formatPktMonthLabel,
+  getCurrentPktMonthKey,
+  getCurrentPktYearKey,
+  getTodayPktDateKey,
+  toPktDateKey,
+  toPktMonthKey,
+  toPktYearKey,
+} from '../lib/dateFilter';
 import { computeProfitLossSummary } from '../lib/profitLoss';
 import { getStoredUser } from '../lib/auth';
 import {
@@ -93,6 +104,12 @@ export const NocOverview: React.FC<NocOverviewProps> = ({
   const [resellerScope, setResellerScope] = useState<ResellerScope | null>(null);
   const [scopedPortalClientCount, setScopedPortalClientCount] = useState<number>(0);
   const [scopedSupabaseInvoices, setScopedSupabaseInvoices] = useState<SupabaseInvoice[] | null>(null);
+  const [liveSupabaseInvoices, setLiveSupabaseInvoices] = useState<SupabaseInvoice[] | null>(null);
+  const [liveSupabasePayments, setLiveSupabasePayments] = useState<SupabasePaymentTransaction[]>([]);
+  const [revenuePeriod, setRevenuePeriod] = useState<'daily' | 'monthly' | 'yearly' | 'all_time'>('daily');
+  const [selectedRevenueDate, setSelectedRevenueDate] = useState<string>(() => getTodayPktDateKey());
+  const [selectedRevenueMonth, setSelectedRevenueMonth] = useState<string>(() => getCurrentPktMonthKey());
+  const [selectedRevenueYear, setSelectedRevenueYear] = useState<string>(() => getCurrentPktYearKey());
   const [provisionedSecretsCount, setProvisionedSecretsCount] = useState<number>(0);
   const [monthlyNetProfitState, setMonthlyNetProfitState] = useState<{
     loaded: boolean;
@@ -164,6 +181,9 @@ export const NocOverview: React.FC<NocOverviewProps> = ({
         } else {
           setScopedSupabaseInvoices(null);
         }
+
+        setLiveSupabaseInvoices(effectiveInvoices);
+        setLiveSupabasePayments(effectivePayments);
 
         const summary = computeProfitLossSummary({
           invoices: effectiveInvoices,
@@ -334,26 +354,146 @@ export const NocOverview: React.FC<NocOverviewProps> = ({
     : activeCount;
   const offlineCount = Math.max(0, totalSubscribersCount - activeCount);
 
-  const totalDueAmount = safeInvoices
-    .filter((i) => (i?.status || '').toLowerCase() !== 'paid')
-    .reduce((sum, i) => {
-      const amt = Number(i?.totalAmount ?? (i as any)?.amount ?? 0);
-      const paid = Number((i as any)?.paid_amount ?? 0);
-      return sum + Math.max(0, amt - paid);
-    }, 0);
+  const todayPktKey = getTodayPktDateKey();
+  const currentPktYear = getCurrentPktYearKey();
 
-  const totalMonthlyBilled = safeInvoices.reduce(
-    (sum, i) => sum + (Number(i?.totalAmount ?? (i as any)?.amount) || 0),
-    0
-  );
+  const availableRevenueYears = useMemo(() => {
+    const years = new Set<string>([currentPktYear, selectedRevenueYear]);
+    const invSource = liveSupabaseInvoices !== null ? liveSupabaseInvoices : safeInvoices;
+    for (const inv of invSource as any[]) {
+      const y = toPktYearKey(inv?.created_at || inv?.due_date || inv?.paid_at);
+      if (y) years.add(y);
+    }
+    for (const tx of liveSupabasePayments) {
+      const y = toPktYearKey(tx?.payment_date || tx?.created_at);
+      if (y) years.add(y);
+    }
+    return Array.from(years).sort((a, b) => b.localeCompare(a));
+  }, [liveSupabaseInvoices, safeInvoices, liveSupabasePayments, currentPktYear, selectedRevenueYear]);
 
-  const totalCollected = safeInvoices.reduce((sum, i) => {
-    const st = (i?.status || '').toLowerCase();
-    const amt = Number(i?.totalAmount ?? (i as any)?.amount ?? 0);
-    const paid = Number((i as any)?.paid_amount ?? 0);
-    if (st === 'paid') return sum + (paid > 0 ? paid : amt);
-    return sum + paid;
-  }, 0);
+  const periodRevenueStats = useMemo(() => {
+    const invSource = (liveSupabaseInvoices !== null ? liveSupabaseInvoices : safeInvoices) as any[];
+    const txSource = liveSupabasePayments || [];
+
+    const matchesPeriod = (rawDate?: string | null): boolean => {
+      if (revenuePeriod === 'all_time') return true;
+      if (!rawDate) return false;
+      if (revenuePeriod === 'daily') return toPktDateKey(rawDate) === selectedRevenueDate;
+      if (revenuePeriod === 'monthly') return toPktMonthKey(rawDate) === selectedRevenueMonth;
+      if (revenuePeriod === 'yearly') return toPktYearKey(rawDate) === selectedRevenueYear;
+      return true;
+    };
+
+    const totalCreditedInTxByInvoiceId: Record<string, number> = {};
+    let collectedAmount = 0;
+    let collectedTxCount = 0;
+
+    for (const tx of txSource) {
+      const amt = Number(tx?.amount_paid) || 0;
+      if (amt <= 0) continue;
+      if (tx?.invoice_id) {
+        totalCreditedInTxByInvoiceId[tx.invoice_id] =
+          (totalCreditedInTxByInvoiceId[tx.invoice_id] || 0) + amt;
+      }
+      if (matchesPeriod(tx?.payment_date || tx?.created_at)) {
+        collectedAmount += amt;
+        collectedTxCount += 1;
+      }
+    }
+
+    let billedAmount = 0;
+    let billedInvoiceCount = 0;
+    let pendingDuesAmount = 0;
+    let unpaidInvoiceCount = 0;
+
+    for (const inv of invSource) {
+      const totalAmt = Number(inv?.amount ?? inv?.totalAmount ?? 0) || 0;
+      const statusUpper = String(inv?.status || '').toUpperCase();
+      const rawPaid = Number(inv?.paid_amount);
+      const paidAmt =
+        Number.isFinite(rawPaid) && rawPaid > 0
+          ? rawPaid
+          : statusUpper === 'PAID'
+          ? totalAmt
+          : 0;
+
+      if (matchesPeriod(inv?.created_at || inv?.due_date)) {
+        billedAmount += totalAmt;
+        billedInvoiceCount += 1;
+        const unpaid = Math.max(0, totalAmt - paidAmt);
+        if (statusUpper !== 'PAID' && unpaid > 0) {
+          pendingDuesAmount += unpaid;
+          unpaidInvoiceCount += 1;
+        }
+      }
+
+      // Include legacy invoice paid_amount not backed by payment_transactions without double-counting
+      const txCredited = inv?.id ? totalCreditedInTxByInvoiceId[inv.id] || 0 : 0;
+      const residualPaid = Math.max(0, paidAmt - txCredited);
+      if (residualPaid > 0 && matchesPeriod(inv?.paid_at || inv?.created_at || inv?.due_date)) {
+        collectedAmount += residualPaid;
+        collectedTxCount += 1;
+      }
+    }
+
+    const recoveryBase = billedAmount > 0 ? billedAmount : collectedAmount + pendingDuesAmount;
+    const recoveryPct =
+      recoveryBase > 0 ? Math.min(100, Math.round((collectedAmount / recoveryBase) * 1000) / 10) : 0;
+
+    const isToday = revenuePeriod === 'daily' && selectedRevenueDate === todayPktKey;
+    const periodContextLabel =
+      revenuePeriod === 'daily'
+        ? `${isToday ? 'Today · ' : ''}${formatPktDateLabel(selectedRevenueDate)} (PKT)`
+        : revenuePeriod === 'monthly'
+        ? `${formatPktMonthLabel(selectedRevenueMonth)} (PKT)`
+        : revenuePeriod === 'yearly'
+        ? `Year ${selectedRevenueYear} (PKT)`
+        : 'All-Time Ledger';
+
+    const metricPrefix =
+      revenuePeriod === 'daily'
+        ? isToday
+          ? "Today's"
+          : 'Daily'
+        : revenuePeriod === 'monthly'
+        ? 'Monthly'
+        : revenuePeriod === 'yearly'
+        ? 'Yearly'
+        : 'All-Time';
+
+    const recoveryPrefix =
+      revenuePeriod === 'daily'
+        ? 'Daily'
+        : revenuePeriod === 'monthly'
+        ? 'Monthly'
+        : revenuePeriod === 'yearly'
+        ? 'Yearly'
+        : 'All-Time';
+
+    return {
+      billedAmount,
+      billedInvoiceCount,
+      collectedAmount,
+      collectedTxCount,
+      pendingDuesAmount,
+      unpaidInvoiceCount,
+      recoveryPct,
+      periodContextLabel,
+      metricPrefix,
+      recoveryPrefix,
+      hasAnyInvoices: invSource.length > 0,
+      isToday,
+    };
+  }, [
+    liveSupabaseInvoices,
+    safeInvoices,
+    liveSupabasePayments,
+    revenuePeriod,
+    selectedRevenueDate,
+    selectedRevenueMonth,
+    selectedRevenueYear,
+    todayPktKey,
+  ]);
 
   const urgentComplaints = safeComplaints.filter(
     (c) =>
@@ -455,8 +595,8 @@ export const NocOverview: React.FC<NocOverviewProps> = ({
       {/* Active Outage Warning Banner if any active (with minimize and full update modal) */}
       <OutageBanner onNavigateTab={onNavigateTab} />
 
-      {/* Top 6 Carrier Metric Cards */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6 gap-3.5">
+      {/* Top 5 Carrier Metric Cards */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5 gap-3.5">
         {/* Card 1: PPPoE Subscribers - Primary: Total Registered Secrets, Subtext: Active Online & Offline */}
         <div className="bg-slate-900/90 border border-slate-800 p-4 rounded-xl relative overflow-hidden">
           <div className="flex items-center justify-between">
@@ -507,43 +647,6 @@ export const NocOverview: React.FC<NocOverviewProps> = ({
             <span className="font-mono text-slate-400">
               <ArrowDownLeft className="w-3.5 h-3.5 text-emerald-400 inline" /> RX: {currentWanRx} Mbps
             </span>
-          </div>
-        </div>
-
-        {/* Card 3: Monthly Billing & Recovery - Based on localStorage invoices */}
-        <div className="bg-slate-900/90 border border-slate-800 p-4 rounded-xl relative overflow-hidden">
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-semibold text-slate-400 uppercase tracking-wider">
-              Billed Revenue &amp; Recovery
-            </span>
-            <CreditCard className="w-4 h-4 text-indigo-400" />
-          </div>
-          <div className="mt-2 flex items-baseline gap-2">
-            <span className="text-2xl font-bold font-mono text-white">
-              {formatCurrency(totalCollected, 0)}
-            </span>
-            <span className="text-xs text-slate-400 font-mono">
-              {safeInvoices.length > 0 ? `of ${formatCurrency(totalMonthlyBilled, 0)} billed` : 'No invoices generated'}
-            </span>
-          </div>
-          <div className="mt-3 flex items-center justify-between text-xs text-slate-400 pt-2 border-t border-slate-800">
-            {safeInvoices.length > 0 ? (
-              <>
-                <span className="text-rose-400 font-medium font-mono">
-                  Overdue: {formatCurrency(totalDueAmount, 1)}
-                </span>
-                <span className="text-emerald-400 font-medium">
-                  {Math.round((totalCollected / (totalMonthlyBilled || 1)) * 100)}% Collected
-                </span>
-              </>
-            ) : (
-              <span
-                onClick={() => onNavigateTab('billing')}
-                className="text-cyan-400 hover:text-cyan-300 cursor-pointer flex items-center gap-1 font-mono"
-              >
-                + Create First Invoice &rarr;
-              </span>
-            )}
           </div>
         </div>
 
@@ -643,6 +746,213 @@ export const NocOverview: React.FC<NocOverviewProps> = ({
           </div>
         </div>
       </div>
+
+      {/* Period-Filtered Revenue & Recovery Widget (Daily PKT default, Monthly, Yearly, All-Time) */}
+      <section className="bg-[#F8FAFC] dark:bg-slate-900/90 border border-[#D5DEE8] dark:border-slate-800 rounded-2xl p-4 sm:p-5 shadow-[0_1px_2px_rgba(15,23,42,0.04)] dark:shadow-lg space-y-4">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 pb-3 border-b border-[#D5DEE8] dark:border-slate-800">
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <CreditCard className="w-4 h-4 text-[#3730A3] dark:text-indigo-400 shrink-0" />
+              <h3 className="text-sm font-bold text-[#1E293B] dark:text-white tracking-tight">
+                Revenue &amp; Recovery
+              </h3>
+              <span className="text-[11px] font-mono font-medium px-2 py-0.5 rounded-md bg-[#EEF2FF] text-[#3730A3] border border-[#C7D2FE] dark:bg-indigo-500/15 dark:text-indigo-300 dark:border-indigo-500/30 whitespace-nowrap">
+                {periodRevenueStats.periodContextLabel}
+              </span>
+            </div>
+            <p className="text-xs text-[#64748B] dark:text-slate-400 mt-1">
+              Live invoice billing, recovered collections, and unpaid dues scoped to PKT (Asia/Karachi).
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <div
+              role="tablist"
+              aria-label="Revenue period filter"
+              className="inline-flex items-center gap-1 p-1 rounded-xl bg-[#F1F5F9] dark:bg-slate-950 border border-[#CBD5E1] dark:border-slate-800"
+            >
+              {(
+                [
+                  { id: 'daily', label: 'Daily' },
+                  { id: 'monthly', label: 'Monthly' },
+                  { id: 'yearly', label: 'Yearly' },
+                  { id: 'all_time', label: 'All-Time' },
+                ] as const
+              ).map((tab) => {
+                const active = revenuePeriod === tab.id;
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={active}
+                    onClick={() => setRevenuePeriod(tab.id)}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer whitespace-nowrap shrink-0 ${
+                      active
+                        ? 'bg-[#EEF2FF] text-[#3730A3] border border-[#C7D2FE] shadow-xs dark:bg-indigo-500/20 dark:text-indigo-200 dark:border-indigo-400/50'
+                        : 'text-[#475569] hover:text-[#1E293B] hover:bg-[#E2E8F0]/60 border border-transparent dark:text-slate-400 dark:hover:text-slate-200 dark:hover:bg-slate-800/70'
+                    }`}
+                  >
+                    {tab.label}
+                  </button>
+                );
+              })}
+            </div>
+
+            {revenuePeriod === 'daily' && (
+              <div className="flex items-center gap-1.5 shrink-0">
+                <label className="relative flex items-center">
+                  <Calendar className="w-3.5 h-3.5 text-[#64748B] dark:text-slate-400 absolute left-2.5 pointer-events-none" />
+                  <input
+                    type="date"
+                    aria-label="Select date for daily revenue"
+                    value={selectedRevenueDate}
+                    onChange={(e) => {
+                      if (e.target.value) setSelectedRevenueDate(e.target.value);
+                    }}
+                    className="pl-8 pr-2.5 py-1.5 rounded-xl bg-[#F1F5F9] dark:bg-slate-950 border border-[#CBD5E1] dark:border-slate-700 text-xs font-mono text-[#1E293B] dark:text-slate-100 focus:outline-none focus:border-[#3B66F5] dark:focus:border-indigo-400"
+                  />
+                </label>
+                {!periodRevenueStats.isToday && (
+                  <button
+                    type="button"
+                    onClick={() => setSelectedRevenueDate(todayPktKey)}
+                    className="px-2.5 py-1.5 rounded-xl bg-[#EEF2FF] hover:bg-[#E0E7FF] text-[#3730A3] border border-[#C7D2FE] dark:bg-indigo-950/70 dark:hover:bg-indigo-900/70 dark:text-indigo-200 dark:border-indigo-700/60 text-xs font-semibold cursor-pointer whitespace-nowrap shrink-0 transition"
+                  >
+                    Today
+                  </button>
+                )}
+              </div>
+            )}
+
+            {revenuePeriod === 'monthly' && (
+              <input
+                type="month"
+                aria-label="Select month for monthly revenue"
+                value={selectedRevenueMonth}
+                onChange={(e) => {
+                  if (e.target.value) setSelectedRevenueMonth(e.target.value);
+                }}
+                className="px-3 py-1.5 rounded-xl bg-[#F1F5F9] dark:bg-slate-950 border border-[#CBD5E1] dark:border-slate-700 text-xs font-mono text-[#1E293B] dark:text-slate-100 focus:outline-none focus:border-[#3B66F5] dark:focus:border-indigo-400 shrink-0"
+              />
+            )}
+
+            {revenuePeriod === 'yearly' && (
+              <select
+                aria-label="Select year for yearly revenue"
+                value={selectedRevenueYear}
+                onChange={(e) => setSelectedRevenueYear(e.target.value)}
+                className="px-3 py-1.5 rounded-xl bg-[#F1F5F9] dark:bg-slate-950 border border-[#CBD5E1] dark:border-slate-700 text-xs font-mono font-semibold text-[#1E293B] dark:text-slate-100 focus:outline-none focus:border-[#3B66F5] dark:focus:border-indigo-400 shrink-0 cursor-pointer"
+              >
+                {availableRevenueYears.map((yr) => (
+                  <option key={yr} value={yr}>
+                    {yr}
+                  </option>
+                ))}
+              </select>
+            )}
+
+            <button
+              type="button"
+              onClick={() => onNavigateTab('billing')}
+              className="px-2.5 py-1.5 rounded-xl bg-[#F1F5F9] hover:bg-[#E2E8F0] text-[#3730A3] border border-[#CBD5E1] dark:bg-slate-800 dark:hover:bg-slate-700 dark:text-cyan-300 dark:border-slate-700 text-xs font-semibold cursor-pointer whitespace-nowrap shrink-0 transition"
+            >
+              Billing Ledger &rarr;
+            </button>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+          {/* Badge 1: Billed */}
+          <div className="bg-[#F1F5F9] dark:bg-slate-950/75 border border-[#CBD5E1] dark:border-slate-800 rounded-xl p-3.5 flex flex-col justify-between gap-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] font-semibold uppercase tracking-wider text-[#475569] dark:text-slate-400">
+                {periodRevenueStats.metricPrefix} Billed
+              </span>
+              <span className="text-[11px] font-mono px-2 py-0.5 rounded-md bg-[#E2E8F0] text-[#334155] dark:bg-slate-800 dark:text-slate-300 tabular-nums">
+                {periodRevenueStats.billedInvoiceCount} inv
+              </span>
+            </div>
+            <div className="text-xl sm:text-2xl font-bold font-mono tabular-nums text-[#1E293B] dark:text-white">
+              {formatCurrency(periodRevenueStats.billedAmount, 0)}
+            </div>
+            <div className="text-[11px] text-[#64748B] dark:text-slate-400">
+              {periodRevenueStats.billedInvoiceCount > 0
+                ? `${periodRevenueStats.billedInvoiceCount} invoice${periodRevenueStats.billedInvoiceCount === 1 ? '' : 's'} generated`
+                : 'No invoices generated in period'}
+            </div>
+          </div>
+
+          {/* Badge 2: Collected / Recovered */}
+          <div className="bg-[#ECFDF5] dark:bg-emerald-950/25 border border-[#A7F3D0] dark:border-emerald-800/60 rounded-xl p-3.5 flex flex-col justify-between gap-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] font-semibold uppercase tracking-wider text-[#166534] dark:text-emerald-300">
+                {periodRevenueStats.metricPrefix} Collected / Recovered
+              </span>
+              <span className="text-[11px] font-mono px-2 py-0.5 rounded-md bg-[#D1FAE5] text-[#166534] dark:bg-emerald-900/60 dark:text-emerald-300 tabular-nums">
+                {periodRevenueStats.collectedTxCount} pmt
+              </span>
+            </div>
+            <div className="text-xl sm:text-2xl font-bold font-mono tabular-nums text-[#14532D] dark:text-emerald-300">
+              {formatCurrency(periodRevenueStats.collectedAmount, 0)}
+            </div>
+            <div className="text-[11px] text-[#166534]/85 dark:text-emerald-400/80">
+              {periodRevenueStats.collectedTxCount > 0
+                ? `${periodRevenueStats.collectedTxCount} verified receipt${periodRevenueStats.collectedTxCount === 1 ? '' : 's'}`
+                : 'No payments recorded in period'}
+            </div>
+          </div>
+
+          {/* Badge 3: Pending Dues */}
+          <div className="bg-[#FEF2F2] dark:bg-rose-950/25 border border-[#FECACA] dark:border-rose-800/60 rounded-xl p-3.5 flex flex-col justify-between gap-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] font-semibold uppercase tracking-wider text-[#991B1B] dark:text-rose-300">
+                {periodRevenueStats.metricPrefix} Pending Dues
+              </span>
+              <span className="text-[11px] font-mono px-2 py-0.5 rounded-md bg-[#FEE2E2] text-[#991B1B] dark:bg-rose-900/60 dark:text-rose-300 tabular-nums">
+                {periodRevenueStats.unpaidInvoiceCount} due
+              </span>
+            </div>
+            <div className="text-xl sm:text-2xl font-bold font-mono tabular-nums text-[#7F1D1D] dark:text-rose-300">
+              {formatCurrency(periodRevenueStats.pendingDuesAmount, 0)}
+            </div>
+            <div className="text-[11px] text-[#991B1B]/85 dark:text-rose-400/80">
+              {periodRevenueStats.unpaidInvoiceCount > 0
+                ? `${periodRevenueStats.unpaidInvoiceCount} unpaid/partial invoice${periodRevenueStats.unpaidInvoiceCount === 1 ? '' : 's'}`
+                : 'Zero unpaid balance in period'}
+            </div>
+          </div>
+
+          {/* Badge 4: Recovery % */}
+          <div className="bg-[#EEF2FF] dark:bg-indigo-950/25 border border-[#C7D2FE] dark:border-indigo-800/60 rounded-xl p-3.5 flex flex-col justify-between gap-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] font-semibold uppercase tracking-wider text-[#3730A3] dark:text-indigo-300">
+                {periodRevenueStats.recoveryPrefix} Recovery %
+              </span>
+              <TrendingUp className="w-3.5 h-3.5 text-[#3730A3] dark:text-indigo-400 shrink-0" />
+            </div>
+            <div className="text-xl sm:text-2xl font-bold font-mono tabular-nums text-[#312E81] dark:text-indigo-200">
+              {periodRevenueStats.recoveryPct.toFixed(
+                Number.isInteger(periodRevenueStats.recoveryPct) ? 0 : 1
+              )}
+              %
+            </div>
+            <div className="space-y-1">
+              <div className="w-full h-1.5 rounded-full bg-[#C7D2FE]/60 dark:bg-slate-800 overflow-hidden">
+                <div
+                  className="h-full rounded-full bg-[#3B66F5] dark:bg-indigo-400 transition-all duration-300"
+                  style={{ width: `${Math.min(100, Math.max(0, periodRevenueStats.recoveryPct))}%` }}
+                />
+              </div>
+              <div className="text-[11px] text-[#4338CA]/85 dark:text-indigo-300/80 font-mono tabular-nums">
+                {periodRevenueStats.billedAmount > 0
+                  ? `${formatCurrency(periodRevenueStats.collectedAmount, 0)} / ${formatCurrency(periodRevenueStats.billedAmount, 0)}`
+                  : 'Collection ratio vs billed'}
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
 
       {/* Upgraded Modern NOC & Financial Charts Suite */}
       <ModernNocAnalyticsSuite

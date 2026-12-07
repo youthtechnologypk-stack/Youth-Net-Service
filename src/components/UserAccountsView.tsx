@@ -281,7 +281,12 @@ export const UserAccountsView: React.FC<UserAccountsViewProps> = ({
       area: row.area || row.assignedArea || 'Saddar Node',
       assignedArea: row.assignedArea || row.area || 'Saddar Node',
       password: row.password,
-      package_speed: row.package_speed,
+      package_speed:
+        (row as any).assigned_package_profile ||
+        (row as any).original_package_profile ||
+        (row as any).package_profile_name ||
+        (row as any).package_name ||
+        row.package_speed,
       monthly_fee: row.monthly_fee,
       commercial_rate: (row as any).commercial_rate,
       discount_amount:
@@ -502,11 +507,23 @@ export const UserAccountsView: React.FC<UserAccountsViewProps> = ({
           ? { discount_amount: Math.max(0, Number(updatedUser.discount_amount) || 0) }
           : {}),
         ...(updatedUser.role === 'CLIENT' && Number(updatedUser.monthly_fee) > 0
-          ? { monthly_fee: Number(updatedUser.monthly_fee) }
+          ? {
+              monthly_fee: Number(updatedUser.monthly_fee),
+              commercial_rate: Number(updatedUser.commercial_rate || updatedUser.monthly_fee),
+            }
+          : {}),
+        ...(updatedUser.role === 'CLIENT' && String(updatedUser.package_speed || '').trim()
+          ? {
+              package_speed: String(updatedUser.package_speed).trim(),
+              package_name: String(updatedUser.package_speed).trim(),
+              package_profile_name: String(updatedUser.package_speed).trim(),
+              original_package_profile: String(updatedUser.package_speed).trim(),
+              assigned_package_profile: String(updatedUser.package_speed).trim(),
+            }
           : {}),
       };
       const workingUpdate: Record<string, any> = { ...updatePayload };
-      for (let attempt = 0; attempt < 6; attempt++) {
+      for (let attempt = 0; attempt < 10; attempt++) {
         const { error: updateErr } = await supabase
           .from('portal_users')
           .update(workingUpdate)

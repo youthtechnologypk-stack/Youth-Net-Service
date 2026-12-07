@@ -141,3 +141,105 @@ export function describeDateFilter(filter: DateFilterState): string {
   const e = filter.endDate || '...';
   return `${s} to ${e}`;
 }
+
+const PKT_TIMEZONE = 'Asia/Karachi';
+
+export function getPktDateParts(date: Date = new Date()): {
+  year: string;
+  month: string;
+  day: string;
+  ymd: string;
+  ym: string;
+} {
+  try {
+    const parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone: PKT_TIMEZONE,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).formatToParts(date);
+    const year = parts.find((p) => p.type === 'year')?.value || String(date.getFullYear());
+    const month = parts.find((p) => p.type === 'month')?.value || String(date.getMonth() + 1).padStart(2, '0');
+    const day = parts.find((p) => p.type === 'day')?.value || String(date.getDate()).padStart(2, '0');
+    return {
+      year,
+      month,
+      day,
+      ymd: `${year}-${month}-${day}`,
+      ym: `${year}-${month}`,
+    };
+  } catch {
+    const pktMs = date.getTime() + 5 * 60 * 60 * 1000;
+    const d = new Date(pktMs);
+    const year = String(d.getUTCFullYear());
+    const month = String(d.getUTCMonth() + 1).padStart(2, '0');
+    const day = String(d.getUTCDate()).padStart(2, '0');
+    return {
+      year,
+      month,
+      day,
+      ymd: `${year}-${month}-${day}`,
+      ym: `${year}-${month}`,
+    };
+  }
+}
+
+export function getTodayPktDateKey(): string {
+  return getPktDateParts(new Date()).ymd;
+}
+
+export function getCurrentPktMonthKey(): string {
+  return getPktDateParts(new Date()).ym;
+}
+
+export function getCurrentPktYearKey(): string {
+  return getPktDateParts(new Date()).year;
+}
+
+export function toPktDateKey(raw?: string | null): string | null {
+  if (!raw) return null;
+  const trimmed = String(raw).trim();
+  if (!trimmed) return null;
+  const dateOnlyMatch = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (dateOnlyMatch) {
+    return `${dateOnlyMatch[1]}-${dateOnlyMatch[2]}-${dateOnlyMatch[3]}`;
+  }
+  const parsed = new Date(trimmed);
+  if (isNaN(parsed.getTime())) return null;
+  return getPktDateParts(parsed).ymd;
+}
+
+export function toPktMonthKey(raw?: string | null): string | null {
+  const ymd = toPktDateKey(raw);
+  return ymd ? ymd.slice(0, 7) : null;
+}
+
+export function toPktYearKey(raw?: string | null): string | null {
+  const ymd = toPktDateKey(raw);
+  return ymd ? ymd.slice(0, 4) : null;
+}
+
+export function formatPktDateLabel(ymd: string): string {
+  const match = String(ymd || '').match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!match) return ymd;
+  const d = new Date(Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3]), 7, 0, 0));
+  return d.toLocaleDateString('en-US', {
+    timeZone: PKT_TIMEZONE,
+    weekday: 'short',
+    month: 'short',
+    day: 'numeric',
+    year: 'numeric',
+  });
+}
+
+export function formatPktMonthLabel(ym: string): string {
+  const match = String(ym || '').match(/^(\d{4})-(\d{2})$/);
+  if (!match) return ym;
+  const d = new Date(Date.UTC(Number(match[1]), Number(match[2]) - 1, 15, 7, 0, 0));
+  return d.toLocaleDateString('en-US', {
+    timeZone: PKT_TIMEZONE,
+    month: 'short',
+    year: 'numeric',
+  });
+}
+

@@ -81,7 +81,9 @@ import {
 } from '../lib/billingAndNetwork';
 import {
   buildLiveMikrotikPlanOptions,
+  fetchLivePackageOptions,
   isExpiryOrBlockedProfile,
+  LiveMikrotikPlanOption,
   resolvePkrTariffForProfile,
   upsertOrigPkgComment,
 } from '../lib/mikrotikProfileSync';
@@ -245,9 +247,9 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
     billingCycleMode: 'fixed_day' as BillingCycleMode,
     billingCycleDay: new Date().getDate(),
     accountStatus: 'ACTIVE' as 'ACTIVE' | 'EXPIRED' | 'SUSPENDED',
-    packageSpeed: '30 Mbps',
+    packageSpeed: '',
     packageVolumeGb: 1500,
-    monthlyFee: 2500,
+    monthlyFee: 0,
     onuDeviceModel: '',
     onuMac: '',
     onuPonSerial: '',
@@ -261,6 +263,8 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
   const [isPushingToMikrotik, setIsPushingToMikrotik] = useState<boolean>(false);
   const [liveMkProfiles, setLiveMkProfiles] = useState<Array<{ name: string; rateLimit?: string }>>([]);
   const [freshTariffMap, setFreshTariffMap] = useState<Record<string, number>>({});
+  const [livePlanOptions, setLivePlanOptions] = useState<LiveMikrotikPlanOption[]>([]);
+  const [isLoadingPackages, setIsLoadingPackages] = useState<boolean>(false);
   const [isManualRecharging, setIsManualRecharging] = useState<boolean>(false);
   const [isManualRechargeModalOpen, setIsManualRechargeModalOpen] = useState<boolean>(false);
   const [manualRechargeCustomDate, setManualRechargeCustomDate] = useState<string>('');
@@ -509,7 +513,7 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
           billingCycleMode: resolvedCycle.mode,
           billingCycleDay: resolvedCycle.cycleDay,
           accountStatus: (userData.account_status as any) || 'ACTIVE',
-          packageSpeed: resolvedProfile || '4 MB - Local',
+          packageSpeed: resolvedProfile || '',
           packageVolumeGb: userData.package_volume_gb || 1500,
           monthlyFee: initialMonthlyFee,
           onuDeviceModel: userData.onu_device_model || '',
@@ -753,21 +757,35 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
     fetchAllProfileData();
   }, [cleanUsername, activeRouter?.id]);
 
-  // Refresh authoritative package tariffs from Supabase system_settings / package_tariffs when opening Edit Modal
+  const loadEditModalPackages = async (assignedName?: string) => {
+    setIsLoadingPackages(true);
+    try {
+      const res = await fetchLivePackageOptions({
+        router: activeRouter,
+        assignedProfileName: assignedName ?? (editForm.packageSpeed || null),
+        profilePriceMap,
+        dynamicPppProfiles,
+        packages,
+      });
+      if (res.rawProfiles.length > 0) {
+        setLiveMkProfiles(res.rawProfiles);
+      }
+      if (Object.keys(res.configuredTariffs).length > 0) {
+        setFreshTariffMap(res.configuredTariffs);
+      }
+      setLivePlanOptions(res.options);
+    } catch {
+      setLivePlanOptions([]);
+    } finally {
+      setIsLoadingPackages(false);
+    }
+  };
+
+  // Refresh live PPPoE profiles and authoritative package tariffs when opening Edit Modal
   useEffect(() => {
     if (!isEditUserModalOpen) return;
-    let active = true;
-    loadPackageTariffsFromSupabase()
-      .then((tariffs) => {
-        if (active && tariffs && Object.keys(tariffs).length > 0) {
-          setFreshTariffMap(tariffs);
-        }
-      })
-      .catch(() => {});
-    return () => {
-      active = false;
-    };
-  }, [isEditUserModalOpen]);
+    void loadEditModalPackages(editForm.packageSpeed || undefined);
+  }, [isEditUserModalOpen, activeRouter?.id]);
 
   // Real-time Supabase subscription for subscriber_session_logs
   useEffect(() => {
@@ -2243,7 +2261,7 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
                     user?.package_profile_name ||
                     user?.package_speed ||
                     editForm.packageSpeed ||
-                    '4 MB - Local'
+                    ''
                 ).trim();
                 const isAccountActive =
                   String(user?.account_status || '').toUpperCase() === 'ACTIVE' &&
@@ -3768,9 +3786,16 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
 
               <div className="space-y-3">
                 <div>
-                  <label className="block font-medium text-slate-300 mb-1">
-                    Package Plan / PPPoE Profile
-                  </label>
+                  <div className="flex items-center justify-between gap-2 mb-1">
+                    <label className="block font-medium text-slate-300">
+                      Package Plan / PPPoE Profile
+                    </label>
+                    {isLoadingPackages && (
+                      <span className="text-[10px] text-cyan-400 font-mono animate-pulse">
+                        Loading live packages...
+                      </span>
+                    )}
+                  </div>
                   {(() => {
                     const effectiveTariffMap = {
                       ...(profilePriceMap || {}),
@@ -3783,12 +3808,44 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
                             name: p.name,
                             rateLimit: p.rateLimit || p['rate-limit'],
                           }));
-                    const editPlanOpts = buildLiveMikrotikPlanOptions({
-                      mikrotikProfiles: mkSrc,
-                      assignedProfileName: editForm.packageSpeed || null,
-                      profilePriceMap: effectiveTariffMap,
-                      packages,
-                    });
+                    const editPlanOpts =
+                      livePlanOptions.length > 0
+                        ? livePlanOptions
+                        : buildLiveMikrotikPlanOptions({
+                            mikrotikProfiles: mkSrc,
+                            assignedProfileName: editForm.packageSpeed || null,
+                            profilePriceMap: effectiveTariffMap,
+                            configuredTariffs: freshTariffMap,
+                            packages,
+                          });
+
+                    if (isLoadingPackages && editPlanOpts.length === 0) {
+                      return (
+                        <select
+                          disabled
+                          className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-cyan-300 font-mono text-xs opacity-75"
+                        >
+                          <option value="">Loading live packages...</option>
+                        </select>
+                      );
+                    }
+
+                    if (editPlanOpts.length === 0) {
+                      return (
+                        <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-slate-900 border border-amber-800/50 text-amber-300 text-xs">
+                          <span>No live packages found on router or database</span>
+                          <button
+                            type="button"
+                            onClick={() => void loadEditModalPackages(editForm.packageSpeed || undefined)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-cyan-300 font-semibold border border-slate-700 cursor-pointer whitespace-nowrap shrink-0"
+                          >
+                            <RefreshCw className="w-3 h-3" />
+                            <span>Retry</span>
+                          </button>
+                        </div>
+                      );
+                    }
+
                     return (
                       <select
                         value={editForm.packageSpeed}
@@ -3817,9 +3874,17 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
                         }}
                         className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-cyan-200 font-mono text-xs focus:outline-none focus:border-cyan-500 cursor-pointer"
                       >
+                        {!editForm.packageSpeed && (
+                          <option value="">-- Select Live Package Plan --</option>
+                        )}
                         {editPlanOpts.map((opt) => (
                           <option key={opt.profileName} value={opt.profileName}>
-                            {formatPackagePlanOptionLabel(opt.profileName, opt.pricePkr, opt.rateLimit)}
+                            {formatPackagePlanOptionLabel(
+                              opt.profileName,
+                              opt.pricePkr,
+                              opt.rateLimit,
+                              opt.isAssignedFallback
+                            )}
                           </option>
                         ))}
                       </select>

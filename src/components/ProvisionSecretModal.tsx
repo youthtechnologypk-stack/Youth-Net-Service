@@ -1,7 +1,6 @@
-import React, { useState, useEffect, useMemo } from 'react';
-import { X, Server, CheckCircle2, ShieldCheck, Zap, Calendar, Clock, DollarSign } from 'lucide-react';
+import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import { X, Server, CheckCircle2, ShieldCheck, Zap, Calendar, Clock, DollarSign, RefreshCw } from 'lucide-react';
 import { useISP } from '../context/ISPContext';
-import { storageService, BandwidthProfile } from '../services/storageService';
 import { formatRouterOSSchedule, calculateRemainingTime } from '../services/mikrotikSubscriberSync';
 import { AreaNodeSelector } from './AreaNodeSelector';
 import {
@@ -9,17 +8,15 @@ import {
   resolveAreaFromUsername,
   NetworkAreaNode,
   NETWORK_AREAS_UPDATED_EVENT,
-  fetchLiveMikrotikProfilesAndSecrets,
 } from '../lib/billingAndNetwork';
 import {
   buildLiveMikrotikPlanOptions,
+  fetchLivePackageOptions,
   resolvePkrTariffForProfile,
 } from '../lib/mikrotikProfileSync';
 import {
   formatPackagePlanOptionLabel,
-  getCachedPackageTariffs,
   loadPackageTariffsFromSupabase,
-  lookupPackageTariffPrice,
   resolveMatchedMonthlyFeeForPackage,
 } from '../lib/packageTariffs';
 import { supabase, SupabasePortalUser, SupabaseResellerTariff } from '../services/supabaseClient';
@@ -60,38 +57,39 @@ export const ProvisionSecretModal: React.FC<ProvisionSecretModalProps> = ({ isOp
     profilePriceMap,
   } = useISP();
 
-  const [storedProfiles, setStoredProfiles] = useState<BandwidthProfile[]>(() =>
-    storageService.getBandwidthProfiles()
-  );
-  const [liveMkProfiles, setLiveMkProfiles] = useState<Array<{ name: string; rateLimit?: string }>>([]);
-
-  useEffect(() => {
-    const handleUpdate = () => {
-      setStoredProfiles(storageService.getBandwidthProfiles());
-    };
-    window.addEventListener('youthnet_storage_updated', handleUpdate);
-    return () => window.removeEventListener('youthnet_storage_updated', handleUpdate);
-  }, []);
+  const [liveMkProfiles, setLiveMkProfiles] = useState<
+    Array<{ name: string; rateLimit?: string; pricePkr?: number }>
+  >([]);
+  const [configuredTariffs, setConfiguredTariffs] = useState<Record<string, number>>({});
+  const [isLoadingPackages, setIsLoadingPackages] = useState(false);
 
   const activeRouterForModal = useMemo(
     () => routers.find((r) => r.id === selectedRouterId) || routers[0],
     [routers, selectedRouterId]
   );
 
+  const loadLivePackages = useCallback(async () => {
+    setIsLoadingPackages(true);
+    try {
+      const res = await fetchLivePackageOptions({
+        router: activeRouterForModal,
+        profilePriceMap,
+        dynamicPppProfiles,
+        packages,
+      });
+      setLiveMkProfiles(res.rawProfiles || []);
+      setConfiguredTariffs(res.configuredTariffs || {});
+    } catch {
+      // keep empty state instead of dummy fallback
+    } finally {
+      setIsLoadingPackages(false);
+    }
+  }, [activeRouterForModal, profilePriceMap, dynamicPppProfiles, packages]);
+
   useEffect(() => {
     if (!isOpen) return;
-    let cancelled = false;
-    fetchLiveMikrotikProfilesAndSecrets(activeRouterForModal)
-      .then((mk) => {
-        if (!cancelled && mk.profiles.length > 0) {
-          setLiveMkProfiles(mk.profiles);
-        }
-      })
-      .catch(() => {});
-    return () => {
-      cancelled = true;
-    };
-  }, [isOpen, activeRouterForModal]);
+    void loadLivePackages();
+  }, [isOpen, loadLivePackages]);
 
   const rawMikrotikProfileList = useMemo(() => {
     if (liveMkProfiles.length > 0) return liveMkProfiles;
@@ -107,14 +105,8 @@ export const ProvisionSecretModal: React.FC<ProvisionSecretModalProps> = ({ isOp
         rateLimit: p.rateLimit || p['rate-limit'],
       }));
     }
-    if (storedProfiles.length > 0) {
-      return storedProfiles.map((p: any) => ({
-        name: p.name,
-        rateLimit: p.rateLimit || p['rate-limit'],
-      }));
-    }
     return [];
-  }, [liveMkProfiles, dynamicPppProfiles, contextProfiles, storedProfiles]);
+  }, [liveMkProfiles, dynamicPppProfiles, contextProfiles]);
 
   const [freshTariffMap, setFreshTariffMap] = useState<Record<string, number>>({});
 
@@ -134,8 +126,8 @@ export const ProvisionSecretModal: React.FC<ProvisionSecretModalProps> = ({ isOp
   }, [isOpen]);
 
   const effectiveTariffMap = useMemo(
-    () => ({ ...(profilePriceMap || {}), ...freshTariffMap }),
-    [profilePriceMap, freshTariffMap]
+    () => ({ ...(profilePriceMap || {}), ...configuredTariffs, ...freshTariffMap }),
+    [profilePriceMap, configuredTariffs, freshTariffMap]
   );
 
   const planOptions = useMemo(
@@ -143,12 +135,11 @@ export const ProvisionSecretModal: React.FC<ProvisionSecretModalProps> = ({ isOp
       buildLiveMikrotikPlanOptions({
         mikrotikProfiles: rawMikrotikProfileList,
         profilePriceMap: effectiveTariffMap,
+        configuredTariffs,
         packages,
       }),
-    [rawMikrotikProfileList, effectiveTariffMap, packages]
+    [rawMikrotikProfileList, effectiveTariffMap, configuredTariffs, packages]
   );
-
-  const defaultProfileName = planOptions[0]?.profileName || '4 MB - Local';
 
   const [name, setName] = useState('');
   const [phone, setPhone] = useState('+92 ');
@@ -157,14 +148,8 @@ export const ProvisionSecretModal: React.FC<ProvisionSecretModalProps> = ({ isOp
   const [areaNode, setAreaNode] = useState('Baza Mohallah');
   const [pppoeUsername, setPppoeUsername] = useState('');
   const [pppoePassword, setPppoePassword] = useState('fiber1234');
-  const [packageId, setPackageId] = useState(defaultProfileName);
-  const [monthlyFee, setMonthlyFee] = useState<number>(() =>
-    resolveMatchedMonthlyFeeForPackage({
-      profileName: defaultProfileName,
-      tariffMap: effectiveTariffMap,
-      matchedOptionPrice: planOptions[0]?.pricePkr,
-    }).pricePkr
-  );
+  const [packageId, setPackageId] = useState<string>('');
+  const [monthlyFee, setMonthlyFee] = useState<number>(0);
   const [assignedAgentId, setAssignedAgentId] = useState('');
   const [ponPort, setPonPort] = useState('PON-01');
   const [cnic, setCnic] = useState('');
@@ -653,30 +638,48 @@ export const ProvisionSecretModal: React.FC<ProvisionSecretModalProps> = ({ isOp
           {/* Profile & Auto-Populated Monthly Fee Card */}
           <div className="space-y-3">
             <div>
-              <label className="block text-slate-400 mb-1 font-medium">
-                Package Plan (MikroTik Profile)
-              </label>
+              <div className="flex items-center justify-between mb-1">
+                <label className="text-slate-400 font-medium">
+                  Package Plan (MikroTik Profile) *
+                </label>
+                {isLoadingPackages ? (
+                  <span className="text-[10px] text-cyan-400 font-mono flex items-center gap-1">
+                    <RefreshCw className="w-3 h-3 animate-spin" />
+                    <span>Loading...</span>
+                  </span>
+                ) : planOptions.length === 0 ? (
+                  <button
+                    type="button"
+                    onClick={() => loadLivePackages()}
+                    className="text-[10px] text-cyan-400 hover:text-cyan-300 font-mono flex items-center gap-1 cursor-pointer"
+                  >
+                    <RefreshCw className="w-3 h-3" />
+                    <span>Retry</span>
+                  </button>
+                ) : null}
+              </div>
               <select
                 value={packageId}
+                required
+                disabled={isLoadingPackages && planOptions.length === 0}
                 onChange={(e) => {
                   const selectedLabel = e.target.options?.[e.target.selectedIndex]?.text || '';
                   handlePackageProfileChange(e.target.value, selectedLabel);
                 }}
-                className="w-full bg-slate-950 border border-slate-700 text-cyan-200 p-2.5 rounded-lg focus:outline-none focus:border-cyan-500 font-mono text-xs cursor-pointer"
+                className="w-full bg-slate-950 border border-slate-700 text-cyan-200 p-2.5 rounded-lg focus:outline-none focus:border-cyan-500 font-mono text-xs cursor-pointer disabled:opacity-60"
               >
-                {planOptions.length > 0 ? (
+                {isLoadingPackages && planOptions.length === 0 ? (
+                  <option value="">Loading live packages...</option>
+                ) : planOptions.length === 0 ? (
+                  <option value="">No live packages found on router or database</option>
+                ) : (
                   planOptions.map((opt) => (
                     <option key={opt.profileName} value={opt.profileName}>
-                      {formatPackagePlanOptionLabel(opt.profileName, opt.pricePkr, opt.rateLimit)}
-                    </option>
-                  ))
-                ) : (
-                  packages.map((pkg) => (
-                    <option key={pkg.id} value={pkg.mikrotikProfile || pkg.name}>
                       {formatPackagePlanOptionLabel(
-                        pkg.name,
-                        pkg.priceMonthly,
-                        `${pkg.downloadSpeedMbps}M/${pkg.uploadSpeedMbps}M`
+                        opt.profileName,
+                        opt.pricePkr,
+                        opt.rateLimit,
+                        opt.isAssignedFallback
                       )}
                     </option>
                   ))

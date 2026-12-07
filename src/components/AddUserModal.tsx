@@ -59,11 +59,15 @@ import {
 } from '../services/mikrotikSubscriberSync';
 import {
   formatPackagePlanOptionLabel,
-  getCachedPackageTariffs,
   loadPackageTariffsFromSupabase,
   resolveMatchedMonthlyFeeForPackage,
 } from '../lib/packageTariffs';
-import { resolvePkrTariffForProfile } from '../lib/mikrotikProfileSync';
+import {
+  fetchLivePackageOptions,
+  isDummyPackageNameOrId,
+  isInternalSystemMikrotikProfile,
+  resolvePkrTariffForProfile,
+} from '../lib/mikrotikProfileSync';
 
 export type ValidityPreset = '2_hours' | '1_day' | '3_days' | '7_days' | '1_month' | 'custom';
 
@@ -130,7 +134,7 @@ export const AddUserModal: React.FC<AddUserModalProps> = ({ isOpen, onClose, onS
   const [password, setPassword] = useState('fiber1234');
   const [service, setService] = useState('pppoe');
   const [profile, setProfile] = useState('');
-  const [monthlyFee, setMonthlyFee] = useState<number>(2000);
+  const [monthlyFee, setMonthlyFee] = useState<number>(0);
   const [assignedAgentId, setAssignedAgentId] = useState('');
   const [remoteIp, setRemoteIp] = useState('');
   const [fullName, setFullName] = useState('');
@@ -299,95 +303,55 @@ export const AddUserModal: React.FC<AddUserModalProps> = ({ isOpen, onClose, onS
     }
   }, [selectedRouterId, routers]);
 
-  // Fetch dynamic profiles from target router
+  // Fetch dynamic live packages from target router + backend /api/profiles (no dummy fallback)
+  const loadProfiles = React.useCallback(async () => {
+    setIsLoadingProfiles(true);
+    setProfileError(null);
+    try {
+      const targetRouter = routers.find((r) => r.id === routerId) || routers[0];
+      const liveRes = await fetchLivePackageOptions({
+        router: targetRouter,
+        profilePriceMap: effectiveTariffMap,
+        dynamicPppProfiles,
+        packages,
+      });
+
+      const realProfiles: DynamicProfile[] = (liveRes.options || [])
+        .filter((o) => !isDummyPackageNameOrId(o.profileName) && !isInternalSystemMikrotikProfile(o.profileName))
+        .map((o) => ({
+          id: o.profileName,
+          name: o.profileName,
+          rateLimit: o.rateLimit,
+        }));
+
+      setProfiles(realProfiles);
+      if (realProfiles.length > 0 && (!profile || !realProfiles.some((p) => p.name === profile))) {
+        const firstOpt = liveRes.options.find((o) => o.profileName === realProfiles[0].name);
+        setProfile(realProfiles[0].name);
+        if (firstOpt && firstOpt.pricePkr > 0) {
+          setMonthlyFee(firstOpt.pricePkr);
+        } else {
+          handleProfileChange(realProfiles[0].name);
+        }
+      } else if (realProfiles.length === 0) {
+        setProfile('');
+      }
+    } catch (err: any) {
+      setProfiles([]);
+      setProfileError(err?.message || 'Unable to fetch live packages from router or database.');
+    } finally {
+      setIsLoadingProfiles(false);
+    }
+  }, [routerId, routers, profilePriceMap, freshTariffMap, dynamicPppProfiles, packages]);
+
   useEffect(() => {
     if (!isOpen) {
       setSuccessData(null);
       setSubmissionError(null);
       return;
     }
-
-    const loadProfiles = async () => {
-      setIsLoadingProfiles(true);
-      setProfileError(null);
-
-      try {
-        // 1. Check live bandwidth profiles in context first
-        if (bandwidthProfiles && bandwidthProfiles.length > 0) {
-          setProfiles(bandwidthProfiles as any);
-          const defaultProf =
-            bandwidthProfiles.find((p) => p.name === 'default' || p.name === 'default-encryption')?.name ||
-            bandwidthProfiles[0].name;
-          if (!profile || !bandwidthProfiles.some((p: any) => p.name === profile)) {
-            handleProfileChange(defaultProf);
-          }
-          return;
-        }
-
-        const targetRouter = routers.find((r) => r.id === routerId) || routers[0];
-        // 2. Fetch PPPoE Bandwidth profiles from GET /api/mikrotik/ppp/profile (RouterOS v7)
-        if (targetRouter) {
-          const restResult = await fetchMikrotikPppProfiles(targetRouter);
-          if (restResult.success && Array.isArray(restResult.profiles) && restResult.profiles.length > 0) {
-            setProfiles(restResult.profiles);
-            const defaultProf =
-              restResult.profiles.find((p: any) => p.name === 'default' || p.name === 'default-encryption')?.name ||
-              restResult.profiles[0].name;
-            if (!profile || !restResult.profiles.some((p: any) => p.name === profile)) {
-              handleProfileChange(defaultProf);
-            }
-            return;
-          }
-        }
-
-        // 3. Fallback to dynamicPppProfiles from context if available
-        if (dynamicPppProfiles && dynamicPppProfiles.length > 0) {
-          setProfiles(dynamicPppProfiles);
-          const defaultProf =
-            dynamicPppProfiles.find((p) => p.name === 'default' || p.name === 'default-encryption')?.name ||
-            dynamicPppProfiles[0].name;
-          if (!profile || !dynamicPppProfiles.some((p: any) => p.name === profile)) {
-            handleProfileChange(defaultProf);
-          }
-          return;
-        }
-
-        const profileRes = await getBandwidthProfiles(targetRouter);
-        if (profileRes.success && Array.isArray(profileRes.profiles) && profileRes.profiles.length > 0) {
-          setProfiles(profileRes.profiles);
-          if (!profile || !profileRes.profiles.some((p: any) => p.name === profile)) {
-            handleProfileChange(profileRes.profiles[0].name);
-          }
-        } else {
-          // Fallback to configured bandwidth profiles
-          const fallbackList: DynamicProfile[] = packages.map((pkg) => ({
-            id: pkg.id,
-            name: pkg.mikrotikProfile,
-            rateLimit: `${pkg.uploadSpeedMbps}M/${pkg.downloadSpeedMbps}M`,
-          }));
-          setProfiles(fallbackList);
-          if (fallbackList[0] && !profile) {
-            handleProfileChange(fallbackList[0].name);
-          }
-        }
-      } catch (err: any) {
-        // Fallback to packages
-        const fallbackList: DynamicProfile[] = packages.map((pkg) => ({
-          id: pkg.id,
-          name: pkg.mikrotikProfile,
-          rateLimit: `${pkg.uploadSpeedMbps}M/${pkg.downloadSpeedMbps}M`,
-        }));
-        setProfiles(fallbackList);
-        if (fallbackList[0] && !profile) {
-          handleProfileChange(fallbackList[0].name);
-        }
-      } finally {
-        setIsLoadingProfiles(false);
-      }
-    };
-
-    loadProfiles();
-  }, [isOpen, routerId, packages, dynamicPppProfiles]);
+    void loadProfiles();
+  }, [isOpen, routerId]);
 
   if (!isOpen) return null;
 
@@ -786,33 +750,51 @@ export const AddUserModal: React.FC<AddUserModalProps> = ({ isOpen, onClose, onS
                     <span>Package Plan / MikroTik Profile *</span>
                     {isLoadingProfiles && <RefreshCw className="w-3 h-3 text-cyan-400 animate-spin" />}
                   </label>
-                  <span className="text-[10px] text-cyan-400 font-mono">/ppp/profile/print</span>
+                  {!isLoadingProfiles && profiles.length === 0 ? (
+                    <button
+                      type="button"
+                      onClick={() => loadProfiles()}
+                      className="text-[10px] text-cyan-400 hover:text-cyan-300 font-mono flex items-center gap-1 cursor-pointer"
+                    >
+                      <RefreshCw className="w-3 h-3" />
+                      <span>Retry</span>
+                    </button>
+                  ) : (
+                    <span className="text-[10px] text-cyan-400 font-mono">/ppp/profile/print</span>
+                  )}
                 </div>
                 <select
                   value={profile}
+                  disabled={isLoadingProfiles && profiles.length === 0}
                   onChange={(e) => {
                     const selectedText = e.target.selectedOptions?.[0]?.text || '';
                     handleProfileChange(e.target.value, selectedText);
                   }}
                   required
-                  className="w-full bg-slate-950 border border-slate-700 text-slate-100 p-2.5 rounded-lg font-mono text-xs focus:outline-none focus:border-cyan-500"
+                  className="w-full bg-slate-950 border border-slate-700 text-slate-100 p-2.5 rounded-lg font-mono text-xs focus:outline-none focus:border-cyan-500 disabled:opacity-60"
                 >
-                  {profiles.map((p: any) => {
-                    const rateLimit = p['rate-limit'] || p.rateLimit || '';
-                    const matchedFee = resolveMatchedMonthlyFeeForPackage({
-                      profileName: p.name,
-                      tariffMap: effectiveTariffMap,
-                      fallbackPrice: resolvePkrTariffForProfile(p.name, {
-                        profilePriceMap: effectiveTariffMap,
-                        packages,
-                      }).pricePkr,
-                    }).pricePkr;
-                    return (
-                      <option key={p['.id'] || p.id || p.name} value={p.name}>
-                        {formatPackagePlanOptionLabel(p.name, matchedFee, rateLimit)}
-                      </option>
-                    );
-                  })}
+                  {isLoadingProfiles && profiles.length === 0 ? (
+                    <option value="">Loading live packages...</option>
+                  ) : profiles.length === 0 ? (
+                    <option value="">No live packages found on router or database</option>
+                  ) : (
+                    profiles.map((p: any) => {
+                      const rateLimit = p['rate-limit'] || p.rateLimit || '';
+                      const matchedFee = resolveMatchedMonthlyFeeForPackage({
+                        profileName: p.name,
+                        tariffMap: effectiveTariffMap,
+                        fallbackPrice: resolvePkrTariffForProfile(p.name, {
+                          profilePriceMap: effectiveTariffMap,
+                          packages,
+                        }).pricePkr,
+                      }).pricePkr;
+                      return (
+                        <option key={p['.id'] || p.id || p.name} value={p.name}>
+                          {formatPackagePlanOptionLabel(p.name, matchedFee, rateLimit)}
+                        </option>
+                      );
+                    })
+                  )}
                 </select>
                 {profileError && (
                   <span className="text-[10px] text-amber-400 block mt-1 font-mono">

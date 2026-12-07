@@ -12,6 +12,8 @@ import {
   Link as LinkIcon,
   MapPin,
   Calendar,
+  Wifi,
+  RefreshCw,
 } from 'lucide-react';
 import { UserAccount, SystemRole } from '../types/auth';
 import { useISP } from '../context/ISPContext';
@@ -22,7 +24,15 @@ import {
 import { AreaNodeSelector } from './AreaNodeSelector';
 import { fetchMikrotikPppSecrets } from '../services/mikrotikRestClient';
 import { MikrotikPppSecret } from '../types/isp';
-import { lookupPackageTariffPrice } from '../lib/packageTariffs';
+import {
+  formatPackagePlanOptionLabel,
+  lookupPackageTariffPrice,
+  resolveMatchedMonthlyFeeForPackage,
+} from '../lib/packageTariffs';
+import {
+  fetchLivePackageOptions,
+  LiveMikrotikPlanOption,
+} from '../lib/mikrotikProfileSync';
 import {
   ADMIN_FULL_PERMISSIONS,
   CLIENT_NO_PERMISSIONS,
@@ -51,10 +61,21 @@ export const EditUserModal: React.FC<EditUserModalProps> = ({
   user,
   onSave,
 }) => {
-  const { provisionedSecrets, routers, selectedRouterId, agents } = useISP();
+  const {
+    provisionedSecrets,
+    routers,
+    selectedRouterId,
+    agents,
+    packages,
+    profilePriceMap,
+    dynamicPppProfiles,
+  } = useISP();
 
   const [liveSecrets, setLiveSecrets] = useState<MikrotikPppSecret[]>([]);
   const [isLoadingSecrets, setIsLoadingSecrets] = useState(false);
+  const [livePackageOptions, setLivePackageOptions] = useState<LiveMikrotikPlanOption[]>([]);
+  const [configuredTariffs, setConfiguredTariffs] = useState<Record<string, number>>({});
+  const [isLoadingPackages, setIsLoadingPackages] = useState(false);
 
   const [fullName, setFullName] = useState('');
   const [phone, setPhone] = useState('');
@@ -67,7 +88,8 @@ export const EditUserModal: React.FC<EditUserModalProps> = ({
   const [linkedAgentId, setLinkedAgentId] = useState('');
   const [billingCycleMode, setBillingCycleMode] = useState<BillingCycleMode>('fixed_day');
   const [billingCycleDay, setBillingCycleDay] = useState<number>(new Date().getDate());
-  const [packageRate, setPackageRate] = useState<number>(2000);
+  const [packageSpeed, setPackageSpeed] = useState<string>('');
+  const [packageRate, setPackageRate] = useState<number>(0);
   const [discountAmount, setDiscountAmount] = useState<number>(0);
   const [staffPermissions, setStaffPermissions] = useState<StaffPermissions>(() =>
     getDefaultPermissionsForRole('AGENT')
@@ -76,7 +98,28 @@ export const EditUserModal: React.FC<EditUserModalProps> = ({
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  // Sync / fetch live MikroTik secrets for the dropdown
+  const loadLivePackages = async (assignedName?: string) => {
+    const currentRouter = routers.find((r) => r.id === selectedRouterId) || routers[0];
+    setIsLoadingPackages(true);
+    try {
+      const res = await fetchLivePackageOptions({
+        router: currentRouter,
+        assignedProfileName: assignedName || packageSpeed || null,
+        profilePriceMap,
+        dynamicPppProfiles,
+        packages,
+      });
+      setLivePackageOptions(res.options);
+      setConfiguredTariffs(res.configuredTariffs);
+    } catch (err) {
+      console.warn('Could not load live PPPoE packages in edit modal:', err);
+      setLivePackageOptions([]);
+    } finally {
+      setIsLoadingPackages(false);
+    }
+  };
+
+  // Sync / fetch live MikroTik secrets & live PPPoE packages for the dropdowns
   useEffect(() => {
     if (!isOpen) return;
 
@@ -100,7 +143,11 @@ export const EditUserModal: React.FC<EditUserModalProps> = ({
           setIsLoadingSecrets(false);
         });
     }
-  }, [isOpen, provisionedSecrets, routers, selectedRouterId]);
+
+    if ((user?.role || role) === 'CLIENT') {
+      void loadLivePackages(user?.package_speed || '');
+    }
+  }, [isOpen, provisionedSecrets, routers, selectedRouterId, user?.username]);
 
   useEffect(() => {
     if (user) {
@@ -115,10 +162,17 @@ export const EditUserModal: React.FC<EditUserModalProps> = ({
       setLinkedAgentId(user.linkedAgentId || '');
       setStaffPermissions(resolveStaffPermissions(user, user.role));
       setDiscountAmount(resolveSubscriberDiscountAmount(user as any));
+      const initialPkg = String(user.package_speed || '').trim();
+      setPackageSpeed(initialPkg);
       const fallbackPkgRate =
         Number(user.commercial_rate || user.monthly_fee || 0) > 0
           ? Number(user.commercial_rate || user.monthly_fee)
-          : lookupPackageTariffPrice(user.package_speed || '').pricePkr;
+          : initialPkg
+          ? lookupPackageTariffPrice(initialPkg, {
+              ...(profilePriceMap || {}),
+              ...configuredTariffs,
+            }).pricePkr
+          : 0;
       setPackageRate(fallbackPkgRate);
       setError(null);
       if (isOpen && user.role === 'CLIENT') {
@@ -135,16 +189,27 @@ export const EditUserModal: React.FC<EditUserModalProps> = ({
                 setBillingCycleMode(resolved.mode);
                 setBillingCycleDay(resolved.cycleDay);
                 const row = data as Record<string, any>;
-                const pkgLabel =
-                  row.original_package_profile ||
-                  row.package_profile_name ||
-                  row.package_name ||
-                  row.package_speed ||
-                  '';
+                const pkgLabel = String(
+                  row.assigned_package_profile ||
+                    row.original_package_profile ||
+                    row.package_profile_name ||
+                    row.package_name ||
+                    row.package_speed ||
+                    ''
+                ).trim();
+                if (pkgLabel) {
+                  setPackageSpeed(pkgLabel);
+                  void loadLivePackages(pkgLabel);
+                }
                 const resolvedRate =
                   Number(row.commercial_rate || row.monthly_fee || 0) > 0
                     ? Number(row.commercial_rate || row.monthly_fee)
-                    : lookupPackageTariffPrice(pkgLabel).pricePkr;
+                    : pkgLabel
+                    ? lookupPackageTariffPrice(pkgLabel, {
+                        ...(profilePriceMap || {}),
+                        ...configuredTariffs,
+                      }).pricePkr
+                    : 0;
                 setPackageRate(resolvedRate);
                 setDiscountAmount(resolveSubscriberDiscountAmount(row));
               }
@@ -169,6 +234,7 @@ export const EditUserModal: React.FC<EditUserModalProps> = ({
 
     const safeDiscountAmount = Math.max(0, Number(discountAmount) || 0);
     const safePackageRate = Math.max(0, Number(packageRate) || 0);
+    const cleanPackageSpeed = String(packageSpeed || '').trim();
 
     const updated: UserAccount = {
       ...user,
@@ -177,7 +243,9 @@ export const EditUserModal: React.FC<EditUserModalProps> = ({
       phone: phone.trim(),
       role,
       isActive,
+      package_speed: role === 'CLIENT' ? (cleanPackageSpeed || user.package_speed) : user.package_speed,
       monthly_fee: role === 'CLIENT' ? safePackageRate : user.monthly_fee,
+      commercial_rate: role === 'CLIENT' ? safePackageRate : user.commercial_rate,
       discount_amount: role === 'CLIENT' ? safeDiscountAmount : user.discount_amount,
       assignedArea: role === 'AGENT' ? assignedArea : undefined,
       cashLimit: role === 'AGENT' ? Number(cashLimit) : undefined,
@@ -199,14 +267,25 @@ export const EditUserModal: React.FC<EditUserModalProps> = ({
     try {
       await onSave(updated);
 
-      // Persist CLIENT billing cycle settings, monthly_fee & discount_amount into portal_users (adaptive column fallback)
+      // Persist CLIENT billing cycle settings, package profile, monthly_fee & discount_amount into portal_users (adaptive column fallback)
       if (role === 'CLIENT') {
         try {
           const safeCycleDay = Math.min(31, Math.max(1, Math.round(Number(billingCycleDay) || 1)));
           const anchorValue = billingCycleMode === 'rolling_31' ? 0 : safeCycleDay;
           const workingPatch: Record<string, any> = {
             ...(linkedCustomerId ? { area: assignedArea || 'Sector G-11' } : {}),
-            ...(safePackageRate > 0 ? { monthly_fee: safePackageRate } : {}),
+            ...(cleanPackageSpeed
+              ? {
+                  package_speed: cleanPackageSpeed,
+                  package_name: cleanPackageSpeed,
+                  package_profile_name: cleanPackageSpeed,
+                  original_package_profile: cleanPackageSpeed,
+                  assigned_package_profile: cleanPackageSpeed,
+                }
+              : {}),
+            ...(safePackageRate > 0
+              ? { monthly_fee: safePackageRate, commercial_rate: safePackageRate }
+              : {}),
             discount_amount: safeDiscountAmount,
             billing_anchor_day: anchorValue,
             billing_cycle_mode: billingCycleMode,
@@ -218,7 +297,7 @@ export const EditUserModal: React.FC<EditUserModalProps> = ({
             },
           };
 
-          for (let attempt = 0; attempt < 6; attempt++) {
+          for (let attempt = 0; attempt < 10; attempt++) {
             const { error: cycleErr } = await supabase
               .from('portal_users')
               .update(workingPatch)
@@ -236,6 +315,10 @@ export const EditUserModal: React.FC<EditUserModalProps> = ({
             if (isMissingTableOrColumnError(cycleErr)) {
               delete workingPatch.discount_amount;
               delete workingPatch.billing_cycle_mode;
+              delete workingPatch.assigned_package_profile;
+              delete workingPatch.original_package_profile;
+              delete workingPatch.package_profile_name;
+              delete workingPatch.commercial_rate;
               continue;
             }
             break;
@@ -496,11 +579,88 @@ export const EditUserModal: React.FC<EditUserModalProps> = ({
                 )}
               </div>
 
-              {/* Monthly Package Rate & Per-Subscriber Discount */}
+              {/* Live Package Plan + Monthly Rate & Per-Subscriber Discount */}
               <div className="pt-3 border-t border-slate-800 space-y-2.5">
-                <div className="text-emerald-400 font-bold flex items-center gap-1.5">
-                  <DollarSign className="w-3.5 h-3.5" />
-                  <span>Monthly Billing Rate &amp; Discount</span>
+                <div className="text-emerald-400 font-bold flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5">
+                    <Wifi className="w-3.5 h-3.5" />
+                    <span>Package Plan, Billing Rate &amp; Discount</span>
+                  </div>
+                  {isLoadingPackages && (
+                    <span className="text-[10px] text-cyan-400 font-mono animate-pulse">
+                      Loading live packages...
+                    </span>
+                  )}
+                </div>
+
+                <div>
+                  <label className="text-slate-300 font-medium block mb-1">
+                    Package Plan / PPPoE Profile
+                  </label>
+                  {isLoadingPackages && livePackageOptions.length === 0 ? (
+                    <select
+                      disabled
+                      className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-cyan-300 font-mono text-xs opacity-75"
+                    >
+                      <option value="">Loading live packages...</option>
+                    </select>
+                  ) : livePackageOptions.length === 0 ? (
+                    <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-slate-900 border border-amber-800/50 text-amber-300 text-[11px]">
+                      <span>
+                        No live packages found on router or database
+                        {packageSpeed ? ` (Current: ${packageSpeed})` : ''}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => void loadLivePackages(packageSpeed)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-cyan-300 font-semibold border border-slate-700 cursor-pointer whitespace-nowrap shrink-0"
+                      >
+                        <RefreshCw className="w-3 h-3" />
+                        <span>Retry</span>
+                      </button>
+                    </div>
+                  ) : (
+                    <select
+                      value={packageSpeed}
+                      onChange={(e) => {
+                        const nextProf = e.target.value;
+                        setPackageSpeed(nextProf);
+                        const selectedLabel =
+                          e.target.options?.[e.target.selectedIndex]?.text || '';
+                        const matchedOpt = livePackageOptions.find(
+                          (o) => o.profileName === nextProf
+                        );
+                        const effectiveMap = {
+                          ...(profilePriceMap || {}),
+                          ...configuredTariffs,
+                        };
+                        const resolved = resolveMatchedMonthlyFeeForPackage({
+                          profileName: nextProf,
+                          optionLabel: selectedLabel,
+                          tariffMap: effectiveMap,
+                          matchedOptionPrice: matchedOpt?.pricePkr,
+                        });
+                        if (resolved.pricePkr > 0) {
+                          setPackageRate(resolved.pricePkr);
+                        }
+                      }}
+                      className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-cyan-200 font-mono text-xs focus:outline-none focus:border-cyan-500 cursor-pointer"
+                    >
+                      {!packageSpeed && (
+                        <option value="">-- Select Live Package Plan --</option>
+                      )}
+                      {livePackageOptions.map((opt) => (
+                        <option key={opt.profileName} value={opt.profileName}>
+                          {formatPackagePlanOptionLabel(
+                            opt.profileName,
+                            opt.pricePkr,
+                            opt.rateLimit,
+                            opt.isAssignedFallback
+                          )}
+                        </option>
+                      ))}
+                    </select>
+                  )}
                 </div>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div>

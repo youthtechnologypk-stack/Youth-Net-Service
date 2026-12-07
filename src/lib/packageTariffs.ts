@@ -192,6 +192,65 @@ export async function loadPackageTariffsFromSupabase(): Promise<Record<string, n
 }
 
 /**
+ * Loads ONLY explicitly saved Package Tariffs from Supabase (`system_settings`, `app_settings`,
+ * and `package_tariffs`) WITHOUT seeding `DEFAULT_PACKAGE_TARIFFS` keys.
+ * Used by package dropdowns so unconfigured dummy speed tiers never pollute live package lists.
+ */
+export async function loadConfiguredPackageTariffsFromSupabase(): Promise<Record<string, number>> {
+  const configured: Record<string, number> = {};
+
+  try {
+    const { data, error } = await supabase
+      .from('system_settings')
+      .select('config')
+      .eq('id', 'global')
+      .maybeSingle();
+    if (!error && data?.config && typeof data.config === 'object') {
+      const cfg = data.config as Record<string, any>;
+      const remoteMap = cfg.package_tariffs || cfg.packageTariffs;
+      if (remoteMap && typeof remoteMap === 'object') {
+        Object.assign(configured, sanitizePackageTariffs(remoteMap, false));
+      }
+    }
+  } catch {
+    // ignore optional table error
+  }
+
+  try {
+    const { data, error } = await supabase
+      .from('app_settings')
+      .select('value')
+      .eq('key', 'package_tariffs')
+      .maybeSingle();
+    if (!error && data?.value) {
+      const parsed = typeof data.value === 'string' ? JSON.parse(data.value) : data.value;
+      if (parsed && typeof parsed === 'object') {
+        Object.assign(configured, sanitizePackageTariffs(parsed, false));
+      }
+    }
+  } catch {
+    // ignore optional table error
+  }
+
+  try {
+    const { data, error } = await supabase.from('package_tariffs').select('*');
+    if (!error && Array.isArray(data)) {
+      for (const row of data as Array<Record<string, any>>) {
+        const name = String(row.profile_name || '').trim();
+        const rate = extractTariffRowRate(row);
+        if (name && rate !== null) {
+          configured[name] = rate;
+        }
+      }
+    }
+  } catch {
+    // ignore optional table error
+  }
+
+  return configured;
+}
+
+/**
  * Directly upserts a single MikroTik PPPoE profile's monthly rate into Supabase `package_tariffs`
  * (`onConflict: 'profile_name'`). Returns explicit `{ ok: false, error }` if Supabase rejects the write.
  */
@@ -507,19 +566,22 @@ export function extractPriceFromPackageLabel(labelOrProfile?: string | null): nu
 }
 
 /**
- * Formats a package dropdown label consistently without truncation issues:
- * e.g. "12 MB -4+8 (Rs. 3,000/mo)"
+ * Formats a package dropdown label consistently:
+ * e.g. "4 MB - Local — Rs. 1,500/mo (4M/4M)" or "4 MB - Local — Rs. 1,500/mo"
  */
 export function formatPackagePlanOptionLabel(
   profileName: string,
   pricePkr: number,
-  rateLimit?: string | null
+  rateLimit?: string | null,
+  isSystemAssigned?: boolean
 ): string {
   const cleanName = String(profileName || '').trim();
   const safePrice = Math.round(Number(pricePkr) || 0);
-  const pricePart = safePrice > 0 ? ` (Rs. ${safePrice.toLocaleString()}/mo)` : '';
-  const ratePart = rateLimit && String(rateLimit).trim() ? ` • ${String(rateLimit).trim()}` : '';
-  return `${cleanName}${pricePart}${ratePart}`;
+  const cleanRate = rateLimit && String(rateLimit).trim() ? String(rateLimit).trim() : '';
+  const pricePart = safePrice > 0 ? ` — Rs. ${safePrice.toLocaleString()}/mo` : '';
+  const ratePart = cleanRate ? ` (${cleanRate})` : '';
+  const systemTag = isSystemAssigned ? ' [System Profile]' : '';
+  return `${cleanName}${pricePart}${ratePart}${systemTag}`;
 }
 
 /**

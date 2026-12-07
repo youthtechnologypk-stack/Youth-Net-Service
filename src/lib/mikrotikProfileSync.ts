@@ -3,7 +3,12 @@ import {
   DEFAULT_PACKAGE_TARIFFS,
   extractPriceFromPackageLabel,
   getCachedPackageTariffs,
+  loadConfiguredPackageTariffsFromSupabase,
 } from './packageTariffs';
+import { getActiveTenantId } from './tenantContext';
+import { fetchLiveMikrotikProfilesAndSecrets } from './billingAndNetwork';
+import { safeMikrotikFetch } from '../services/mikrotikRestClient';
+import type { RouterAuthInfo } from '../services/apiClient';
 
 /**
  * Single-Source-of-Truth helpers for adopting exact MikroTik RouterOS PPPoE profiles
@@ -219,6 +224,19 @@ const DUMMY_PLAN_NAMES = new Set([
   'standard-broadband',
   'fiber broadband',
   'standard',
+  '50m_turbo_profile',
+  '100m_gigafiber_profile',
+  '25m_starter_profile',
+  '200m_ultra_corporate',
+  '20m_home_profile',
+  '100m_ultra_profile',
+  '300m_enterprise_profile',
+  'walled_garden_pool',
+  '5m_home',
+  '10m_standard',
+  '20m_ultra',
+  '50m_gaming',
+  '100m_enterprise',
 ]);
 
 const DUMMY_PACKAGE_IDS = new Set(['pkg-1', 'pkg-2', 'pkg-3', 'pkg-4', 'pkg-wg']);
@@ -379,7 +397,12 @@ export function resolvePkrTariffForProfile(
  * NEVER inserting hardcoded dummy USD plans.
  */
 export function buildLiveMikrotikPlanOptions(params: {
-  mikrotikProfiles: Array<{ name: string; rateLimit?: string } | string>;
+  mikrotikProfiles: Array<{
+    name: string;
+    rateLimit?: string;
+    pricePkr?: number;
+    commercialRate?: number;
+  } | string>;
   secrets?: Array<Record<string, any>>;
   portalClients?: Array<{
     original_package_profile?: string | null;
@@ -391,11 +414,15 @@ export function buildLiveMikrotikPlanOptions(params: {
   expiryProfileName?: string | null;
   assignedProfileName?: string | null;
   profilePriceMap?: Record<string, number>;
+  configuredTariffs?: Record<string, number>;
   packages?: Array<{
     id?: string;
     name?: string;
     mikrotikProfile?: string;
     priceMonthly?: number;
+    uploadSpeedMbps?: number;
+    downloadSpeedMbps?: number;
+    rateLimit?: string;
   }>;
 }): LiveMikrotikPlanOption[] {
   const {
@@ -405,6 +432,7 @@ export function buildLiveMikrotikPlanOptions(params: {
     expiryProfileName,
     assignedProfileName,
     profilePriceMap,
+    configuredTariffs,
     packages,
   } = params;
 
@@ -413,7 +441,17 @@ export function buildLiveMikrotikPlanOptions(params: {
   const seen = new Set<string>();
   const options: LiveMikrotikPlanOption[] = [];
 
-  const pushProfile = (rawName: string, rateLimit?: string, isAssignedFallback = false) => {
+  const mergedTariffLookup = {
+    ...(profilePriceMap || {}),
+    ...(configuredTariffs || {}),
+  };
+
+  const pushProfile = (
+    rawName: string,
+    rateLimit?: string,
+    isAssignedFallback = false,
+    explicitPrice?: number
+  ) => {
     const trimmed = String(rawName || '').trim();
     if (!trimmed) return;
     if (isDummyPackageNameOrId(trimmed)) return;
@@ -425,15 +463,18 @@ export function buildLiveMikrotikPlanOptions(params: {
     if (seen.has(low)) return;
     seen.add(low);
 
-    const tariff = resolvePkrTariffForProfile(trimmed, {
-      profilePriceMap,
-      packages,
-      portalClients,
-    });
+    const tariff =
+      explicitPrice && Number(explicitPrice) > 0
+        ? { pricePkr: Math.round(Number(explicitPrice)), tariffSource: 'profilePriceMap' as const }
+        : resolvePkrTariffForProfile(trimmed, {
+            profilePriceMap: mergedTariffLookup,
+            packages,
+            portalClients,
+          });
 
     options.push({
       profileName: trimmed,
-      rateLimit,
+      rateLimit: rateLimit ? String(rateLimit).trim() : undefined,
       pricePkr: tariff.pricePkr,
       tariffSource: tariff.tariffSource,
       isAssignedFallback,
@@ -445,11 +486,13 @@ export function buildLiveMikrotikPlanOptions(params: {
     if (typeof item === 'string') {
       pushProfile(item);
     } else if (item && item.name) {
-      pushProfile(item.name, item.rateLimit);
+      pushProfile(item.name, item.rateLimit, false, item.pricePkr ?? item.commercialRate);
     }
   }
 
-  // 2. If RouterOS /ppp/profile is temporarily unreachable, adopt real profiles seen on live secrets, Supabase subscribers & configured tariffs
+  // 2. If live RouterOS /ppp/profile returned nothing, adopt ONLY real non-dummy profiles
+  // from active secrets, Supabase subscribers, non-dummy packages, or explicitly saved DB tariffs.
+  // NEVER fall back to static DEFAULT_PACKAGE_TARIFFS keys.
   if (options.length === 0) {
     for (const sec of secrets) {
       if (sec?.profile) pushProfile(String(sec.profile));
@@ -464,22 +507,171 @@ export function buildLiveMikrotikPlanOptions(params: {
         client.package_profile_name;
       if (cand) pushProfile(cand);
     }
-    const tariffFallbackKeys = Object.keys(
-      profilePriceMap && Object.keys(profilePriceMap).length > 0
-        ? profilePriceMap
-        : DEFAULT_PACKAGE_TARIFFS
-    );
-    for (const profKey of tariffFallbackKeys) {
-      pushProfile(profKey);
+    for (const pkg of packages || []) {
+      if (isDummyPackageNameOrId(pkg?.name, pkg?.id) || isDummyPackageNameOrId(pkg?.mikrotikProfile, pkg?.id)) {
+        continue;
+      }
+      const profName = String(pkg?.mikrotikProfile || pkg?.name || '').trim();
+      const rateLimit =
+        pkg?.rateLimit ||
+        (pkg?.uploadSpeedMbps && pkg?.downloadSpeedMbps
+          ? `${pkg.uploadSpeedMbps}M/${pkg.downloadSpeedMbps}M`
+          : undefined);
+      if (profName) {
+        pushProfile(profName, rateLimit, false, pkg?.priceMonthly);
+      }
+    }
+    if (configuredTariffs) {
+      for (const [profKey, priceVal] of Object.entries(configuredTariffs)) {
+        if (Number(priceVal) > 0) {
+          pushProfile(profKey, undefined, false, Number(priceVal));
+        }
+      }
+    }
+    if (profilePriceMap) {
+      for (const [profKey, priceVal] of Object.entries(profilePriceMap)) {
+        const isUntouchedDefault =
+          Object.prototype.hasOwnProperty.call(DEFAULT_PACKAGE_TARIFFS, profKey) &&
+          DEFAULT_PACKAGE_TARIFFS[profKey] === Number(priceVal);
+        if (!isUntouchedDefault && Number(priceVal) > 0) {
+          pushProfile(profKey, undefined, false, Number(priceVal));
+        }
+      }
     }
   }
 
-  // 3. Ensure an already-assigned profile (even if EXPIRED-16-POOL or custom) is selectable
+  // 3. Ensure an already-assigned profile (even if EXPIRED-16-POOL or legacy) is selectable & tagged
   if (cleanAssigned && !isDummyPackageNameOrId(cleanAssigned) && !seen.has(cleanAssignedLow)) {
-    pushProfile(cleanAssigned, undefined, true);
+    const isSystem = isInternalSystemMikrotikProfile(cleanAssigned, expiryProfileName);
+    pushProfile(cleanAssigned, undefined, isSystem);
   }
 
   return options;
+}
+
+/**
+ * Fetches live PPPoE Profiles / Packages from backend `/api/profiles`, live MikroTik `/ppp/profile`,
+ * and explicitly configured Supabase tariffs — never returning dummy/mock package plans.
+ */
+export async function fetchLivePackageOptions(params?: {
+  router?: RouterAuthInfo;
+  assignedProfileName?: string | null;
+  profilePriceMap?: Record<string, number>;
+  dynamicPppProfiles?: Array<{ name: string; rateLimit?: string; 'rate-limit'?: string }>;
+  packages?: Array<{
+    id?: string;
+    name?: string;
+    mikrotikProfile?: string;
+    priceMonthly?: number;
+    uploadSpeedMbps?: number;
+    downloadSpeedMbps?: number;
+    rateLimit?: string;
+  }>;
+}): Promise<{
+  options: LiveMikrotikPlanOption[];
+  rawProfiles: Array<{ name: string; rateLimit?: string; pricePkr?: number }>;
+  configuredTariffs: Record<string, number>;
+  source: 'mikrotik' | 'database' | 'empty';
+}> {
+  const router = params?.router;
+  const tenantId = getActiveTenantId();
+  const routerQs = router?.id ? `?routerId=${encodeURIComponent(router.id)}` : '';
+
+  const [apiProfilesRes, mkRes, configuredTariffs] = await Promise.all([
+    fetch(`/api/profiles${routerQs}`, {
+      headers: {
+        'x-tenant-id': tenantId,
+      },
+    })
+      .then((r) => (r.ok ? r.json() : null))
+      .catch(() => null),
+    router
+      ? fetchLiveMikrotikProfilesAndSecrets(router).catch(() => ({ profiles: [], secrets: [] }))
+      : safeMikrotikFetch('/api/mikrotik/ppp/profile', {}, router)
+          .then(async (r) => {
+            const data = r.ok ? await r.json().catch(() => []) : [];
+            const arr = Array.isArray(data) ? data : Array.isArray(data?.profiles) ? data.profiles : [];
+            return {
+              profiles: arr.map((p: any) => ({
+                name: String(p?.name || '').trim(),
+                rateLimit: String(p?.['rate-limit'] || p?.rateLimit || '').trim() || undefined,
+              })),
+              secrets: [],
+            };
+          })
+          .catch(() => ({ profiles: [], secrets: [] })),
+    loadConfiguredPackageTariffsFromSupabase().catch(() => ({} as Record<string, number>)),
+  ]);
+
+  const combinedProfileMap = new Map<
+    string,
+    { name: string; rateLimit?: string; pricePkr?: number }
+  >();
+
+  const pushRaw = (name?: string, rateLimit?: string, pricePkr?: number) => {
+    const clean = String(name || '').trim();
+    if (!clean || isDummyPackageNameOrId(clean)) return;
+    const key = clean.toLowerCase();
+    const existing = combinedProfileMap.get(key);
+    if (existing) {
+      if (!existing.rateLimit && rateLimit) existing.rateLimit = rateLimit;
+      if ((!existing.pricePkr || existing.pricePkr <= 0) && pricePkr && pricePkr > 0) {
+        existing.pricePkr = pricePkr;
+      }
+    } else {
+      combinedProfileMap.set(key, {
+        name: clean,
+        rateLimit: rateLimit || undefined,
+        pricePkr: pricePkr && pricePkr > 0 ? pricePkr : undefined,
+      });
+    }
+  };
+
+  if (Array.isArray(mkRes?.profiles)) {
+    for (const p of mkRes.profiles) {
+      pushRaw(p?.name, p?.rateLimit);
+    }
+  }
+
+  if (Array.isArray(apiProfilesRes?.profiles)) {
+    for (const p of apiProfilesRes.profiles) {
+      pushRaw(
+        p?.profile_name || p?.name,
+        p?.rate_limit || p?.rateLimit,
+        Number(p?.commercial_rate ?? p?.pricePkr ?? 0)
+      );
+    }
+  }
+
+  if (combinedProfileMap.size === 0 && Array.isArray(params?.dynamicPppProfiles)) {
+    for (const p of params.dynamicPppProfiles) {
+      pushRaw(p?.name, p?.rateLimit || p?.['rate-limit']);
+    }
+  }
+
+  const rawProfiles = Array.from(combinedProfileMap.values());
+  const options = buildLiveMikrotikPlanOptions({
+    mikrotikProfiles: rawProfiles,
+    secrets: mkRes?.secrets || [],
+    assignedProfileName: params?.assignedProfileName,
+    profilePriceMap: params?.profilePriceMap,
+    configuredTariffs,
+    packages: params?.packages,
+  });
+
+  const source: 'mikrotik' | 'database' | 'empty' =
+    (mkRes?.profiles?.length || 0) > 0 || apiProfilesRes?.source === 'mikrotik'
+      ? 'mikrotik'
+      : options.length > 0
+      ? 'database'
+      : 'empty';
+
+  return {
+    options,
+    rawProfiles,
+    configuredTariffs,
+    source,
+  };
 }
 
 /**

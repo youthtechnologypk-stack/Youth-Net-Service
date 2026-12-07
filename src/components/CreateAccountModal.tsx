@@ -43,6 +43,7 @@ import {
 } from '../lib/billingAndNetwork';
 import {
   buildLiveMikrotikPlanOptions,
+  fetchLivePackageOptions,
   isExpiryOrBlockedProfile,
   resolvePkrTariffForProfile,
   upsertOrigPkgComment,
@@ -95,8 +96,10 @@ export const CreateAccountModal: React.FC<CreateAccountModalProps> = ({
     return getCachedSubscribers();
   });
   const [liveMikrotikProfiles, setLiveMikrotikProfiles] = useState<
-    Array<{ name: string; rateLimit?: string }>
+    Array<{ name: string; rateLimit?: string; pricePkr?: number }>
   >([]);
+  const [configuredTariffs, setConfiguredTariffs] = useState<Record<string, number>>({});
+  const [isLoadingPackages, setIsLoadingPackages] = useState(false);
   const [isLoadingSubscribers, setIsLoadingSubscribers] = useState(false);
   const [selectedSubscriber, setSelectedSubscriber] = useState<RealMikrotikSubscriber | null>(null);
 
@@ -106,13 +109,8 @@ export const CreateAccountModal: React.FC<CreateAccountModalProps> = ({
   const [subscriberSearchQuery, setSubscriberSearchQuery] = useState('');
   const [isSubscriberSearchOpen, setIsSubscriberSearchOpen] = useState(false);
   const [freshTariffMap, setFreshTariffMap] = useState<Record<string, number>>({});
-  const [selectedPackageProfile, setSelectedPackageProfile] = useState<string>('4 MB - Local');
-  const [monthlyFee, setMonthlyFee] = useState<number>(() =>
-    resolveMatchedMonthlyFeeForPackage({
-      profileName: '4 MB - Local',
-      tariffMap: { ...getCachedPackageTariffs(), ...(profilePriceMap || {}) },
-    }).pricePkr
-  );
+  const [selectedPackageProfile, setSelectedPackageProfile] = useState<string>('');
+  const [monthlyFee, setMonthlyFee] = useState<number>(0);
   const [discountAmount, setDiscountAmount] = useState<number>(0);
 
   // Agent & Area specific fields
@@ -164,7 +162,26 @@ export const CreateAccountModal: React.FC<CreateAccountModalProps> = ({
     [routers, selectedRouterId]
   );
 
-  // Update live subscribers from props or fetch directly from MikroTik REST API
+  const reloadLivePackages = React.useCallback(async () => {
+    setIsLoadingPackages(true);
+    try {
+      const res = await fetchLivePackageOptions({
+        router: currentRouter,
+        assignedProfileName: selectedPackageProfile || null,
+        profilePriceMap,
+        dynamicPppProfiles,
+        packages,
+      });
+      setLiveMikrotikProfiles(res.rawProfiles);
+      setConfiguredTariffs(res.configuredTariffs);
+    } catch {
+      // keep empty state on error rather than dummy plans
+    } finally {
+      setIsLoadingPackages(false);
+    }
+  }, [currentRouter, selectedPackageProfile, profilePriceMap, dynamicPppProfiles, packages]);
+
+  // Update live subscribers from props or fetch directly from MikroTik REST API & /api/profiles
   useEffect(() => {
     if (!isOpen) {
       setErrorMessage(null);
@@ -181,22 +198,28 @@ export const CreateAccountModal: React.FC<CreateAccountModalProps> = ({
       setLiveSubscribers(propSubscribers);
     }
 
-    // Always fetch fresh real MikroTik subscribers & live /ppp/profile list
     setIsLoadingSubscribers(true);
+    setIsLoadingPackages(true);
     Promise.all([
       fetchLiveMikrotikSubscribers(currentRouter).catch(() => []),
-      fetchLiveMikrotikProfilesAndSecrets(currentRouter).catch(() => ({ profiles: [], secrets: [] })),
+      fetchLivePackageOptions({
+        router: currentRouter,
+        assignedProfileName: selectedPackageProfile || null,
+        profilePriceMap,
+        dynamicPppProfiles,
+        packages,
+      }).catch(() => ({ options: [], rawProfiles: [], configuredTariffs: {}, source: 'empty' as const })),
     ])
-      .then(([subs, mk]) => {
+      .then(([subs, pkgRes]) => {
         if (subs && subs.length > 0) {
           setLiveSubscribers(subs);
         }
-        if (mk.profiles && mk.profiles.length > 0) {
-          setLiveMikrotikProfiles(mk.profiles);
-        }
+        setLiveMikrotikProfiles(pkgRes.rawProfiles || []);
+        setConfiguredTariffs(pkgRes.configuredTariffs || {});
       })
       .finally(() => {
         setIsLoadingSubscribers(false);
+        setIsLoadingPackages(false);
       });
   }, [isOpen, propSubscribers, currentRouter]);
 
@@ -216,8 +239,8 @@ export const CreateAccountModal: React.FC<CreateAccountModalProps> = ({
   }, [isOpen]);
 
   const effectiveTariffMap = useMemo(
-    () => ({ ...(profilePriceMap || {}), ...freshTariffMap }),
-    [profilePriceMap, freshTariffMap]
+    () => ({ ...(profilePriceMap || {}), ...configuredTariffs, ...freshTariffMap }),
+    [profilePriceMap, configuredTariffs, freshTariffMap]
   );
 
   const planOptions = useMemo(() => {
@@ -232,12 +255,17 @@ export const CreateAccountModal: React.FC<CreateAccountModalProps> = ({
       mikrotikProfiles: mkSource,
       assignedProfileName: selectedPackageProfile || null,
       profilePriceMap: effectiveTariffMap,
+      configuredTariffs,
       packages,
     });
-  }, [liveMikrotikProfiles, dynamicPppProfiles, selectedPackageProfile, effectiveTariffMap, packages]);
+  }, [liveMikrotikProfiles, dynamicPppProfiles, selectedPackageProfile, effectiveTariffMap, configuredTariffs, packages]);
 
   const handlePackageProfileChange = (nextProf: string, selectedOptionLabel?: string) => {
     setSelectedPackageProfile(nextProf);
+    if (!nextProf) {
+      setMonthlyFee(0);
+      return;
+    }
     const opt = planOptions.find((o) => o.profileName === nextProf);
     const fallbackTariff = resolvePkrTariffForProfile(nextProf, {
       profilePriceMap: effectiveTariffMap,
@@ -257,11 +285,11 @@ export const CreateAccountModal: React.FC<CreateAccountModalProps> = ({
 
   useEffect(() => {
     if (!isOpen || selectedSubscriber) return;
-    if (planOptions.length > 0 && !planOptions.some((o) => o.profileName === selectedPackageProfile)) {
+    if (planOptions.length > 0 && (!selectedPackageProfile || !planOptions.some((o) => o.profileName === selectedPackageProfile))) {
       setSelectedPackageProfile(planOptions[0].profileName);
       setMonthlyFee(planOptions[0].pricePkr);
     }
-  }, [isOpen, planOptions, selectedSubscriber]);
+  }, [isOpen, planOptions, selectedSubscriber, selectedPackageProfile]);
 
   // Filtered subscribers for dynamic search
   const filteredSubscribers = useMemo(() => {
@@ -933,23 +961,52 @@ export const CreateAccountModal: React.FC<CreateAccountModalProps> = ({
                 {/* Package Plan (Live MikroTik Profile) & Auto-Fetched Monthly Fee */}
                 <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 pt-2 border-t border-slate-800/80">
                   <div className="sm:col-span-6">
-                    <label className="text-slate-300 font-medium block mb-1 text-xs">
-                      Package Plan (MikroTik PPPoE Profile) *
-                    </label>
+                    <div className="flex items-center justify-between mb-1">
+                      <label className="text-slate-300 font-medium text-xs">
+                        Package Plan (MikroTik PPPoE Profile) *
+                      </label>
+                      {isLoadingPackages ? (
+                        <span className="text-[10px] text-cyan-400 font-mono flex items-center gap-1">
+                          <RefreshCw className="w-3 h-3 animate-spin" />
+                          <span>Loading...</span>
+                        </span>
+                      ) : planOptions.length === 0 ? (
+                        <button
+                          type="button"
+                          onClick={() => reloadLivePackages()}
+                          className="text-[10px] text-cyan-400 hover:text-cyan-300 font-mono flex items-center gap-1 cursor-pointer"
+                        >
+                          <RefreshCw className="w-3 h-3" />
+                          <span>Retry</span>
+                        </button>
+                      ) : null}
+                    </div>
                     <select
                       value={selectedPackageProfile}
+                      disabled={isLoadingPackages && planOptions.length === 0}
                       onChange={(e) => {
                         const selectedLabel =
                           e.target.options?.[e.target.selectedIndex]?.text || '';
                         handlePackageProfileChange(e.target.value, selectedLabel);
                       }}
-                      className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-cyan-200 font-mono text-xs focus:outline-none focus:border-cyan-500 cursor-pointer"
+                      className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-cyan-200 font-mono text-xs focus:outline-none focus:border-cyan-500 cursor-pointer disabled:opacity-60"
                     >
-                      {planOptions.map((opt) => (
-                        <option key={opt.profileName} value={opt.profileName}>
-                          {formatPackagePlanOptionLabel(opt.profileName, opt.pricePkr, opt.rateLimit)}
-                        </option>
-                      ))}
+                      {isLoadingPackages && planOptions.length === 0 ? (
+                        <option value="">Loading live packages...</option>
+                      ) : planOptions.length === 0 ? (
+                        <option value="">No live packages found on router or database</option>
+                      ) : (
+                        planOptions.map((opt) => (
+                          <option key={opt.profileName} value={opt.profileName}>
+                            {formatPackagePlanOptionLabel(
+                              opt.profileName,
+                              opt.pricePkr,
+                              opt.rateLimit,
+                              opt.isAssignedFallback
+                            )}
+                          </option>
+                        ))
+                      )}
                     </select>
                     <span className="text-[10px] text-slate-500 font-mono block mt-1">
                       Saved as <code className="text-cyan-400">assigned_package_profile</code> &bull; NAS: {currentRouter?.name || 'Default Router'}

@@ -512,32 +512,52 @@ function getInitialCustomers(): Customer[] {
   }
 }
 
+const DUMMY_INITIAL_PACKAGE_IDS = new Set(['pkg-1', 'pkg-2', 'pkg-3', 'pkg-4', 'pkg-wg']);
+const DUMMY_INITIAL_PACKAGE_NAMES = new Set([
+  '20 mbps home starter',
+  '50 mbps turbo gamer',
+  '100 mbps ultra stream',
+  '300 mbps enterprise lease',
+  'walled garden restricted (512kbps)',
+]);
+
+function isDummySeedPackage(p?: Partial<InternetPackage> | null): boolean {
+  const id = String(p?.id || '').trim().toLowerCase();
+  const name = String(p?.name || '').trim().toLowerCase();
+  const prof = String(p?.mikrotikProfile || '').trim().toLowerCase();
+  return (
+    DUMMY_INITIAL_PACKAGE_IDS.has(id) ||
+    DUMMY_INITIAL_PACKAGE_NAMES.has(name) ||
+    DUMMY_INITIAL_PACKAGE_NAMES.has(prof)
+  );
+}
+
 function getInitialPackages(): InternetPackage[] {
-  if (typeof window === 'undefined') return INITIAL_PACKAGES;
+  if (typeof window === 'undefined') return [];
   try {
     const raw = localStorage.getItem(STORAGE_KEY_PACKAGES);
-    const isInit = localStorage.getItem(STORAGE_KEY_PACKAGES_INIT);
     const deletedRaw = localStorage.getItem(STORAGE_KEY_DELETED_PACKAGES) || '[]';
     let deletedIds: string[] = [];
     try { deletedIds = JSON.parse(deletedRaw); } catch {}
 
-    if (raw !== null || isInit !== null) {
+    if (raw !== null) {
       const parsed = raw ? JSON.parse(raw) : [];
       if (Array.isArray(parsed)) {
-        return parsed.filter(
-          (p: InternetPackage) => !deletedIds.includes(p.id) && !deletedIds.includes(p.name)
-        ); // Respect empty array if all profiles were deleted
+        const cleaned = parsed.filter(
+          (p: InternetPackage) =>
+            !isDummySeedPackage(p) &&
+            !deletedIds.includes(p.id) &&
+            !deletedIds.includes(p.name)
+        );
+        if (cleaned.length !== parsed.length) {
+          localStorage.setItem(STORAGE_KEY_PACKAGES, JSON.stringify(cleaned));
+        }
+        return cleaned;
       }
-      return [];
     }
-    const seeded = INITIAL_PACKAGES.filter(
-      (p) => !deletedIds.includes(p.id) && !deletedIds.includes(p.name)
-    );
-    localStorage.setItem(STORAGE_KEY_PACKAGES, JSON.stringify(seeded));
-    localStorage.setItem(STORAGE_KEY_PACKAGES_INIT, 'true');
-    return seeded;
+    return [];
   } catch {
-    return INITIAL_PACKAGES;
+    return [];
   }
 }
 
@@ -1096,12 +1116,13 @@ export const ISPProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           try { deletedIds = JSON.parse(deletedRaw); } catch {}
 
           const sanitized = data.packages.filter(
-            (p: InternetPackage) => !deletedIds.includes(p.id) && !deletedIds.includes(p.name)
+            (p: InternetPackage) =>
+              !isDummySeedPackage(p) && !deletedIds.includes(p.id) && !deletedIds.includes(p.name)
           );
           const isInit = typeof window !== 'undefined' && localStorage.getItem(STORAGE_KEY_PACKAGES_INIT) !== null;
           const localRaw = typeof window !== 'undefined' ? localStorage.getItem(STORAGE_KEY_PACKAGES) : null;
 
-          if (!isInit) {
+          if (!isInit || sanitized.length > 0) {
             setPackages(sanitized);
             try {
               localStorage.setItem(STORAGE_KEY_PACKAGES, JSON.stringify(sanitized));
@@ -1111,11 +1132,9 @@ export const ISPProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
             try {
               const localList = JSON.parse(localRaw);
               if (Array.isArray(localList)) {
-                if (localList.length === 0) {
-                  setPackages([]);
-                  return;
-                }
-                const activeLocal = localList.filter((p: any) => !deletedIds.includes(p.id));
+                const activeLocal = localList.filter(
+                  (p: any) => !isDummySeedPackage(p) && !deletedIds.includes(p.id)
+                );
                 setPackages(activeLocal);
                 localStorage.setItem(STORAGE_KEY_PACKAGES, JSON.stringify(activeLocal));
               }
