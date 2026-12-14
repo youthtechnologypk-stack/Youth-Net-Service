@@ -13,6 +13,7 @@ import {
   resolveSubscriberAnniversaryNextDue,
 } from './anniversaryBilling';
 import { getActiveTenantProfile } from './tenantState';
+import { computeSubscriberPreviousArrears } from './billingArrears';
 
 export const DEFAULT_SUPPORT_WHATSAPP = '+923234193599';
 export const WHATSAPP_CONFIG_STORAGE_KEY = 'youthnet_whatsapp_billing_config';
@@ -293,6 +294,7 @@ export function buildPreExpiryReminderMessage(params: {
   amountDue: number;
   baseAmount?: number;
   discountAmount?: number;
+  previousArrears?: number;
   activePaymentAccounts: SupabasePaymentAccount[];
   supportWhatsapp?: string | null;
 }): string {
@@ -302,6 +304,8 @@ export function buildPreExpiryReminderMessage(params: {
     (params.supportWhatsapp || '').trim() || tenant.helpline_phone || DEFAULT_SUPPORT_WHATSAPP;
   const accountsBlock = formatPaymentAccountsBulletList(params.activePaymentAccounts);
   const netPayable = Math.max(0, Math.round(Number(params.amountDue || 0)));
+  const prevArrears = Math.max(0, Math.round(Number(params.previousArrears || 0)));
+  const totalPayable = netPayable + prevArrears;
   const discountAmt = Math.max(0, Math.round(Number(params.discountAmount || 0)));
   const baseAmt =
     Number(params.baseAmount) > 0
@@ -309,17 +313,22 @@ export function buildPreExpiryReminderMessage(params: {
       : discountAmt > 0
         ? netPayable + discountAmt
         : netPayable;
-  const breakdownLine =
-    discountAmt > 0
-      ? `\n*Billing Breakdown:* Package: Rs. ${baseAmt.toLocaleString()} | Discount: Rs. ${discountAmt.toLocaleString()} | Net Payable: Rs. ${netPayable.toLocaleString()}`
-      : '';
+
+  let breakdownLine = '';
+  if (prevArrears > 0 && discountAmt > 0) {
+    breakdownLine = `\n*Billing Breakdown:* Package: Rs. ${baseAmt.toLocaleString()} - Discount: Rs. ${discountAmt.toLocaleString()} = Current Bill: Rs. ${netPayable.toLocaleString()} | Prev Balance: Rs. ${prevArrears.toLocaleString()} | Total Payable: Rs. ${totalPayable.toLocaleString()}`;
+  } else if (prevArrears > 0) {
+    breakdownLine = `\n*Billing Breakdown:* Current Bill: Rs. ${netPayable.toLocaleString()} | Prev Balance: Rs. ${prevArrears.toLocaleString()} | Total Payable: Rs. ${totalPayable.toLocaleString()}`;
+  } else if (discountAmt > 0) {
+    breakdownLine = `\n*Billing Breakdown:* Package: Rs. ${baseAmt.toLocaleString()} | Discount: Rs. ${discountAmt.toLocaleString()} | Net Payable: Rs. ${netPayable.toLocaleString()}`;
+  }
 
   return `*${brandName.toUpperCase()} — Billing & Expiry Reminder* 🌐
 Dear *${params.fullName}* (\`${params.username}\`),
 Your *${params.packageSpeed}* internet package will expire in *${params.daysRemaining} day(s)* on *${params.expiryDate}*.
 
 *Invoice #:* ${params.invoiceNo}
-*Payable Amount:* Rs. ${netPayable.toLocaleString()}${breakdownLine}
+*Payable Amount:* Rs. ${totalPayable.toLocaleString()}${breakdownLine}
 
 *Online Payment Accounts:*
 ${accountsBlock}
@@ -383,15 +392,21 @@ export interface PreExpiryReminderItem {
   daysRemaining: number;
   invoiceId?: string;
   invoiceNo: string;
+  /** Current cycle net payable amount */
   amountDue: number;
   baseAmount: number;
   discountAmount: number;
+  /** Sum of prior unpaid/partial invoices before this cycle */
+  previousArrears: number;
+  /** Current cycle net + previousArrears */
+  totalPayableWithArrears: number;
   accountStatus: string;
 }
 
 /**
  * Builds the 3-day pre-expiry reminder queue (0 <= daysRemaining <= 3)
- * by combining active portal_users subscribers and unpaid invoices.
+ * by combining active portal_users subscribers and unpaid invoices,
+ * while accurately carrying forward any prior unpaid/partial arrears.
  */
 export function buildPreExpiryReminderQueue(params: {
   subscribers: SupabasePortalUser[];
@@ -405,8 +420,8 @@ export function buildPreExpiryReminderQueue(params: {
     if (uname) subByUsername[uname] = sub;
   }
 
-  // Group unpaid invoices per subscriber (pick earliest due date)
-  const unpaidByUsername: Record<string, SupabaseInvoice> = {};
+  // Group all unpaid/partial invoices per subscriber
+  const unpaidListByUsername: Record<string, SupabaseInvoice[]> = {};
   for (const inv of invoices || []) {
     const uname = (inv.subscriber_username || '').trim().toLowerCase();
     if (!uname) continue;
@@ -414,12 +429,14 @@ export function buildPreExpiryReminderQueue(params: {
     const paid = Number(inv.paid_amount) || 0;
     const balance = Math.max(0, total - paid);
     const status = (inv.status || '').toUpperCase();
-    if (status === 'PAID' || balance <= 0) continue;
+    if (status === 'PAID' || status === 'CANCELLED' || balance <= 0) continue;
 
-    const existing = unpaidByUsername[uname];
-    if (!existing || (inv.due_date && (!existing.due_date || inv.due_date < existing.due_date))) {
-      unpaidByUsername[uname] = inv;
-    }
+    if (!unpaidListByUsername[uname]) unpaidListByUsername[uname] = [];
+    unpaidListByUsername[uname].push(inv);
+  }
+
+  for (const list of Object.values(unpaidListByUsername)) {
+    list.sort((a, b) => String(a.due_date || '').localeCompare(String(b.due_date || '')));
   }
 
   const seenUsers = new Set<string>();
@@ -432,14 +449,22 @@ export function buildPreExpiryReminderQueue(params: {
     seenUsers.add(uname);
 
     const statusUpper = (sub.account_status || 'ACTIVE').toUpperCase();
-    const unpaidInv = unpaidByUsername[uname];
-    if (statusUpper !== 'ACTIVE' && !unpaidInv) continue;
+    const userUnpaidList = unpaidListByUsername[uname] || [];
+
+    // Prefer an unpaid invoice whose due date falls in the [0, maxDays] reminder window
+    // so overdue prior-month invoices don't hide an active subscriber's current cycle reminder.
+    const windowUnpaidInv = userUnpaidList.find((inv) => {
+      const d = computeDaysUntilDate(inv.due_date);
+      return d !== null && d >= 0 && d <= maxDays;
+    });
+
+    if (statusUpper !== 'ACTIVE' && !windowUnpaidInv) continue;
 
     const userInvoices = (invoices || []).filter(
       (i) => String(i.subscriber_username || '').trim().toLowerCase() === uname
     );
     const { nextBillingDate } = resolveSubscriberAnniversaryNextDue(sub, userInvoices);
-    const targetDate = unpaidInv?.due_date || nextBillingDate;
+    const targetDate = windowUnpaidInv?.due_date || nextBillingDate;
     const daysRemaining = computeDaysUntilDate(targetDate);
     if (daysRemaining === null || daysRemaining < 0 || daysRemaining > maxDays) continue;
 
@@ -453,19 +478,26 @@ export function buildPreExpiryReminderQueue(params: {
     let baseAmount = subBase;
     let discountAmount = 0;
 
-    if (unpaidInv) {
-      amountDue = Math.max(0, (Number(unpaidInv.amount) || 0) - (Number(unpaidInv.paid_amount) || 0));
-      const invDiscount = Math.max(0, Number((unpaidInv as any).discount_amount) || 0);
-      const invBase = Number((unpaidInv as any).base_amount) || 0;
+    if (windowUnpaidInv) {
+      amountDue = Math.max(
+        0,
+        (Number(windowUnpaidInv.amount) || 0) - (Number(windowUnpaidInv.paid_amount) || 0)
+      );
+      const invDiscount = Math.max(0, Number((windowUnpaidInv as any).discount_amount) || 0);
+      const invBase = Number((windowUnpaidInv as any).base_amount) || 0;
       if (invDiscount > 0) {
         discountAmount = invDiscount;
-        baseAmount = invBase > 0 ? invBase : (Number(unpaidInv.amount) || 0) + invDiscount;
-      } else if (subDiscount > 0 && subBase > 0 && Math.round(Number(unpaidInv.amount) || 0) === Math.max(0, Math.round(subBase - subDiscount))) {
+        baseAmount = invBase > 0 ? invBase : (Number(windowUnpaidInv.amount) || 0) + invDiscount;
+      } else if (
+        subDiscount > 0 &&
+        subBase > 0 &&
+        Math.round(Number(windowUnpaidInv.amount) || 0) === Math.max(0, Math.round(subBase - subDiscount))
+      ) {
         discountAmount = subDiscount;
         baseAmount = subBase;
       } else {
         discountAmount = 0;
-        baseAmount = invBase > 0 ? invBase : Number(unpaidInv.amount) || 0;
+        baseAmount = invBase > 0 ? invBase : Number(windowUnpaidInv.amount) || 0;
       }
     } else {
       const calc = computeNetBillingAmounts(subBase, subDiscount);
@@ -473,6 +505,16 @@ export function buildPreExpiryReminderQueue(params: {
       baseAmount = calc.baseAmount;
       discountAmount = calc.discountAmount;
     }
+
+    const { previousArrears } = computeSubscriberPreviousArrears({
+      subscriberUsername: uname,
+      invoices: userUnpaidList,
+      excludeInvoiceId: windowUnpaidInv?.id,
+      excludeInvoiceNo: windowUnpaidInv?.invoice_no,
+      targetDueDateYmd: targetDate,
+      targetCreatedAt: windowUnpaidInv?.created_at,
+    });
+    const totalPayableWithArrears = Math.max(0, Math.round(amountDue + previousArrears));
 
     queue.push({
       key: `sub-${sub.id}-${uname}`,
@@ -483,18 +525,25 @@ export function buildPreExpiryReminderQueue(params: {
       packageSpeed: sub.package_speed || sub.package_profile_name || 'Fiber Broadband',
       expiryDate: targetDate || '',
       daysRemaining,
-      invoiceId: unpaidInv?.id,
-      invoiceNo: unpaidInv?.invoice_no || 'UPCOMING-RENEWAL',
+      invoiceId: windowUnpaidInv?.id,
+      invoiceNo: windowUnpaidInv?.invoice_no || 'UPCOMING-RENEWAL',
       amountDue,
       baseAmount,
       discountAmount,
+      previousArrears,
+      totalPayableWithArrears,
       accountStatus: statusUpper,
     });
   }
 
   // Also check unpaid invoices whose subscriber might not be in the subscribers slice
-  for (const [uname, inv] of Object.entries(unpaidByUsername)) {
+  for (const [uname, invList] of Object.entries(unpaidListByUsername)) {
     if (seenUsers.has(uname)) continue;
+    const inv = invList.find((item) => {
+      const d = computeDaysUntilDate(item.due_date);
+      return d !== null && d >= 0 && d <= maxDays;
+    });
+    if (!inv) continue;
     const daysRemaining = computeDaysUntilDate(inv.due_date);
     if (daysRemaining === null || daysRemaining < 0 || daysRemaining > maxDays) continue;
     const sub = subByUsername[uname];
@@ -506,6 +555,15 @@ export function buildPreExpiryReminderQueue(params: {
         : invDiscount > 0
           ? (Number(inv.amount) || 0) + invDiscount
           : Number(inv.amount) || 0;
+
+    const { previousArrears } = computeSubscriberPreviousArrears({
+      subscriberUsername: uname,
+      invoices: invList,
+      excludeInvoiceId: inv.id,
+      excludeInvoiceNo: inv.invoice_no,
+      targetDueDateYmd: inv.due_date,
+      targetCreatedAt: inv.created_at,
+    });
 
     queue.push({
       key: `inv-${inv.id}`,
@@ -521,6 +579,8 @@ export function buildPreExpiryReminderQueue(params: {
       amountDue,
       baseAmount: invBase,
       discountAmount: invDiscount,
+      previousArrears,
+      totalPayableWithArrears: Math.max(0, Math.round(amountDue + previousArrears)),
       accountStatus: (sub?.account_status || 'ACTIVE').toUpperCase(),
     });
   }

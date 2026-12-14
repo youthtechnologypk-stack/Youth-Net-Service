@@ -41,6 +41,7 @@ import {
   updateAgentCommission,
   deleteAgentCommission,
 } from '../services/erpInventoryService';
+import { getTodayPktDateKey } from '../lib/dateFilter';
 import { ERP_MIGRATION_SQL } from '../lib/erpMigrationSql';
 import { useCurrency } from '../context/CurrencyContext';
 import { useAuth } from '../context/AuthContext';
@@ -792,20 +793,37 @@ export const AgentProfileView: React.FC<AgentProfileViewProps> = ({
 
     setIsSubmitting(true);
     try {
-      // Record transaction
-      const { error: txError } = await supabase.from('agent_cash_transactions').insert([
-        {
-          agent_id: agent.id,
-          agent_name: agent.full_name,
-          amount: amountNum,
-          transaction_type: 'SALARY_PAYOUT',
-          received_by: agent.full_name,
-          notes: salaryNotes || 'Monthly salary disbursement',
-          created_at: new Date().toISOString(),
-        },
-      ]);
+      const nowIso = new Date().toISOString();
+      const { data: insertedSal, error: txError } = await supabase
+        .from('agent_cash_transactions')
+        .insert([
+          {
+            agent_id: agent.id,
+            agent_name: agent.full_name,
+            amount: amountNum,
+            transaction_type: 'SALARY_PAYOUT',
+            received_by: agent.full_name,
+            notes: salaryNotes || 'Monthly salary disbursement',
+            created_at: nowIso,
+          },
+        ])
+        .select('id')
+        .single();
 
       if (txError) throw txError;
+
+      const salTag = insertedSal?.id ? `[sal_tx_id:${insertedSal.id}] ` : '';
+      await supabase.from('isp_commission_payouts').insert([
+        {
+          agent_name: agent.full_name,
+          agent_username: agent.username || null,
+          amount: amountNum,
+          status: 'PAID',
+          payout_date: getTodayPktDateKey(),
+          notes: `${salTag}[Salary Payout] ${salaryNotes || 'Monthly salary disbursement'}`,
+          created_at: nowIso,
+        },
+      ]);
 
       showToast(`Salary of ${formatCurrency(amountNum)} disbursed to @${agent.username}.`);
       setIsSalaryPayoutModalOpen(false);

@@ -25,6 +25,7 @@ import {
   type EditableWhatsAppTemplateKey,
   type TeamWorkGroupConfig,
 } from '../lib/whatsappTemplates';
+import { computeSubscriberPreviousArrears } from '../lib/billingArrears';
 
 const makeWASocket: any =
   (baileys as any).default?.default ??
@@ -1353,6 +1354,36 @@ class MultiTenantBaileysManager {
       loggedRecipient = jid || recipientPhoneRaw || 'MISSING_PHONE';
     }
 
+    let resolvedPrevUnpaidBalance = params.messageVars?.previousUnpaidBalance;
+    const isUnpaidBillingEvent =
+      eventType === 'INVOICE_GENERATED' ||
+      eventType === 'PRE_EXPIRY_3D' ||
+      eventType === 'GRACE_PERIOD_3D' ||
+      eventType === 'AUTO_SUSPENSION';
+
+    if (isUnpaidBillingEvent && resolvedPrevUnpaidBalance === undefined && supabase && cleanSubUsername) {
+      try {
+        const { data: userInvRows } = await supabase
+          .from('invoices')
+          .select('id, invoice_no, subscriber_username, amount, net_amount, paid_amount, status, due_date, created_at')
+          .ilike('subscriber_username', cleanSubUsername)
+          .neq('status', 'PAID');
+        if (Array.isArray(userInvRows) && userInvRows.length > 0) {
+          const { previousArrears } = computeSubscriberPreviousArrears({
+            subscriberUsername: cleanSubUsername,
+            invoices: userInvRows,
+            excludeInvoiceNo: params.messageVars?.invoiceNo || undefined,
+            targetDueDateYmd: params.messageVars?.dueDate || params.messageVars?.expiryDate || undefined,
+          });
+          resolvedPrevUnpaidBalance = previousArrears;
+        } else {
+          resolvedPrevUnpaidBalance = 0;
+        }
+      } catch {
+        // non-blocking fallback if invoice lookup fails
+      }
+    }
+
     const messageBody = buildAutomatedWhatsAppMessage({
       eventType,
       companyName: senderResolution.companyName,
@@ -1388,6 +1419,7 @@ class MultiTenantBaileysManager {
       amountPaid: params.messageVars?.amountPaid,
       totalAmount: params.messageVars?.totalAmount,
       remainingBalance: params.messageVars?.remainingBalance,
+      previousUnpaidBalance: resolvedPrevUnpaidBalance,
       dueDate: params.messageVars?.dueDate,
       graceDate: params.messageVars?.graceDate,
       expiryDate: params.messageVars?.expiryDate,

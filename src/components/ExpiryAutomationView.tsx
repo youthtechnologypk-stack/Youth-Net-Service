@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import {
   AlertTriangle,
+  Calendar,
   Check,
   CheckCircle2,
   Clock,
@@ -50,7 +51,9 @@ import {
   shiftBillToNextMonth,
 } from '../lib/billingAndNetwork';
 import { triggerAutoWhatsAppNotification } from '../lib/whatsappRouting';
+import { normalizePaymentTransactionMode } from '../lib/ledgerCanonical';
 import { EXPIRY_MIGRATION_SQL } from '../lib/expiryMigrationSql';
+import { computeSubscriberPreviousArrears } from '../lib/billingArrears';
 import {
   DEFAULT_ISP_BILLING_SETTINGS,
   buildBilingualPaymentSlip,
@@ -84,6 +87,11 @@ import {
   hasExplicitAdminGracePermission,
   resolveStaffPermissions,
 } from '../lib/staffPermissions';
+import {
+  getTodayPktDateKey,
+  isValidYmdDate,
+  pktYmdToIsoTimestamp,
+} from '../lib/dateFilter';
 
 type ExpiryTabKey = 'expiring_3d' | 'grace_24h' | 'suspended_16' | 'audit_logs';
 
@@ -169,10 +177,17 @@ export const ExpiryAutomationView: React.FC<ExpiryAutomationViewProps> = ({
   const [collectConfirmTarget, setCollectConfirmTarget] = useState<
     (SupabasePortalUser & { amountDue: number; adoptedProfile?: string }) | null
   >(null);
+  const [collectPaymentDate, setCollectPaymentDate] = useState<string>(() => getTodayPktDateKey());
   const [collectWalletStatus, setCollectWalletStatus] = useState<WalletGatePreviewResult | null>(
     null
   );
   const [collectConfirmError, setCollectConfirmError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (collectConfirmTarget) {
+      setCollectPaymentDate(getTodayPktDateKey());
+    }
+  }, [collectConfirmTarget]);
   const [fieldAgents, setFieldAgents] = useState<
     Array<{ id: string; full_name: string; area?: string; role?: string }>
   >([]);
@@ -823,6 +838,7 @@ export const ExpiryAutomationView: React.FC<ExpiryAutomationViewProps> = ({
 
   const handleConfirmBulkReceive = async (payload: {
     paymentMethod: string;
+    paymentDateYmd: string;
     agentId: string;
     agentName: string;
     referenceNote: string;
@@ -887,6 +903,7 @@ export const ExpiryAutomationView: React.FC<ExpiryAutomationViewProps> = ({
         allInvoices: workingInvoices,
         portalClients: subscribers,
         paymentMethod: payload.paymentMethod,
+        paymentDateYmd: payload.paymentDateYmd,
         agentId: payload.agentId || null,
         agentName: payload.agentName,
         collectedByName: payload.agentName,
@@ -932,6 +949,22 @@ export const ExpiryAutomationView: React.FC<ExpiryAutomationViewProps> = ({
     try {
       const expiryDateLabel = new Date(sub.effectiveExpiryMs).toISOString().slice(0, 10);
       const cycleKey = expiryDateLabel.slice(0, 7);
+      const userUnpaidList = allInvoices.filter(
+        (inv) => String(inv.subscriber_username || '').trim().toLowerCase() === uname
+      );
+      const targetCycleInv = userUnpaidList.find(
+        (inv) => String(inv.due_date || '').slice(0, 10) === expiryDateLabel
+      );
+      const { previousArrears } = computeSubscriberPreviousArrears({
+        subscriberUsername: uname,
+        invoices: userUnpaidList,
+        excludeInvoiceId: targetCycleInv?.id,
+        excludeInvoiceNo: targetCycleInv?.invoice_no,
+        targetDueDateYmd: expiryDateLabel,
+      });
+      const currentCycleDue =
+        previousArrears > 0 ? Math.max(0, sub.amountDue - previousArrears) : sub.amountDue;
+
       const slip = buildBilingualPaymentSlip({
         fullName: sub.full_name || sub.username,
         username: uname,
@@ -962,7 +995,8 @@ export const ExpiryAutomationView: React.FC<ExpiryAutomationViewProps> = ({
           phone: sub.phone,
           packageName:
             sub.package_speed || sub.package_profile_name || sub.original_package_profile || 'Fiber Broadband',
-          amountDue: sub.amountDue,
+          amountDue: currentCycleDue,
+          previousUnpaidBalance: previousArrears,
           expiryDate: expiryDateLabel,
           daysRemaining: Math.max(0, Math.ceil((sub.effectiveExpiryMs - Date.now()) / 86_400_000)),
         },
@@ -1240,20 +1274,37 @@ export const ExpiryAutomationView: React.FC<ExpiryAutomationViewProps> = ({
       }
 
       // 2. Settle any open invoices in Supabase for this subscriber after wallet & restore check succeeds
+      const cleanPayYmd = isValidYmdDate(collectPaymentDate)
+        ? collectPaymentDate.trim()
+        : getTodayPktDateKey();
+      const payIso = pktYmdToIsoTimestamp(cleanPayYmd);
       const userOpenInvoices = openInvoices.filter(
         (inv) => String(inv.subscriber_username || '').trim().toLowerCase() === uname
       );
       for (const inv of userOpenInvoices) {
         const balance = Math.max(0, (Number(inv.amount) || 0) - (Number(inv.paid_amount) || 0));
-        await supabase
+        const { error: updErr } = await supabase
           .from('invoices')
           .update({
             status: 'PAID',
             paid_amount: Number(inv.amount) || balance,
-            paid_at: nowIso,
+            payment_date: cleanPayYmd,
+            paid_at: payIso,
             due_date: nextDueDate,
           })
           .eq('id', inv.id);
+
+        if (updErr && isMissingTableOrColumnError(updErr)) {
+          await supabase
+            .from('invoices')
+            .update({
+              status: 'PAID',
+              paid_amount: Number(inv.amount) || balance,
+              paid_at: payIso,
+              due_date: nextDueDate,
+            })
+            .eq('id', inv.id);
+        }
 
         if (balance > 0) {
           await supabase.from('payment_transactions').insert([
@@ -1262,9 +1313,9 @@ export const ExpiryAutomationView: React.FC<ExpiryAutomationViewProps> = ({
               subscriber_username: uname,
               collected_by_name: 'NOC Expiry Desk',
               amount_paid: balance,
-              payment_mode: 'Cash / Online Restore',
-              payment_date: nowIso,
-              notes: `Collect & Restore from Auto-Expiry & Grace Console`,
+              payment_mode: normalizePaymentTransactionMode('CASH'),
+              payment_date: payIso,
+              notes: `Collect & Restore from Auto-Expiry & Grace Console (Cash / Online Restore)`,
             },
           ]);
         }
@@ -1992,7 +2043,21 @@ export const ExpiryAutomationView: React.FC<ExpiryAutomationViewProps> = ({
                           </div>
                         </td>
                         <td className="py-2.5 px-3 text-right text-amber-400 font-bold">
-                          {formatCurrency(sub.amountDue, 0)}
+                          <div>{formatCurrency(sub.amountDue, 0)}</div>
+                          {(() => {
+                            const expiryYmd = new Date(sub.effectiveExpiryMs).toISOString().slice(0, 10);
+                            const { previousArrears } = computeSubscriberPreviousArrears({
+                              subscriberUsername: uname,
+                              invoices: allInvoices,
+                              targetDueDateYmd: expiryYmd,
+                            });
+                            if (previousArrears <= 0) return null;
+                            return (
+                              <div className="text-[10px] font-semibold text-rose-400 mt-0.5">
+                                Incl. Prev Due: +Rs. {previousArrears.toLocaleString()}
+                              </div>
+                            );
+                          })()}
                         </td>
                         <td className="py-2.5 px-3 text-slate-300">
                           {sub.billing_status === 'REMINDER_SENT' ? (
@@ -2751,6 +2816,20 @@ export const ExpiryAutomationView: React.FC<ExpiryAutomationViewProps> = ({
                 actionLabel="restore"
                 onStatusChange={setCollectWalletStatus}
               />
+
+              <div>
+                <label className="block text-xs font-semibold text-emerald-300 mb-1 flex items-center gap-1.5">
+                  <Calendar className="w-3.5 h-3.5" />
+                  <span>Payment Received Date (PKT)</span>
+                </label>
+                <input
+                  type="date"
+                  required
+                  value={collectPaymentDate}
+                  onChange={(e) => setCollectPaymentDate(e.target.value)}
+                  className="w-full px-3 py-2 bg-slate-950 border border-emerald-700/70 rounded-xl text-xs font-mono text-emerald-200 focus:outline-none focus:border-emerald-500"
+                />
+              </div>
 
               {collectConfirmError && (
                 <div className="rounded-xl border border-rose-500/70 bg-rose-950/90 px-3 py-2.5 text-xs font-semibold text-rose-200 flex items-start gap-2">

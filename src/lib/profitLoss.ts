@@ -5,6 +5,7 @@ import {
   SupabaseInventoryItem,
   SupabaseInventorySale,
   SupabaseInvoice,
+  SupabaseIspCommissionPayout,
   SupabaseIspExpense,
   SupabasePaymentTransaction,
   SupabasePortalUser,
@@ -12,10 +13,14 @@ import {
 import {
   DateFilterState,
   matchesDateFilter,
-  parseFlexibleDate,
-  toLocalDateKey,
-  toLocalYearMonthKey,
 } from './dateFilter';
+import {
+  computeUnifiedFinancialSummary,
+  encodeVendorTagInNotes,
+  extractVendorAndNotes,
+  mapCategoryToExpenseBucket,
+  roundMoney2,
+} from './ledgerCanonical';
 
 export interface ExpenseCategoryMeta {
   value: IspExpenseCategory;
@@ -57,8 +62,8 @@ export const ISP_EXPENSE_CATEGORIES: ExpenseCategoryMeta[] = [
   },
   {
     value: 'AGENT_COMMISSION',
-    label: 'Agent New-Connection Commissions',
-    shortLabel: 'Agent Commissions',
+    label: 'Agent Commissions & Payouts',
+    shortLabel: 'Commissions & Payouts',
     color: '#a855f7', // purple-500
   },
   {
@@ -84,14 +89,18 @@ export function getExpenseCategoryMeta(category: string): {
     return {
       label: 'Staff & Field Agent Salaries',
       shortLabel: 'Agent Salaries',
-      color: '#10b981', // emerald-500 (distinct from rose/cyan in distribution)
+      color: '#10b981',
     };
   }
-  const found = ISP_EXPENSE_CATEGORIES.find((c) => c.value === category);
+  const bucket = mapCategoryToExpenseBucket(category);
+  const found = ISP_EXPENSE_CATEGORIES.find((c) => c.value === bucket);
   if (found) {
     return {
       label: found.label,
-      shortLabel: found.shortLabel,
+      shortLabel:
+        category && category !== bucket && category.toLowerCase() !== 'operational'
+          ? category
+          : found.shortLabel,
       color: found.color,
     };
   }
@@ -117,42 +126,23 @@ export function formatPaymentMethodLabel(method?: string | null): string {
   }
 }
 
-/**
- * Since `isp_expenses` persists strictly `notes` (without a dedicated `vendor_name` column),
- * encode optional vendor/payee cleanly using a `[Vendor: ...]` tag at the start of `notes`.
- */
 export function encodeExpenseNotes(vendor?: string | null, notes?: string | null): string | null {
-  const cleanVendor = (vendor || '').trim();
-  const cleanNotes = (notes || '').trim();
-  if (cleanVendor && cleanNotes) {
-    return `[Vendor: ${cleanVendor}] ${cleanNotes}`;
-  }
-  if (cleanVendor) {
-    return `[Vendor: ${cleanVendor}]`;
-  }
-  return cleanNotes || null;
+  return encodeVendorTagInNotes(vendor, notes);
 }
 
 export function parseExpenseNotes(rawNotes?: string | null): {
   vendor: string;
   cleanNotes: string;
 } {
-  const text = (rawNotes || '').trim();
-  if (!text) return { vendor: '', cleanNotes: '' };
-  const match = text.match(/^\[Vendor:\s*([^\]]+)\]\s*(.*)$/is);
-  if (match) {
-    return {
-      vendor: match[1].trim(),
-      cleanNotes: (match[2] || '').trim(),
-    };
-  }
-  return { vendor: '', cleanNotes: text };
+  return extractVendorAndNotes(rawNotes);
 }
 
 export interface ProfitLossPeriodBucket {
   sortKey: string;
   label: string;
   collections: number;
+  operationalExpenses: number;
+  commissions: number;
   expenses: number;
   netProfit: number;
 }
@@ -184,9 +174,12 @@ export interface ProfitLossSummary {
   projectedBaseSalaries: number;
   staffSalaries: number;
   infraMaintenanceCost: number;
+  totalOperationalExpenses: number;
   agentCommissionsCost: number;
+  totalCommissions: number;
   totalOutgoing: number;
   netProfit: number;
+  pendingDues: number;
   marginPct: number;
   // Segmented Hardware & Combined Profit Metrics
   hardwareRevenue: number;
@@ -199,33 +192,18 @@ export interface ProfitLossSummary {
   combinedNetProfit: number;
   combinedMarginPct: number;
   filteredExpenses: SupabaseIspExpense[];
+  filteredCommissions: SupabaseIspCommissionPayout[];
   filteredSalaries: SupabaseAgentCashTransaction[];
   filteredHardwareSales: SupabaseInventorySale[];
   periodSeries: ProfitLossPeriodBucket[];
   distribution: ExpenseDistributionItem[];
 }
 
-function formatBucketLabel(sortKey: string, isMonthly: boolean): string {
-  if (isMonthly) {
-    const [y, m] = sortKey.split('-').map(Number);
-    if (!y || !m) return sortKey;
-    return new Date(y, m - 1, 1).toLocaleDateString('en-US', {
-      month: 'short',
-      year: 'numeric',
-    });
-  }
-  const [y, m, d] = sortKey.split('-').map(Number);
-  if (!y || !m || !d) return sortKey;
-  return new Date(y, m - 1, d).toLocaleDateString('en-US', {
-    month: 'short',
-    day: 'numeric',
-  });
-}
-
 export function computeProfitLossSummary(params: {
   invoices: SupabaseInvoice[];
   paymentTransactions: SupabasePaymentTransaction[];
   expenses: SupabaseIspExpense[];
+  commissionPayouts?: SupabaseIspCommissionPayout[];
   salaryTransactions: SupabaseAgentCashTransaction[];
   staffUsers?: SupabasePortalUser[];
   inventorySales?: SupabaseInventorySale[];
@@ -237,7 +215,8 @@ export function computeProfitLossSummary(params: {
     invoices,
     paymentTransactions,
     expenses,
-    salaryTransactions,
+    commissionPayouts = [],
+    salaryTransactions = [],
     staffUsers = [],
     inventorySales = [],
     inventoryItems = [],
@@ -245,83 +224,20 @@ export function computeProfitLossSummary(params: {
     includeProjectedBaseSalaries = false,
   } = params;
 
-  const isMonthlyGrouping = filter.mode === 'all';
-  const buckets: Record<string, { collections: number; expenses: number }> = {};
-
-  const ensureBucket = (key: string) => {
-    if (!buckets[key]) {
-      buckets[key] = { collections: 0, expenses: 0 };
-    }
-    return buckets[key];
-  };
-
-  const getBucketKey = (rawDate?: string | null): string | null => {
-    const parsed = parseFlexibleDate(rawDate);
-    if (!parsed) return null;
-    return isMonthlyGrouping ? toLocalYearMonthKey(parsed) : toLocalDateKey(parsed);
-  };
-
-  // Track all invoice_ids that have at least one payment_transactions record across DB
-  // so legacy/manual PAID invoices without payment_transactions are reconciled without double counting.
-  const allRecordedPaidByInvoiceId: Record<string, number> = {};
-  for (const tx of paymentTransactions || []) {
-    const amt = Number(tx.amount_paid) || 0;
-    if (amt > 0 && tx.invoice_id) {
-      allRecordedPaidByInvoiceId[tx.invoice_id] =
-        (allRecordedPaidByInvoiceId[tx.invoice_id] || 0) + amt;
-    }
-  }
-
-  let totalCollections = 0;
-  let paymentTxCount = 0;
-
-  for (const tx of paymentTransactions || []) {
-    if (!matchesDateFilter(tx.payment_date || tx.created_at, filter)) continue;
-    const amt = Number(tx.amount_paid) || 0;
-    if (amt <= 0) continue;
-    totalCollections += amt;
-    paymentTxCount += 1;
-
-    const key = getBucketKey(tx.payment_date || tx.created_at);
-    if (key) {
-      ensureBucket(key).collections += amt;
-    }
-  }
-
-  for (const inv of invoices || []) {
-    const statusUpper = (inv.status || '').toUpperCase();
-    const totalAmt = Number(inv.amount) || 0;
-    const paidAmt = Number(inv.paid_amount) || (statusUpper === 'PAID' ? totalAmt : 0);
-    if (paidAmt <= 0) continue;
-
-    const alreadyRecorded = allRecordedPaidByInvoiceId[inv.id] || 0;
-    const residualPaid = Math.max(0, paidAmt - alreadyRecorded);
-    if (residualPaid <= 0) continue;
-
-    const effectiveDate = inv.paid_at || inv.created_at || inv.due_date;
-    if (!matchesDateFilter(effectiveDate, filter)) continue;
-
-    totalCollections += residualPaid;
-    paymentTxCount += 1;
-
-    const key = getBucketKey(effectiveDate);
-    if (key) {
-      ensureBucket(key).collections += residualPaid;
-    }
-  }
-
-  // Expenses
-  const filteredExpenses = (expenses || []).filter((exp) =>
-    matchesDateFilter(exp.expense_date || exp.created_at, filter)
-  );
+  const canonical = computeUnifiedFinancialSummary({
+    invoices,
+    paymentTransactions,
+    expenses,
+    commissionPayouts,
+    salaryTransactions,
+    filter,
+  });
 
   let upstreamCost = 0;
   let infraMaintenanceCost = 0;
-  let agentCommissionsCost = 0;
   const categoryTotals: Record<string, number> = {
     UPSTREAM_BANDWIDTH: 0,
-    SALARY_PAYOUT: 0,
-    AGENT_COMMISSION: 0,
+    AGENT_COMMISSION: canonical.totalCommissions,
     FIBER_HARDWARE: 0,
     POWER_SOLAR_UPS: 0,
     FIELD_MAINTENANCE: 0,
@@ -329,85 +245,51 @@ export function computeProfitLossSummary(params: {
     OTHER: 0,
   };
 
-  for (const exp of filteredExpenses) {
+  for (const exp of canonical.filteredOperationalExpenses) {
     const amt = Number(exp.amount) || 0;
     if (amt <= 0) continue;
-    const cat = (exp.expense_category || 'OTHER').toUpperCase();
+    const cat = mapCategoryToExpenseBucket(exp.expense_category || exp.category);
     if (cat === 'UPSTREAM_BANDWIDTH') {
       upstreamCost += amt;
-    } else if (cat === 'AGENT_COMMISSION') {
-      agentCommissionsCost += amt;
     } else {
       infraMaintenanceCost += amt;
     }
-
     if (categoryTotals[cat] !== undefined) {
       categoryTotals[cat] += amt;
     } else {
       categoryTotals.OTHER += amt;
     }
-
-    const key = getBucketKey(exp.expense_date || exp.created_at);
-    if (key) {
-      ensureBucket(key).expenses += amt;
-    }
   }
 
-  // Staff & Field Agent Salaries
   const filteredSalaries = (salaryTransactions || []).filter(
     (tx) =>
       (tx.transaction_type || '').toUpperCase() === 'SALARY_PAYOUT' &&
       matchesDateFilter(tx.created_at, filter)
   );
-
-  let actualSalaryPayouts = 0;
-  const payoutsByStaffId: Record<string, number> = {};
-
-  for (const sal of filteredSalaries) {
-    const amt = Number(sal.amount) || 0;
-    if (amt <= 0) continue;
-    actualSalaryPayouts += amt;
-    if (sal.agent_id) {
-      payoutsByStaffId[sal.agent_id] = (payoutsByStaffId[sal.agent_id] || 0) + amt;
-    }
-
-    const key = getBucketKey(sal.created_at);
-    if (key) {
-      ensureBucket(key).expenses += amt;
-    }
-  }
+  const actualSalaryPayouts = roundMoney2(
+    filteredSalaries.reduce((sum, s) => sum + (Number(s.amount) || 0), 0)
+  );
 
   const eligibleStaff = (staffUsers || []).filter(
     (u) => u.role === 'AGENT' || u.role === 'MANAGER'
   );
-  const projectedBaseSalaries = eligibleStaff.reduce(
-    (sum, u) => sum + (Number(u.base_salary) || 0),
-    0
+  const projectedBaseSalaries = roundMoney2(
+    eligibleStaff.reduce((sum, u) => sum + (Number(u.base_salary) || 0), 0)
   );
 
-  let staffSalaries = actualSalaryPayouts;
-  if (includeProjectedBaseSalaries) {
-    let combined = 0;
-    const accountedStaffIds = new Set<string>();
-    for (const staff of eligibleStaff) {
-      accountedStaffIds.add(staff.id);
-      const paid = payoutsByStaffId[staff.id] || 0;
-      const base = Number(staff.base_salary) || 0;
-      combined += Math.max(paid, base);
-    }
-    for (const [staffId, paid] of Object.entries(payoutsByStaffId)) {
-      if (!accountedStaffIds.has(staffId)) {
-        combined += paid;
-      }
-    }
-    staffSalaries = combined;
-  }
+  const projectedDelta = includeProjectedBaseSalaries
+    ? Math.max(0, projectedBaseSalaries - actualSalaryPayouts)
+    : 0;
+  const staffSalaries = actualSalaryPayouts;
+  const totalCommissions = roundMoney2(canonical.totalCommissions + projectedDelta);
+  categoryTotals.AGENT_COMMISSION = totalCommissions;
 
-  categoryTotals.SALARY_PAYOUT = staffSalaries;
-
-  const totalOutgoing =
-    upstreamCost + staffSalaries + agentCommissionsCost + infraMaintenanceCost;
-  const netProfit = totalCollections - totalOutgoing;
+  const totalCollections = canonical.grossCollections;
+  const paymentTxCount = canonical.collectionsCount;
+  const totalOperationalExpenses = canonical.totalOperationalExpenses;
+  const agentCommissionsCost = totalCommissions;
+  const totalOutgoing = roundMoney2(totalOperationalExpenses + totalCommissions);
+  const netProfit = roundMoney2(totalCollections - totalOperationalExpenses - totalCommissions);
   const marginPct =
     totalCollections > 0
       ? (netProfit / totalCollections) * 100
@@ -529,23 +411,18 @@ export function computeProfitLossSummary(params: {
       ? -100
       : 0;
 
-  const periodSeries: ProfitLossPeriodBucket[] = Object.entries(buckets)
-    .sort(([a], [b]) => a.localeCompare(b))
-    .map(([sortKey, vals]) => {
-      const collections = Math.round(vals.collections * 100) / 100;
-      const expensesTotal = Math.round(vals.expenses * 100) / 100;
-      return {
-        sortKey,
-        label: formatBucketLabel(sortKey, isMonthlyGrouping),
-        collections,
-        expenses: expensesTotal,
-        netProfit: Math.round((collections - expensesTotal) * 100) / 100,
-      };
-    });
+  const periodSeries: ProfitLossPeriodBucket[] = canonical.series.map((b) => ({
+    sortKey: b.sortKey,
+    label: b.label,
+    collections: b.collections,
+    operationalExpenses: b.operationalExpenses,
+    commissions: b.commissions,
+    expenses: b.expenses,
+    netProfit: b.netProfit,
+  }));
 
   const distributionOrder = [
     'UPSTREAM_BANDWIDTH',
-    'SALARY_PAYOUT',
     'AGENT_COMMISSION',
     'FIBER_HARDWARE',
     'POWER_SOLAR_UPS',
@@ -556,7 +433,7 @@ export function computeProfitLossSummary(params: {
 
   const distribution: ExpenseDistributionItem[] = distributionOrder.map((key) => {
     const meta = getExpenseCategoryMeta(key);
-    const amount = Math.round((categoryTotals[key] || 0) * 100) / 100;
+    const amount = roundMoney2(categoryTotals[key] || 0);
     const sharePct = totalOutgoing > 0 ? Math.round((amount / totalOutgoing) * 1000) / 10 : 0;
     return {
       key,
@@ -570,14 +447,17 @@ export function computeProfitLossSummary(params: {
   return {
     totalCollections,
     paymentTxCount,
-    upstreamCost,
+    upstreamCost: roundMoney2(upstreamCost),
     actualSalaryPayouts,
     projectedBaseSalaries,
     staffSalaries,
-    infraMaintenanceCost,
+    infraMaintenanceCost: roundMoney2(infraMaintenanceCost),
+    totalOperationalExpenses,
     agentCommissionsCost,
+    totalCommissions,
     totalOutgoing,
     netProfit,
+    pendingDues: canonical.pendingDues,
     marginPct,
     hardwareRevenue: Math.round(hardwareRevenue * 100) / 100,
     hardwareCogs: Math.round(hardwareCogs * 100) / 100,
@@ -588,7 +468,8 @@ export function computeProfitLossSummary(params: {
     combinedGrossRevenue: Math.round(combinedGrossRevenue * 100) / 100,
     combinedNetProfit: Math.round(combinedNetProfit * 100) / 100,
     combinedMarginPct,
-    filteredExpenses,
+    filteredExpenses: canonical.filteredOperationalExpenses,
+    filteredCommissions: canonical.filteredCommissions,
     filteredSalaries,
     filteredHardwareSales,
     periodSeries,

@@ -13,6 +13,13 @@ import {
   buildLiveMikrotikPlanOptions,
   resolvePreselectedInvoiceProfile,
 } from '../lib/mikrotikProfileSync';
+import {
+  getInvoicePaymentDateKey,
+  getTodayPktDateKey,
+  isValidYmdDate,
+  pktYmdToIsoTimestamp,
+} from '../lib/dateFilter';
+import { updatePaymentReceivedDateViaApi } from '../lib/invoicePaymentClient';
 
 interface EditInvoiceModalProps {
   invoice: Invoice | null;
@@ -44,6 +51,7 @@ export const EditInvoiceModal: React.FC<EditInvoiceModalProps> = ({
   const [totalAmount, setTotalAmount] = useState<number>(0);
   const [status, setStatus] = useState<InvoiceStatus>('unpaid');
   const [dueDate, setDueDate] = useState('');
+  const [paymentDate, setPaymentDate] = useState('');
   const [receiptNumber, setReceiptNumber] = useState('');
 
   // Live MikroTik RouterOS state
@@ -71,6 +79,9 @@ export const EditInvoiceModal: React.FC<EditInvoiceModalProps> = ({
     setTotalAmount(invoice.totalAmount);
     setStatus(invoice.status);
     setDueDate(invoice.dueDate);
+    setPaymentDate(
+      getInvoicePaymentDateKey({ paid_at: invoice.paidAt }) || getTodayPktDateKey()
+    );
     setReceiptNumber(invoice.receiptNumber || '');
 
     const custMatch = customers.find(
@@ -184,8 +195,11 @@ export const EditInvoiceModal: React.FC<EditInvoiceModalProps> = ({
     setIsSaving(true);
     try {
       const cleanProfile = (packageName || '').trim();
+      const cleanPaymentYmd = isValidYmdDate(paymentDate)
+        ? paymentDate.trim()
+        : getTodayPktDateKey();
       const paidTimestamp =
-        status === 'paid' && !invoice.paidAt ? new Date().toISOString() : invoice.paidAt;
+        status === 'paid' ? pktYmdToIsoTimestamp(cleanPaymentYmd) : invoice.paidAt;
 
       updateInvoice(invoice.id, {
         invoiceNumber,
@@ -213,12 +227,20 @@ export const EditInvoiceModal: React.FC<EditInvoiceModalProps> = ({
           ...(cleanProfile ? { package_profile: cleanProfile, package_name: cleanProfile } : {}),
           ...(status === 'paid'
             ? {
-                paid_at: paidTimestamp || new Date().toISOString(),
+                payment_date: cleanPaymentYmd,
+                paid_at: paidTimestamp,
                 paid_amount: totalAmount,
               }
             : {}),
         }
       ).catch(() => {});
+
+      if (status === 'paid') {
+        await updatePaymentReceivedDateViaApi({
+          invoiceId: invoice.id,
+          paymentDateYmd: cleanPaymentYmd,
+        }).catch(() => {});
+      }
 
       const targetUser = (resolvedUsername || customerName || '').trim();
       if (cleanProfile && targetUser) {
@@ -436,6 +458,34 @@ export const EditInvoiceModal: React.FC<EditInvoiceModalProps> = ({
               />
             </div>
 
+            {status === 'paid' ? (
+              <div>
+                <label className="block text-emerald-300 mb-1 font-medium">
+                  Payment Received Date
+                </label>
+                <input
+                  type="date"
+                  required
+                  value={paymentDate}
+                  onChange={(e) => setPaymentDate(e.target.value)}
+                  className="w-full bg-slate-950 border border-emerald-700/70 text-emerald-200 p-2 rounded focus:outline-none focus:border-emerald-500 font-mono"
+                />
+              </div>
+            ) : (
+              <div>
+                <label className="block text-slate-400 mb-1">Receipt Reference (Optional)</label>
+                <input
+                  type="text"
+                  placeholder="e.g. RCPT-2026-904"
+                  value={receiptNumber}
+                  onChange={(e) => setReceiptNumber(e.target.value)}
+                  className="w-full bg-slate-950 border border-slate-700 text-slate-100 p-2 rounded focus:outline-none focus:border-cyan-500 font-mono"
+                />
+              </div>
+            )}
+          </div>
+
+          {status === 'paid' && (
             <div>
               <label className="block text-slate-400 mb-1">Receipt Reference (Optional)</label>
               <input
@@ -446,7 +496,7 @@ export const EditInvoiceModal: React.FC<EditInvoiceModalProps> = ({
                 className="w-full bg-slate-950 border border-slate-700 text-slate-100 p-2 rounded focus:outline-none focus:border-cyan-500 font-mono"
               />
             </div>
-          </div>
+          )}
 
           <div className="flex items-center justify-end gap-2 pt-2">
             <button

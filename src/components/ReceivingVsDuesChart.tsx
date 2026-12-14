@@ -150,7 +150,7 @@ export const ReceivingVsDuesChart: React.FC<ReceivingVsDuesChartProps> = ({
     if (!propFilter && !autoFetch) return rawInvoices;
     // When parent passes already-filtered invoices alongside propFilter, re-check cleanly (idempotent)
     return (rawInvoices || []).filter((inv) =>
-      matchesDateFilter([inv.created_at, inv.due_date, inv.paid_at], activeFilter)
+      matchesDateFilter([inv.payment_date, inv.paid_at, inv.created_at, inv.due_date], activeFilter)
     );
   }, [rawInvoices, activeFilter, propFilter, autoFetch]);
 
@@ -178,21 +178,32 @@ export const ReceivingVsDuesChart: React.FC<ReceivingVsDuesChartProps> = ({
       return isMonthlyGrouping ? toLocalYearMonthKey(parsed) : toLocalDateKey(parsed);
     };
 
-    // Track payments by invoice_id from payment_transactions to avoid double-counting against invoices.paid_amount
+    // Track payments by invoice_id from ALL payment_transactions to avoid double-counting against invoices.paid_amount
     const recordedPaidByInvoiceId: Record<string, number> = {};
+    for (const tx of rawPayments || []) {
+      const amt = Number(tx.amount_paid) || 0;
+      if (amt > 0 && tx.invoice_id) {
+        recordedPaidByInvoiceId[tx.invoice_id] =
+          (recordedPaidByInvoiceId[tx.invoice_id] || 0) + amt;
+      }
+    }
+
     const filteredInvoiceIds = new Set(filteredInvoices.map((i) => i.id));
+    const invoiceMap = new Map<string, SupabaseInvoice>();
+    for (const inv of rawInvoices || []) {
+      if (inv?.id) invoiceMap.set(inv.id, inv);
+    }
 
     for (const tx of filteredPayments) {
       const amt = Number(tx.amount_paid) || 0;
       if (amt <= 0) continue;
-      const key = getBucketKey(tx.payment_date || tx.created_at);
+      const linkedInv = tx.invoice_id ? invoiceMap.get(tx.invoice_id) : undefined;
+      const key = getBucketKey(
+        tx.payment_date || linkedInv?.payment_date || linkedInv?.paid_at || tx.created_at
+      );
       if (!key) continue;
 
       ensureBucket(key).received += amt;
-      if (tx.invoice_id) {
-        recordedPaidByInvoiceId[tx.invoice_id] =
-          (recordedPaidByInvoiceId[tx.invoice_id] || 0) + amt;
-      }
     }
 
     for (const inv of filteredInvoices) {
@@ -202,21 +213,30 @@ export const ReceivingVsDuesChart: React.FC<ReceivingVsDuesChartProps> = ({
         Number(inv.paid_amount) || (statusUpper === 'PAID' ? totalAmt : 0);
       const pendingDue = Math.max(0, totalAmt - paidAmt);
 
-      const invKey = getBucketKey(inv.created_at || inv.due_date);
-      if (invKey) {
-        const b = ensureBucket(invKey);
-        b.dues += pendingDue;
-        b.invoiceCount += 1;
+      if (pendingDue > 0 && matchesDateFilter(inv.due_date || inv.created_at, activeFilter)) {
+        const invKey = getBucketKey(inv.due_date || inv.created_at);
+        if (invKey) {
+          const b = ensureBucket(invKey);
+          b.dues += pendingDue;
+          b.invoiceCount += 1;
+        }
+      } else {
+        const countKey = getBucketKey(inv.created_at || inv.due_date || inv.payment_date || inv.paid_at);
+        if (countKey) {
+          ensureBucket(countKey).invoiceCount += 1;
+        }
       }
 
-      // Credit any invoice paid_amount not already represented in payment_transactions
+      // Credit any invoice paid_amount not already represented in payment_transactions strictly by receipt date
       const alreadyCredited = recordedPaidByInvoiceId[inv.id] || 0;
       const residualPaid = Math.max(0, paidAmt - alreadyCredited);
       if (residualPaid > 0) {
-        const paidKey =
-          getBucketKey(inv.paid_at || inv.created_at || inv.due_date) || invKey;
-        if (paidKey) {
-          ensureBucket(paidKey).received += residualPaid;
+        const receiptRawDate = inv.payment_date || inv.paid_at || inv.created_at || inv.due_date;
+        if (matchesDateFilter(receiptRawDate, activeFilter)) {
+          const paidKey = getBucketKey(receiptRawDate);
+          if (paidKey) {
+            ensureBucket(paidKey).received += residualPaid;
+          }
         }
       }
     }

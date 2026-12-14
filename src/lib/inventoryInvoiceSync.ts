@@ -562,6 +562,7 @@ export async function updateInvoiceApi(
     package_profile?: string | null;
     package_name?: string | null;
     paid_amount?: number;
+    payment_date?: string | null;
     paid_at?: string | null;
   }
 ): Promise<ApiMutationResponse> {
@@ -586,6 +587,17 @@ export async function updateInvoiceApi(
     throw new Error('Invalid invoice status.');
   }
 
+  // Prefer Express backend endpoint so invoices + linked payment_transactions update atomically in PostgreSQL
+  const apiRes = await tryBackendJsonFallback(
+    `/api/invoices/${encodeURIComponent(invoiceId)}`,
+    'PATCH',
+    { ...payload, update_linked_payments: true },
+    `/api/invoices/${encodeURIComponent(invoiceId)}/update`
+  );
+  if (apiRes.ok && apiRes.json) {
+    return apiRes.json;
+  }
+
   const { data: existing, error: fetchErr } = await supabase
     .from('invoices')
     .select('*')
@@ -593,13 +605,6 @@ export async function updateInvoiceApi(
     .maybeSingle();
 
   if (fetchErr) {
-    const fb = await tryBackendJsonFallback(
-      `/api/invoices/${encodeURIComponent(invoiceId)}`,
-      'PATCH',
-      payload,
-      `/api/invoices/${encodeURIComponent(invoiceId)}/update`
-    );
-    if (fb.ok && fb.json) return fb.json;
     throw new Error(fetchErr.message || 'Failed to fetch invoice from Supabase.');
   }
 
@@ -654,21 +659,33 @@ export async function updateInvoiceApi(
     updatePayload.package_name = pkg;
   }
 
+  let explicitPayIso: string | null = null;
+  if (payload.payment_date && /^\d{4}-\d{2}-\d{2}$/.test(String(payload.payment_date).trim().slice(0, 10))) {
+    const ymd = String(payload.payment_date).trim().slice(0, 10);
+    const parsedNoon = new Date(`${ymd}T12:00:00+05:00`);
+    explicitPayIso = !Number.isNaN(parsedNoon.getTime()) ? parsedNoon.toISOString() : new Date().toISOString();
+    updatePayload.payment_date = ymd;
+  } else if (payload.paid_at) {
+    explicitPayIso = payload.paid_at;
+  }
+
   if (rawStatus === 'PAID') {
     updatePayload.paid_amount =
       payload.paid_amount !== undefined && Number.isFinite(Number(payload.paid_amount))
         ? Math.max(amount, Number(payload.paid_amount))
         : amount;
-    updatePayload.paid_at = existing.paid_at || payload.paid_at || new Date().toISOString();
+    updatePayload.paid_at = explicitPayIso || existing.paid_at || new Date().toISOString();
   } else if (rawStatus === 'DUE' || rawStatus === 'OVERDUE') {
     if (payload.paid_amount !== undefined && Number.isFinite(Number(payload.paid_amount))) {
       updatePayload.paid_amount = Math.max(0, Math.min(amount, Number(payload.paid_amount)));
     } else if (String(existing.status || '').toUpperCase() === 'PAID') {
       updatePayload.paid_amount = 0;
       updatePayload.paid_at = null;
+      updatePayload.payment_date = null;
     }
-    if (payload.paid_at === null) {
+    if (payload.paid_at === null || payload.payment_date === null) {
       updatePayload.paid_at = null;
+      updatePayload.payment_date = null;
     }
   } else if (rawStatus === 'PARTIAL') {
     const existingPaid = Number(existing.paid_amount) || 0;
@@ -677,6 +694,9 @@ export async function updateInvoiceApi(
         ? Number(payload.paid_amount)
         : existingPaid;
     updatePayload.paid_amount = Math.max(0, Math.min(amount, requestedPaid));
+    if (explicitPayIso) {
+      updatePayload.paid_at = explicitPayIso;
+    }
   }
 
   const { data: updatedRow, error: updateErr, appliedPayload } = await adaptiveSupabaseUpdate(
@@ -684,6 +704,7 @@ export async function updateInvoiceApi(
     invoiceId,
     updatePayload,
     new Set([
+      'payment_date',
       'notes',
       'package_profile',
       'package_name',
@@ -694,14 +715,18 @@ export async function updateInvoiceApi(
   );
 
   if (updateErr) {
-    const fb = await tryBackendJsonFallback(
-      `/api/invoices/${encodeURIComponent(invoiceId)}`,
-      'PATCH',
-      payload,
-      `/api/invoices/${encodeURIComponent(invoiceId)}/update`
-    );
-    if (fb.ok && fb.json) return fb.json;
     throw new Error(updateErr.message || 'Failed to update invoice.');
+  }
+
+  if (explicitPayIso && (rawStatus === 'PAID' || rawStatus === 'PARTIAL')) {
+    try {
+      await supabase
+        .from('payment_transactions')
+        .update({ payment_date: explicitPayIso })
+        .eq('invoice_id', invoiceId);
+    } catch {
+      // Non-fatal
+    }
   }
 
   return {

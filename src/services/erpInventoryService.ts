@@ -8,7 +8,7 @@ import {
   SupabaseVendor,
   SupabaseVendorTransaction,
 } from './supabaseClient';
-import { getTodayDateInputValue } from '../lib/dateFilter';
+import { getTodayPktDateKey } from '../lib/dateFilter';
 import { encodeExpenseNotes } from '../lib/profitLoss';
 
 export const INVENTORY_CATEGORIES: Array<{
@@ -122,15 +122,9 @@ export async function createAgentCommission(input: {
   return { ...data, commission_amount: Number(data.commission_amount) || 0 };
 }
 
-function buildCommissionExpenseTitle(agentName: string, subscriberUsername: string, clientName: string): string {
-  const cleanHandle = subscriberUsername.trim().replace(/^@+/, '');
-  const refLabel = cleanHandle ? `@${cleanHandle}` : clientName.trim() || 'New Subscriber';
-  return `New Connection Commission - Agent ${agentName.trim()} for Client ${refLabel}`;
-}
-
 export async function markCommissionPaidAndPostToLedger(
   commission: SupabaseAgentCommission,
-  recordedBy: string = 'Admin'
+  _recordedBy: string = 'Admin'
 ): Promise<SupabaseAgentCommission> {
   const amount = roundMoney(commission.commission_amount);
   if (amount <= 0) {
@@ -138,55 +132,61 @@ export async function markCommissionPaidAndPostToLedger(
   }
 
   const paidAtIso = new Date().toISOString();
-  const expenseDate = getTodayDateInputValue();
-  const expenseTitle = buildCommissionExpenseTitle(
-    commission.agent_name,
-    commission.subscriber_username,
-    commission.client_name
-  );
+  const payoutDate = getTodayPktDateKey();
+  const commMarker = `[comm_id:${commission.id}]`;
+  const payoutNotes = `${commMarker} Commission for @${
+    commission.subscriber_username || commission.client_name || 'client'
+  } (${commission.package_name || 'Fiber'})${commission.notes ? ` — ${commission.notes}` : ''}`;
 
-  let ledgerEntryId = commission.ledger_entry_id || null;
-
-  if (ledgerEntryId) {
-    // Sync existing ledger entry if already linked
-    const { error: updExpErr } = await supabase
+  // Clean up any legacy operational isp_expenses duplicate if previously linked
+  if (commission.ledger_entry_id) {
+    await supabase
       .from('isp_expenses')
+      .delete()
+      .eq('id', commission.ledger_entry_id)
+      .eq('expense_category', 'AGENT_COMMISSION');
+  }
+
+  // Check if payout row already exists for this commission in isp_commission_payouts
+  const { data: existingPayouts } = await supabase
+    .from('isp_commission_payouts')
+    .select('id, notes')
+    .ilike('notes', `%${commMarker}%`)
+    .limit(1);
+
+  let payoutId: string | null = existingPayouts?.[0]?.id || null;
+
+  if (payoutId) {
+    const { error: updPayoutErr } = await supabase
+      .from('isp_commission_payouts')
       .update({
-        expense_category: 'AGENT_COMMISSION',
-        title: expenseTitle,
+        agent_name: commission.agent_name.trim(),
         amount,
-        payment_method: 'CASH',
-        expense_date: expenseDate,
-        notes: encodeExpenseNotes(
-          commission.agent_name,
-          commission.notes || `New connection commission (${commission.package_name || 'Fiber'})`
-        ),
-        recorded_by: recordedBy,
+        status: 'PAID',
+        payout_date: payoutDate,
+        notes: payoutNotes,
       })
-      .eq('id', ledgerEntryId);
-    if (updExpErr) throw updExpErr;
+      .eq('id', payoutId);
+    if (updPayoutErr) throw updPayoutErr;
   } else {
-    const { data: expenseData, error: expError } = await supabase
-      .from('isp_expenses')
+    const { data: payoutRow, error: insPayoutErr } = await supabase
+      .from('isp_commission_payouts')
       .insert([
         {
-          expense_category: 'AGENT_COMMISSION',
-          title: expenseTitle,
+          agent_name: commission.agent_name.trim(),
+          agent_username: null,
           amount,
-          payment_method: 'CASH',
-          expense_date: expenseDate,
-          notes: encodeExpenseNotes(
-            commission.agent_name,
-            commission.notes || `New connection commission (${commission.package_name || 'Fiber'})`
-          ),
-          recorded_by: recordedBy,
+          status: 'PAID',
+          payout_date: payoutDate,
+          notes: payoutNotes,
+          created_at: paidAtIso,
         },
       ])
       .select('id')
       .single();
 
-    if (expError) throw expError;
-    ledgerEntryId = expenseData?.id || null;
+    if (insPayoutErr) throw insPayoutErr;
+    payoutId = payoutRow?.id || null;
   }
 
   const { data: updated, error: updErr } = await supabase
@@ -194,7 +194,7 @@ export async function markCommissionPaidAndPostToLedger(
     .update({
       status: 'PAID',
       paid_at: paidAtIso,
-      ledger_entry_id: ledgerEntryId,
+      ledger_entry_id: payoutId,
     })
     .eq('id', commission.id)
     .select('*')
@@ -221,6 +221,7 @@ export async function updateAgentCommission(
   const nextClient = updates.client_name.trim() || nextUsername;
   const nextPkg = updates.package_name.trim();
   const nextNotes = (updates.notes || '').trim();
+  const commMarker = `[comm_id:${existing.id}]`;
 
   // Case A: Transitioning UNPAID -> PAID
   if (existing.status !== 'PAID' && updates.status === 'PAID') {
@@ -243,31 +244,47 @@ export async function updateAgentCommission(
     );
   }
 
-  // Case B: Reverting PAID -> UNPAID (remove linked expense entry so ledger stays accurate)
+  // Case B: Reverting PAID -> UNPAID (remove linked payout & any legacy expense entry so ledger stays accurate)
   let ledgerEntryId = existing.ledger_entry_id || null;
   let paidAt = existing.paid_at || null;
   if (existing.status === 'PAID' && updates.status === 'UNPAID') {
     if (ledgerEntryId) {
-      await supabase.from('isp_expenses').delete().eq('id', ledgerEntryId);
+      await supabase.from('isp_commission_payouts').delete().eq('id', ledgerEntryId);
+      await supabase
+        .from('isp_expenses')
+        .delete()
+        .eq('id', ledgerEntryId)
+        .eq('expense_category', 'AGENT_COMMISSION');
     }
+    await supabase.from('isp_commission_payouts').delete().ilike('notes', `%${commMarker}%`);
     ledgerEntryId = null;
     paidAt = null;
   }
 
-  // Case C: Still PAID -> update linked expense entry in isp_expenses
-  if (existing.status === 'PAID' && updates.status === 'PAID' && ledgerEntryId) {
-    const expenseTitle = buildCommissionExpenseTitle(existing.agent_name, nextUsername, nextClient);
+  // Case C: Still PAID -> update linked payout in isp_commission_payouts
+  if (existing.status === 'PAID' && updates.status === 'PAID') {
+    const payoutNotes = `${commMarker} Commission for @${
+      nextUsername || nextClient || 'client'
+    } (${nextPkg || 'Fiber'})${nextNotes ? ` — ${nextNotes}` : ''}`;
+
+    if (ledgerEntryId) {
+      await supabase
+        .from('isp_commission_payouts')
+        .update({
+          agent_name: existing.agent_name,
+          amount: nextAmount,
+          notes: payoutNotes,
+        })
+        .eq('id', ledgerEntryId);
+    }
     await supabase
-      .from('isp_expenses')
+      .from('isp_commission_payouts')
       .update({
-        title: expenseTitle,
+        agent_name: existing.agent_name,
         amount: nextAmount,
-        notes: encodeExpenseNotes(
-          existing.agent_name,
-          nextNotes || `New connection commission (${nextPkg || 'Fiber'})`
-        ),
+        notes: payoutNotes,
       })
-      .eq('id', ledgerEntryId);
+      .ilike('notes', `%${commMarker}%`);
   }
 
   const { data, error } = await supabase
@@ -291,9 +308,16 @@ export async function updateAgentCommission(
 }
 
 export async function deleteAgentCommission(commission: SupabaseAgentCommission): Promise<void> {
+  const commMarker = `[comm_id:${commission.id}]`;
   if (commission.ledger_entry_id) {
-    await supabase.from('isp_expenses').delete().eq('id', commission.ledger_entry_id);
+    await supabase.from('isp_commission_payouts').delete().eq('id', commission.ledger_entry_id);
+    await supabase
+      .from('isp_expenses')
+      .delete()
+      .eq('id', commission.ledger_entry_id)
+      .eq('expense_category', 'AGENT_COMMISSION');
   }
+  await supabase.from('isp_commission_payouts').delete().ilike('notes', `%${commMarker}%`);
   const { error } = await supabase.from('agent_commissions').delete().eq('id', commission.id);
   if (error) throw error;
 }
@@ -603,7 +627,7 @@ export async function recordVendorPayment(input: {
   if (updErr) throw updErr;
 
   if (input.postToExpenseLedger) {
-    const expDateStr = txDate.slice(0, 10) || getTodayDateInputValue();
+    const expDateStr = txDate.slice(0, 10) || getTodayPktDateKey();
     await supabase.from('isp_expenses').insert([
       {
         expense_category: 'FIBER_HARDWARE',

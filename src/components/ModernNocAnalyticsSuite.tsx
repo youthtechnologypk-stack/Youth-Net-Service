@@ -23,15 +23,14 @@ import {
 } from 'lucide-react';
 import {
   supabase,
+  SupabaseAgentCashTransaction,
   SupabaseInvoice,
+  SupabaseIspCommissionPayout,
   SupabaseIspExpense,
   SupabasePaymentTransaction,
   SupabasePortalUser,
 } from '../services/supabaseClient';
-import {
-  fetchDailyExpenses,
-  SupabaseDailyExpense,
-} from '../services/dailyCashReportService';
+import { computeUnifiedFinancialSummary } from '../lib/ledgerCanonical';
 import { useISP } from '../context/ISPContext';
 import { useCurrency } from '../context/CurrencyContext';
 import { useTheme } from '../context/ThemeContext';
@@ -43,10 +42,9 @@ import {
   resolveResellerScope,
 } from '../lib/resellerEngine';
 import {
-  parseFlexibleDate,
-  toLocalDateKey,
-  toLocalYearMonthKey,
+  DateFilterState,
   getCurrentMonthInputValue,
+  getTodayDateInputValue,
 } from '../lib/dateFilter';
 
 export interface ModernNocAnalyticsSuiteProps {
@@ -72,8 +70,9 @@ export const ModernNocAnalyticsSuite: React.FC<ModernNocAnalyticsSuiteProps> = (
   const [portalUsers, setPortalUsers] = useState<SupabasePortalUser[]>([]);
   const [invoices, setInvoices] = useState<SupabaseInvoice[]>([]);
   const [payments, setPayments] = useState<SupabasePaymentTransaction[]>([]);
-  const [dailyExpenses, setDailyExpenses] = useState<SupabaseDailyExpense[]>([]);
   const [ispExpenses, setIspExpenses] = useState<SupabaseIspExpense[]>([]);
+  const [commissionPayouts, setCommissionPayouts] = useState<SupabaseIspCommissionPayout[]>([]);
+  const [salaryTransactions, setSalaryTransactions] = useState<SupabaseAgentCashTransaction[]>([]);
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const [breakdownMode, setBreakdownMode] = useState<'area' | 'dealer'>('area');
   const [cashflowWindow, setCashflowWindow] = useState<'current_month' | 'last_6_months'>(
@@ -82,7 +81,7 @@ export const ModernNocAnalyticsSuite: React.FC<ModernNocAnalyticsSuiteProps> = (
 
   const loadAnalytics = useCallback(async () => {
     try {
-      const [uRes, iRes, pRes, dExpRes, ispExpRes] = await Promise.all([
+      const [uRes, iRes, pRes, ispExpRes, payoutRes, salRes] = await Promise.all([
         supabase.from('portal_users').select('*'),
         supabase.from('invoices').select('*').order('created_at', { ascending: false }),
         supabase
@@ -90,11 +89,17 @@ export const ModernNocAnalyticsSuite: React.FC<ModernNocAnalyticsSuiteProps> = (
           .select('*')
           .order('payment_date', { ascending: false }),
         isResellerSession
-          ? Promise.resolve({ data: [] as SupabaseDailyExpense[], tableMissing: false })
-          : fetchDailyExpenses(),
-        isResellerSession
           ? Promise.resolve({ data: [] as SupabaseIspExpense[] })
           : supabase.from('isp_expenses').select('*'),
+        isResellerSession
+          ? Promise.resolve({ data: [] as SupabaseIspCommissionPayout[] })
+          : supabase.from('isp_commission_payouts').select('*'),
+        isResellerSession
+          ? Promise.resolve({ data: [] as SupabaseAgentCashTransaction[] })
+          : supabase
+              .from('agent_cash_transactions')
+              .select('*')
+              .eq('transaction_type', 'SALARY_PAYOUT'),
       ]);
 
       const allUsers = (uRes.data || []) as SupabasePortalUser[];
@@ -120,14 +125,16 @@ export const ModernNocAnalyticsSuite: React.FC<ModernNocAnalyticsSuiteProps> = (
         setPortalUsers(scopedUsers);
         setInvoices(scopedInvs);
         setPayments(scopedPays);
-        setDailyExpenses([]);
         setIspExpenses([]);
+        setCommissionPayouts([]);
+        setSalaryTransactions([]);
       } else {
         setPortalUsers(allUsers);
         setInvoices((iRes.data || []) as SupabaseInvoice[]);
         setPayments((pRes.data || []) as SupabasePaymentTransaction[]);
-        setDailyExpenses(dExpRes.data || []);
         setIspExpenses((ispExpRes.data || []) as SupabaseIspExpense[]);
+        setCommissionPayouts((payoutRes.data || []) as SupabaseIspCommissionPayout[]);
+        setSalaryTransactions((salRes.data || []) as SupabaseAgentCashTransaction[]);
       }
     } catch {
       // Non-fatal fallback to empty state
@@ -140,77 +147,35 @@ export const ModernNocAnalyticsSuite: React.FC<ModernNocAnalyticsSuiteProps> = (
     void loadAnalytics();
   }, [loadAnalytics]);
 
-  // 1. Daily Collections vs. Expenses vs. Net Profit Series
+  // 1. Daily Collections vs. Expenses vs. Net Profit Series (PKT unified source of truth)
   const cashflowSeries = useMemo(() => {
     const currentMonth = getCurrentMonthInputValue();
-    const isMonthly = cashflowWindow === 'last_6_months';
-    const buckets = new Map<string, { collections: number; expenses: number }>();
+    const today = getTodayDateInputValue();
+    const filter: DateFilterState =
+      cashflowWindow === 'last_6_months'
+        ? { mode: 'all', day: today, month: currentMonth, startDate: `${currentMonth}-01`, endDate: today }
+        : { mode: 'month', day: today, month: currentMonth, startDate: `${currentMonth}-01`, endDate: today };
 
-    const touch = (rawDate: string | null | undefined, field: 'collections' | 'expenses', amount: number) => {
-      if (!amount || amount <= 0) return;
-      const parsed = parseFlexibleDate(rawDate);
-      if (!parsed) return;
-      const ym = toLocalYearMonthKey(parsed);
-      if (!isMonthly && ym !== currentMonth) return;
-      const key = isMonthly ? ym : toLocalDateKey(parsed);
-      const cur = buckets.get(key) || { collections: 0, expenses: 0 };
-      cur[field] += amount;
-      buckets.set(key, cur);
-    };
-
-    const creditedByInv: Record<string, number> = {};
-    for (const tx of payments) {
-      const amt = Number(tx.amount_paid) || 0;
-      if (amt <= 0) continue;
-      touch(tx.payment_date || tx.created_at, 'collections', amt);
-      if (tx.invoice_id) creditedByInv[tx.invoice_id] = (creditedByInv[tx.invoice_id] || 0) + amt;
-    }
-
-    for (const inv of invoices) {
-      const total = Number(inv.amount) || 0;
-      const statusUpper = String(inv.status || '').toUpperCase();
-      const paid = Number(inv.paid_amount) || (statusUpper === 'PAID' ? total : 0);
-      const residual = Math.max(0, paid - (creditedByInv[inv.id] || 0));
-      if (residual > 0) {
-        touch(inv.paid_at || inv.created_at || inv.due_date, 'collections', residual);
-      }
-    }
-
-    for (const dExp of dailyExpenses) {
-      touch(dExp.expense_date || dExp.created_at, 'expenses', Number(dExp.amount) || 0);
-    }
-    for (const iExp of ispExpenses) {
-      touch(iExp.expense_date || iExp.created_at, 'expenses', Number(iExp.amount) || 0);
-    }
-
-    const sortedKeys = Array.from(buckets.keys()).sort((a, b) => a.localeCompare(b));
-    const slicedKeys = isMonthly ? sortedKeys.slice(-6) : sortedKeys;
-
-    return slicedKeys.map((key) => {
-      const vals = buckets.get(key)!;
-      const collections = Math.round(vals.collections);
-      const expenses = Math.round(vals.expenses);
-      let label = key;
-      if (isMonthly) {
-        const [y, m] = key.split('-').map(Number);
-        if (y && m) {
-          label = new Date(y, m - 1, 1).toLocaleDateString('en-US', { month: 'short', year: '2-digit' });
-        }
-      } else {
-        const [y, m, d] = key.split('-').map(Number);
-        if (y && m && d) {
-          label = new Date(y, m - 1, d).toLocaleDateString('en-GB', { day: '2-digit', month: 'short' });
-        }
-      }
-      return {
-        key,
-        label,
-        collections,
-        expenses,
-        netProfit: collections - expenses,
-      };
+    const canonical = computeUnifiedFinancialSummary({
+      invoices,
+      paymentTransactions: payments,
+      expenses: ispExpenses,
+      commissionPayouts,
+      salaryTransactions,
+      filter,
     });
-  }, [payments, invoices, dailyExpenses, ispExpenses, cashflowWindow]);
+
+    const rows =
+      cashflowWindow === 'last_6_months' ? canonical.series.slice(-6) : canonical.series;
+
+    return rows.map((b) => ({
+      key: b.sortKey,
+      label: b.label,
+      collections: Math.round(b.collections),
+      expenses: Math.round(b.expenses),
+      netProfit: Math.round(b.netProfit),
+    }));
+  }, [payments, invoices, ispExpenses, commissionPayouts, salaryTransactions, cashflowWindow]);
 
   // 2. Subscriber Growth & Active vs. Expiry Pool Distribution Donut
   const subscriberDistribution = useMemo(() => {

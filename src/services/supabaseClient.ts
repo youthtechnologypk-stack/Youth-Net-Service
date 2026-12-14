@@ -34,6 +34,7 @@ export const TENANT_SCOPED_TABLES = new Set<string>([
   'olt_devices',
   'daily_expenses',
   'isp_expenses',
+  'isp_commission_payouts',
   'field_material_logs',
   'client_session_logs',
   'subscriber_session_logs',
@@ -409,6 +410,7 @@ export interface SupabaseInvoice {
   cycle_day: number;
   shifted_to_next_month?: boolean | null;
   notes?: string | null;
+  payment_date?: string | null;
   paid_at?: string | null;
   created_at?: string;
 }
@@ -421,7 +423,8 @@ ALTER TABLE public.invoices
   ADD COLUMN IF NOT EXISTS base_amount NUMERIC,
   ADD COLUMN IF NOT EXISTS discount_amount NUMERIC DEFAULT 0,
   ADD COLUMN IF NOT EXISTS net_amount NUMERIC,
-  ADD COLUMN IF NOT EXISTS auto_generated BOOLEAN DEFAULT FALSE;
+  ADD COLUMN IF NOT EXISTS auto_generated BOOLEAN DEFAULT FALSE,
+  ADD COLUMN IF NOT EXISTS payment_date DATE;
 
 NOTIFY pgrst, 'reload schema';`;
 
@@ -565,13 +568,28 @@ export type IspExpensePaymentMethod =
 
 export interface SupabaseIspExpense {
   id?: string;
+  tenant_id?: string | null;
   expense_category: IspExpenseCategory | string;
+  category?: string | null;
   title: string;
+  vendor_or_payee?: string | null;
   amount: number;
   payment_method: IspExpensePaymentMethod | string;
   expense_date: string;
   notes?: string | null;
   recorded_by?: string | null;
+  created_at?: string;
+}
+
+export interface SupabaseIspCommissionPayout {
+  id?: string;
+  tenant_id?: string | null;
+  agent_name: string;
+  agent_username?: string | null;
+  amount: number;
+  status: 'PAID' | 'UNPAID' | string;
+  payout_date: string;
+  notes?: string | null;
   created_at?: string;
 }
 

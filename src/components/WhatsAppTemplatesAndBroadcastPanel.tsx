@@ -45,6 +45,7 @@ import {
   type TeamWorkGroupConfig,
 } from '../lib/whatsappTemplates';
 import { isVisibleToCurrentUser, resolveResellerScope } from '../lib/resellerEngine';
+import { computeSubscriberPreviousArrears } from '../lib/billingArrears';
 
 interface WhatsAppTemplatesAndBroadcastPanelProps {
   currentUser: UserAccount | null;
@@ -114,7 +115,17 @@ export const WhatsAppTemplatesAndBroadcastPanel: React.FC<
   // --- Custom Broadcast Builder State ---
   const [scopedSubscribers, setScopedSubscribers] = useState<SupabasePortalUser[]>([]);
   const [openInvoicesByUser, setOpenInvoicesByUser] = useState<
-    Map<string, { totalDue: number; earliestDueDate: string | null; hasOverdue: boolean }>
+    Map<
+      string,
+      {
+        totalDue: number;
+        latestDue: number;
+        previousArrears: number;
+        earliestDueDate: string | null;
+        latestDueDate: string | null;
+        hasOverdue: boolean;
+      }
+    >
   >(new Map());
   const [loadingSubscribers, setLoadingSubscribers] = useState(false);
 
@@ -193,29 +204,58 @@ export const WhatsAppTemplatesAndBroadcastPanel: React.FC<
       setScopedSubscribers(visibleClients);
 
       const todayYmd = new Date().toISOString().slice(0, 10);
-      const invMap = new Map<
-        string,
-        { totalDue: number; earliestDueDate: string | null; hasOverdue: boolean }
-      >();
+      const rawByUser = new Map<string, SupabaseInvoice[]>();
       for (const inv of (invData || []) as SupabaseInvoice[]) {
         const st = String(inv.status || '').toUpperCase();
         const bal = Math.max(0, (Number(inv.amount) || 0) - (Number(inv.paid_amount) || 0));
         if (st === 'PAID' || bal <= 0) continue;
         const uname = String(inv.subscriber_username || '').trim().toLowerCase();
         if (!uname) continue;
-        const prev = invMap.get(uname) || {
-          totalDue: 0,
-          earliestDueDate: null,
-          hasOverdue: false,
-        };
-        prev.totalDue += bal;
-        if (inv.due_date && (!prev.earliestDueDate || inv.due_date < prev.earliestDueDate)) {
-          prev.earliestDueDate = inv.due_date;
+        const list = rawByUser.get(uname) || [];
+        list.push(inv);
+        rawByUser.set(uname, list);
+      }
+
+      const invMap = new Map<
+        string,
+        {
+          totalDue: number;
+          latestDue: number;
+          previousArrears: number;
+          earliestDueDate: string | null;
+          latestDueDate: string | null;
+          hasOverdue: boolean;
         }
-        if (st === 'OVERDUE' || (inv.due_date && inv.due_date < todayYmd)) {
-          prev.hasOverdue = true;
-        }
-        invMap.set(uname, prev);
+      >();
+      for (const [uname, list] of rawByUser.entries()) {
+        list.sort((a, b) => String(a.due_date || '').localeCompare(String(b.due_date || '')));
+        const latestInv = list[list.length - 1];
+        const latestBal = Math.max(
+          0,
+          Math.round((Number(latestInv.amount) || 0) - (Number(latestInv.paid_amount) || 0))
+        );
+        const { previousArrears } = computeSubscriberPreviousArrears({
+          subscriberUsername: uname,
+          invoices: list,
+          excludeInvoiceId: latestInv.id,
+          excludeInvoiceNo: latestInv.invoice_no,
+          targetDueDateYmd: latestInv.due_date,
+          targetCreatedAt: latestInv.created_at,
+        });
+        const totalDue = list.reduce(
+          (sum, row) => sum + Math.max(0, Math.round((Number(row.amount) || 0) - (Number(row.paid_amount) || 0))),
+          0
+        );
+        invMap.set(uname, {
+          totalDue,
+          latestDue: latestBal,
+          previousArrears,
+          earliestDueDate: list[0]?.due_date || null,
+          latestDueDate: latestInv?.due_date || null,
+          hasOverdue: list.some(
+            (row) => String(row.status || '').toUpperCase() === 'OVERDUE' || Boolean(row.due_date && row.due_date < todayYmd)
+          ),
+        });
       }
       setOpenInvoicesByUser(invMap);
     } catch {
@@ -575,8 +615,9 @@ export const WhatsAppTemplatesAndBroadcastPanel: React.FC<
           username: uname || 'subscriber',
           phone: target.phone,
           packageName: sub?.package_profile_name || sub?.package_speed || 'Fiber Broadband',
-          amountDue: invInfo?.totalDue || Number(sub?.monthly_fee) || 0,
-          dueDate: invInfo?.earliestDueDate || sub?.next_billing_date || undefined,
+          amountDue: invInfo ? invInfo.latestDue : Number(sub?.monthly_fee) || 0,
+          previousUnpaidBalance: invInfo ? invInfo.previousArrears : 0,
+          dueDate: invInfo?.latestDueDate || invInfo?.earliestDueDate || sub?.next_billing_date || undefined,
           expiryDate: sub?.expiry_date ? String(sub.expiry_date).slice(0, 10) : undefined,
           area: sub?.area || undefined,
           address: sub?.address || undefined,

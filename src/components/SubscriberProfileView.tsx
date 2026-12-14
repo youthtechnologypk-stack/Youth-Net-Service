@@ -51,6 +51,7 @@ import {
   SupabaseSubscriberSessionLog,
 } from '../services/supabaseClient';
 import { safeMikrotikFetch, provisionPppoeSecretRest } from '../services/mikrotikRestClient';
+import { computeSubscriberPreviousArrears } from '../lib/billingArrears';
 import {
   sessionSyncEngine,
   formatBytesTransfer,
@@ -118,6 +119,14 @@ import {
   getSessionLogCutoffIso,
   purgeExpiredSessionLogsClient,
 } from '../lib/sessionLogRetention';
+import {
+  formatShortPktDate,
+  getInvoicePaymentDateKey,
+  getTodayPktDateKey,
+  isValidYmdDate,
+  pktYmdToIsoTimestamp,
+} from '../lib/dateFilter';
+import { recordInvoicePaymentViaApi } from '../lib/invoicePaymentClient';
 import {
   StaffPermissions,
   maskSensitiveCnic,
@@ -228,6 +237,7 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
   const [isRecordPaymentModalOpen, setIsRecordPaymentModalOpen] = useState<boolean>(false);
   const [selectedInvoiceForPayment, setSelectedInvoiceForPayment] = useState<SupabaseInvoice | null>(null);
   const [paymentAmountInput, setPaymentAmountInput] = useState<number | string>('');
+  const [paymentDateInput, setPaymentDateInput] = useState<string>(() => getTodayPktDateKey());
   const [paymentModeInput, setPaymentModeInput] = useState<string>('Cash Handover');
   const [collectingAgentInput, setCollectingAgentInput] = useState<string>('');
 
@@ -370,6 +380,7 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
   const [editInvoiceForm, setEditInvoiceForm] = useState({
     amount: 0,
     dueDate: new Date().toISOString().slice(0, 10),
+    paymentDate: getTodayPktDateKey(),
     status: 'DUE' as 'DUE' | 'PARTIAL' | 'PAID' | 'OVERDUE',
     assignedAgentId: '',
     notes: '',
@@ -1526,6 +1537,11 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
       return;
     }
 
+    if (!isValidYmdDate(paymentDateInput)) {
+      showToast('Please select a valid Payment Received Date (YYYY-MM-DD)', 'error');
+      return;
+    }
+
     try {
       const inv = selectedInvoiceForPayment;
       const totalAmount = Number(inv.amount || 0);
@@ -1536,16 +1552,10 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
       // Strictly evaluate PAID vs PARTIAL
       const newStatus = remaining <= 0 ? 'PAID' : 'PARTIAL';
       const finalPaidAmount = remaining <= 0 ? totalAmount : newPaidTotal;
-      const nowIso = new Date().toISOString();
+      const cleanPayYmd = paymentDateInput.trim();
 
       // 1. Recharge +31 days & switch MikroTik from Expiry Pool to active package ONLY on PAID
       const anchorDay = user ? computeBillingAnchorDay(user) : (inv.cycle_day || new Date().getDate());
-      const invUpdate: Partial<SupabaseInvoice> = {
-        status: newStatus,
-        paid_amount: finalPaidAmount,
-        paid_at: newStatus === 'PAID' ? nowIso : (inv.paid_at || null),
-        cycle_day: anchorDay,
-      };
       setPaymentWalletError(null);
       let rechargedExpiryYmd: string | null = null;
       let restoredProfileName: string | null = null;
@@ -1584,11 +1594,10 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
         validitySummaryText = restoreRes.validitySummary || null;
       }
 
-      await supabase.from('invoices').update(invUpdate).eq('id', inv.id);
-
-      // 2. Increment collecting agent cash
+      // 2. Identify collecting agent
       let updatedAgentCash: number | null = null;
       let agentPhone = '';
+      let agentFullName = '';
       if (collectingAgentInput) {
         const { data: agentRec } = await supabase
           .from('portal_users')
@@ -1599,21 +1608,27 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
           const cur = Number(agentRec.cash_in_hand) || 0;
           updatedAgentCash = cur + enteredVal;
           agentPhone = String((agentRec as any).phone || '').trim();
+          agentFullName = agentRec.full_name || '';
           await supabase.from('portal_users').update({ cash_in_hand: updatedAgentCash }).eq('id', agentRec.id);
         }
       }
 
-      // 3. Insert transaction
+      // 3. Record invoice payment & transaction atomically with selectable payment_date
       const agentObj = portalAgents.find(a => a.id === collectingAgentInput);
-      await supabase.from('payment_transactions').insert([{
-        invoice_id: inv.id,
-        subscriber_username: cleanUsername,
-        collected_by_id: collectingAgentInput || null,
-        collected_by_name: agentObj?.full_name || 'NOC Billing Desk',
-        amount_paid: enteredVal,
-        payment_mode: paymentModeInput,
+      await recordInvoicePaymentViaApi({
+        invoiceId: inv.id,
+        invoiceNo: inv.invoice_no,
+        subscriberUsername: cleanUsername,
+        totalAmount,
+        previousPaidAmount: previousPaid,
+        amountPaidNow: enteredVal,
+        paymentMethod: paymentModeInput,
+        paymentDateYmd: cleanPayYmd,
+        cycleDay: anchorDay,
+        collectorId: collectingAgentInput || null,
+        collectorName: agentObj?.full_name || agentFullName || 'NOC Billing Desk',
         notes: `Recorded via Subscriber 360 Profile (${newStatus})`,
-      }]);
+      });
 
       // 4. Dual Payment Receipt Automation (Client + Recovery Agent via Baileys)
       void dispatchDualPaymentReceiptWhatsApp({
@@ -1775,6 +1790,7 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
     setEditInvoiceForm({
       amount: Number(inv.amount) || 0,
       dueDate: inv.due_date ? String(inv.due_date).slice(0, 10) : new Date().toISOString().slice(0, 10),
+      paymentDate: getInvoicePaymentDateKey(inv) || getTodayPktDateKey(),
       status: ((inv.status || 'DUE').toUpperCase() as 'DUE' | 'PARTIAL' | 'PAID' | 'OVERDUE'),
       assignedAgentId: inv.assigned_agent_id || '',
       notes: inv.notes || '',
@@ -1835,6 +1851,12 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
           ? 0
           : Math.min(amountNum, Number(invoiceToEdit.paid_amount) || 0);
 
+      const isSettledOrPartial =
+        editInvoiceForm.status === 'PAID' || editInvoiceForm.status === 'PARTIAL';
+      const cleanEditPayYmd = isValidYmdDate(editInvoiceForm.paymentDate)
+        ? editInvoiceForm.paymentDate.trim()
+        : getInvoicePaymentDateKey(invoiceToEdit) || getTodayPktDateKey();
+
       const res = await updateInvoiceApi(invoiceToEdit.id, {
         amount: amountNum,
         due_date: editInvoiceForm.dueDate,
@@ -1844,10 +1866,8 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
         assigned_agent: selectedAgent ? selectedAgent.full_name : null,
         notes: editInvoiceForm.notes.trim() || null,
         paid_amount: nextPaidAmount,
-        paid_at:
-          editInvoiceForm.status === 'PAID'
-            ? invoiceToEdit.paid_at || new Date().toISOString()
-            : null,
+        payment_date: isSettledOrPartial ? cleanEditPayYmd : null,
+        paid_at: isSettledOrPartial ? pktYmdToIsoTimestamp(cleanEditPayYmd) : null,
       });
 
       if (res.data) {
@@ -2847,7 +2867,14 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
                         return (
                           <tr key={inv.id} className="hover:bg-slate-800/40 transition">
                             <td className="py-3 px-4 font-mono font-bold text-cyan-400">{inv.invoice_no}</td>
-                            <td className="py-3 px-4 font-mono text-slate-400">{inv.due_date}</td>
+                            <td className="py-3 px-4 font-mono text-slate-400 whitespace-nowrap">
+                              <div>Due: {inv.due_date}</div>
+                              {(isPaid || isPartial) && (inv.payment_date || inv.paid_at) && (
+                                <div className="text-[11px] text-emerald-400 mt-0.5">
+                                  Paid: {formatShortPktDate(inv.payment_date || inv.paid_at)}
+                                </div>
+                              )}
+                            </td>
                             <td className="py-3 px-4 text-right font-mono font-bold text-white">
                               {formatCurrency(totalAmount)}
                             </td>
@@ -2855,7 +2882,24 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
                               {formatCurrency(alreadyPaid)}
                             </td>
                             <td className="py-3 px-4 text-right font-mono font-bold text-rose-400">
-                              {formatCurrency(balance)}
+                              <div>{formatCurrency(balance)}</div>
+                              {!isPaid && balance > 0 && (() => {
+                                const { previousArrears } = computeSubscriberPreviousArrears({
+                                  subscriberUsername: inv.subscriber_username,
+                                  invoices,
+                                  excludeInvoiceId: inv.id,
+                                  excludeInvoiceNo: inv.invoice_no,
+                                  targetDueDateYmd: inv.due_date,
+                                  targetCreatedAt: inv.created_at,
+                                });
+                                if (previousArrears <= 0) return null;
+                                return (
+                                  <div className="text-[10px] font-normal text-amber-300 mt-0.5">
+                                    Prev Due: +Rs. {previousArrears.toLocaleString()} · Total:{' '}
+                                    {formatCurrency(balance + previousArrears)}
+                                  </div>
+                                );
+                              })()}
                             </td>
                             <td className="py-3 px-4 text-center">
                               {displayStatus === 'PAID' ? (
@@ -2884,6 +2928,7 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
                                       onClick={() => {
                                         setSelectedInvoiceForPayment(inv);
                                         setPaymentAmountInput(balance);
+                                        setPaymentDateInput(getTodayPktDateKey());
                                         setIsRecordPaymentModalOpen(true);
                                       }}
                                       className="px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-slate-950 font-bold text-[11px] transition cursor-pointer"
@@ -4417,6 +4462,19 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
                   </select>
                 </div>
 
+                <div className="w-full min-w-0">
+                  <label className="block text-xs font-medium text-emerald-300 mb-1">
+                    Payment Received Date (PKT)
+                  </label>
+                  <input
+                    type="date"
+                    required
+                    value={paymentDateInput}
+                    onChange={(e) => setPaymentDateInput(e.target.value)}
+                    className="w-full min-w-0 px-3 py-2 bg-slate-900 border border-emerald-700/70 rounded-xl text-emerald-200 font-mono text-base focus:outline-none focus:border-emerald-500"
+                  />
+                </div>
+
                 {Number(selectedInvoiceForPayment.paid_amount || 0) +
                   (Number(paymentAmountInput) || 0) >=
                   Number(selectedInvoiceForPayment.amount || 0) && (
@@ -4824,6 +4882,23 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
                     </select>
                   </div>
                 </div>
+
+                {(editInvoiceForm.status === 'PAID' || editInvoiceForm.status === 'PARTIAL') && (
+                  <div>
+                    <label className="block font-medium text-emerald-300 mb-1">
+                      Payment Received Date (PKT)
+                    </label>
+                    <input
+                      type="date"
+                      required
+                      value={editInvoiceForm.paymentDate}
+                      onChange={(e) =>
+                        setEditInvoiceForm({ ...editInvoiceForm, paymentDate: e.target.value })
+                      }
+                      className="w-full px-3 py-2 bg-slate-900 border border-emerald-700/70 rounded-lg text-emerald-200 font-mono focus:outline-none focus:border-emerald-500"
+                    />
+                  </div>
+                )}
 
                 <div>
                   <label className="block font-medium text-slate-300 mb-1">Notes</label>

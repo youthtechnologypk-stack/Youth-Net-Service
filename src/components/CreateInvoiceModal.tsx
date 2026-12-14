@@ -31,6 +31,7 @@ import {
   syncSubscriberPackageAndRestoreIfPaid,
 } from '../lib/billingAndNetwork';
 import { computeBillingAnchorDay } from '../lib/anniversaryBilling';
+import { normalizePaymentTransactionMode } from '../lib/ledgerCanonical';
 import {
   buildLiveMikrotikPlanOptions,
   resolvePreselectedInvoiceProfile,
@@ -52,6 +53,15 @@ import {
   isVisibleToCurrentUser,
   resolveResellerScope,
 } from '../lib/resellerEngine';
+import {
+  getTodayPktDateKey,
+  isValidYmdDate,
+  pktYmdToIsoTimestamp,
+} from '../lib/dateFilter';
+import {
+  computeSubscriberPreviousArrears,
+  type ArrearsInvoiceLike,
+} from '../lib/billingArrears';
 
 export interface PPPoESecretOption {
   name: string;
@@ -131,6 +141,9 @@ export const CreateInvoiceModal: React.FC<CreateInvoiceModalProps> = ({
   const [discountAmount, setDiscountAmount] = useState<number | string>(0);
   const [anchorDay, setAnchorDay] = useState<number>(() => new Date().getDate());
   const [dueDate, setDueDate] = useState<string>(() => addDaysYmd(new Date(), 3));
+  const [initialStatus, setInitialStatus] = useState<'DUE' | 'PAID'>('DUE');
+  const [paymentReceivedDate, setPaymentReceivedDate] = useState<string>(() => getTodayPktDateKey());
+  const [paymentMethod, setPaymentMethod] = useState<string>('Cash');
   const [selectedAgentId, setSelectedAgentId] = useState<string>('');
 
   const billingSummary = useMemo(
@@ -145,12 +158,23 @@ export const CreateInvoiceModal: React.FC<CreateInvoiceModalProps> = ({
   >([]);
   const [liveMikrotikSecrets, setLiveMikrotikSecrets] = useState<Array<Record<string, any>>>([]);
   const [portalClients, setPortalClients] = useState<Array<Record<string, any>>>([]);
+  const [openUnpaidInvoices, setOpenUnpaidInvoices] = useState<ArrearsInvoiceLike[]>([]);
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [isDropdownOpen, setIsDropdownOpen] = useState<boolean>(false);
   const [isLoadingSecrets, setIsLoadingSecrets] = useState<boolean>(false);
 
   // Agents list from Supabase portal_users
   const [portalAgents, setPortalAgents] = useState<SupabasePortalUser[]>([]);
+
+  const priorArrearsInfo = useMemo(() => {
+    const activeUser = (selectedSubscriberUsername || searchQuery || lockedSubscriber || '').trim();
+    if (!activeUser) return { previousArrears: 0, priorInvoiceCount: 0, priorInvoices: [] };
+    return computeSubscriberPreviousArrears({
+      subscriberUsername: activeUser,
+      invoices: openUnpaidInvoices,
+      targetDueDateYmd: dueDate,
+    });
+  }, [selectedSubscriberUsername, searchQuery, lockedSubscriber, openUnpaidInvoices, dueDate]);
 
   // Submitting, Feedback & Notifications
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
@@ -171,14 +195,21 @@ export const CreateInvoiceModal: React.FC<CreateInvoiceModalProps> = ({
 
       const loggedInUser = getStoredUser();
 
-      // 1.0 Fetch portal_users FIRST so we can enforce strict multi-tier reseller isolation
+      // 1.0 Fetch portal_users + open unpaid invoices for arrears preview
       let allPortalRows: SupabasePortalUser[] = [];
       try {
-        const { data: allUsersData } = await supabase
-          .from('portal_users')
-          .select('*');
+        const [{ data: allUsersData }, { data: unpaidInvData }] = await Promise.all([
+          supabase.from('portal_users').select('*'),
+          supabase
+            .from('invoices')
+            .select('id, invoice_no, subscriber_username, amount, net_amount, paid_amount, status, due_date, created_at')
+            .neq('status', 'PAID'),
+        ]);
         if (Array.isArray(allUsersData)) {
           allPortalRows = allUsersData as SupabasePortalUser[];
+        }
+        if (Array.isArray(unpaidInvData)) {
+          setOpenUnpaidInvoices(unpaidInvData as ArrearsInvoiceLike[]);
         }
       } catch (err) {
         console.warn('Could not query portal_users for clients:', err);
@@ -440,6 +471,9 @@ export const CreateInvoiceModal: React.FC<CreateInvoiceModalProps> = ({
       setErrorMessage(null);
       setIsSubmitting(false);
       setDueDate(addDaysYmd(new Date(), 3));
+      setInitialStatus('DUE');
+      setPaymentReceivedDate(getTodayPktDateKey());
+      setPaymentMethod('Cash');
 
       if (lockedSubscriber) {
         setSelectedSubscriberUsername(lockedSubscriber);
@@ -558,6 +592,11 @@ export const CreateInvoiceModal: React.FC<CreateInvoiceModalProps> = ({
       return;
     }
 
+    if (initialStatus === 'PAID' && !isValidYmdDate(paymentReceivedDate)) {
+      setErrorMessage('Please select a valid Payment Received Date (YYYY-MM-DD).');
+      return;
+    }
+
     setIsSubmitting(true);
 
     try {
@@ -581,6 +620,12 @@ export const CreateInvoiceModal: React.FC<CreateInvoiceModalProps> = ({
             created_by_id: loggedInUser?.id || null,
           };
 
+      const isInitiallyPaid = initialStatus === 'PAID';
+      const cleanPayYmd = isValidYmdDate(paymentReceivedDate)
+        ? paymentReceivedDate.trim()
+        : getTodayPktDateKey();
+      const paidIso = pktYmdToIsoTimestamp(cleanPayYmd);
+
       // 3. Exact database schema payload - net payable + base/discount breakdown
       const invoicePayload: Record<string, any> = {
         invoice_no: generatedInvoiceNo,
@@ -592,14 +637,20 @@ export const CreateInvoiceModal: React.FC<CreateInvoiceModalProps> = ({
         discount_amount: numDiscountAmount,
         net_amount: numNetAmount,
         auto_generated: false,
-        paid_amount: 0,
-        status: 'DUE',
+        paid_amount: isInitiallyPaid ? numNetAmount : 0,
+        status: isInitiallyPaid ? 'PAID' : 'DUE',
         due_date: dueDate, // YYYY-MM-DD
         cycle_day: anchorDay,
+        ...(isInitiallyPaid ? { payment_date: cleanPayYmd, paid_at: paidIso } : {}),
         ...(ownershipStamp.dealer_id ? { dealer_id: ownershipStamp.dealer_id } : {}),
         ...(ownershipStamp.sub_dealer_id ? { sub_dealer_id: ownershipStamp.sub_dealer_id } : {}),
         ...(ownershipStamp.created_by_id ? { created_by_id: ownershipStamp.created_by_id } : {}),
         ...(cleanProfile ? { package_profile: cleanProfile, package_name: cleanProfile } : {}),
+        ...(priorArrearsInfo.previousArrears > 0 && !isInitiallyPaid
+          ? {
+              notes: `Previous unpaid balance: Rs. ${priorArrearsInfo.previousArrears.toLocaleString()}. Total combined payable: Rs. ${(numNetAmount + priorArrearsInfo.previousArrears).toLocaleString()}.`,
+            }
+          : {}),
       };
 
       // 4. Supabase Insert (safely strips optional columns if migration isn't applied yet)
@@ -610,12 +661,29 @@ export const CreateInvoiceModal: React.FC<CreateInvoiceModalProps> = ({
         throw new Error(error?.message || 'PostgreSQL invoice insert constraint failed');
       }
 
-      // 5. Generating a DUE invoice must NOT extend validity or activate MikroTik internet.
+      if (isInitiallyPaid) {
+        try {
+          await supabase.from('payment_transactions').insert([
+            {
+              invoice_id: data.id,
+              subscriber_username: subUsername,
+              collected_by_id: selectedAgentId || null,
+              collected_by_name: selectedAgent ? selectedAgent.full_name : 'Direct NOC Office',
+              amount_paid: numNetAmount,
+              payment_mode: normalizePaymentTransactionMode(paymentMethod),
+              payment_date: paidIso,
+              notes: `Invoice #${generatedInvoiceNo} generated as PAID (${paymentMethod})`,
+            },
+          ]);
+        } catch {}
+      }
+
+      // 5. Sync package profile (and restore MikroTik secret immediately if generated as PAID)
       if (cleanProfile) {
         syncSubscriberPackageAndRestoreIfPaid({
           username: subUsername,
           selectedProfile: cleanProfile,
-          isPaid: false,
+          isPaid: isInitiallyPaid,
           invoiceNo: generatedInvoiceNo,
           triggeredBy: 'ADMIN',
           activeRouter,
@@ -665,8 +733,9 @@ export const CreateInvoiceModal: React.FC<CreateInvoiceModalProps> = ({
           baseAmount: numBaseAmount,
           discountAmount: numDiscountAmount,
           taxAmount: 0,
-          status: 'unpaid',
+          status: isInitiallyPaid ? 'paid' : 'unpaid',
           dueDate: dueDate,
+          ...(isInitiallyPaid ? { paidAt: paidIso } : {}),
           issuedAt: new Date().toISOString(),
         });
         localStorage.setItem('youthnet_invoices', JSON.stringify(list));
@@ -674,7 +743,7 @@ export const CreateInvoiceModal: React.FC<CreateInvoiceModalProps> = ({
 
       // Zero-click background WhatsApp Monthly Bill notification via hierarchical Baileys sender
       void triggerAutoWhatsAppNotification({
-        eventType: 'INVOICE_GENERATED',
+        eventType: isInitiallyPaid ? 'PAYMENT_RESTORED' : 'INVOICE_GENERATED',
         manualTrigger: true,
         subscriberUsername: subUsername,
         subscriber: matchedClient ? { ...(matchedClient as Partial<SupabasePortalUser>) } : undefined,
@@ -687,6 +756,7 @@ export const CreateInvoiceModal: React.FC<CreateInvoiceModalProps> = ({
           totalAmount: numNetAmount,
           baseAmount: numBaseAmount,
           discountAmount: numDiscountAmount,
+          previousUnpaidBalance: isInitiallyPaid ? 0 : priorArrearsInfo.previousArrears,
           dueDate,
           expiryDate:
             (matchedClient?.expiry_date ? String(matchedClient.expiry_date).slice(0, 10) : '') ||
@@ -697,7 +767,9 @@ export const CreateInvoiceModal: React.FC<CreateInvoiceModalProps> = ({
 
       // 6. Success Toast & Trigger Refresh
       setToastMessage(
-        `DUE invoice #${generatedInvoiceNo} created & sent via WhatsApp (validity recharges +31 days when marked PAID)`
+        isInitiallyPaid
+          ? `PAID invoice #${generatedInvoiceNo} recorded (${cleanPayYmd}) & confirmed via WhatsApp`
+          : `DUE invoice #${generatedInvoiceNo} created & sent via WhatsApp (validity recharges +31 days when marked PAID)`
       );
 
       if (onSuccess) {
@@ -999,6 +1071,67 @@ export const CreateInvoiceModal: React.FC<CreateInvoiceModalProps> = ({
             </span>
           </div>
 
+          {/* STEP 3.5: PAYMENT STATUS & SELECTABLE RECEIVED DATE */}
+          <div className="p-3 rounded-xl bg-slate-900/70 border border-slate-800 space-y-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="block text-slate-300 font-bold mb-1 font-mono">
+                  Initial Invoice Status
+                </label>
+                <select
+                  value={initialStatus}
+                  onChange={(e) => setInitialStatus(e.target.value as 'DUE' | 'PAID')}
+                  className="w-full bg-slate-950 border border-slate-700 text-slate-100 font-mono p-2 rounded-lg text-xs focus:outline-none focus:border-cyan-500 cursor-pointer"
+                >
+                  <option value="DUE">DUE — Pending Collection</option>
+                  <option value="PAID">PAID — Payment Already Received</option>
+                </select>
+              </div>
+
+              {initialStatus === 'PAID' && (
+                <div>
+                  <label className="block text-emerald-300 font-bold mb-1 font-mono">
+                    Payment Received Date *
+                  </label>
+                  <div className="relative flex items-center">
+                    <Calendar className="w-3.5 h-3.5 text-emerald-400 absolute left-3 pointer-events-none" />
+                    <input
+                      type="date"
+                      required
+                      value={paymentReceivedDate}
+                      onChange={(e) => setPaymentReceivedDate(e.target.value)}
+                      className="w-full bg-slate-950 border border-emerald-700/70 text-emerald-200 font-mono pl-9 pr-3 py-2 rounded-lg text-xs focus:outline-none focus:border-emerald-500"
+                    />
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {initialStatus === 'PAID' && (
+              <div>
+                <label className="block text-slate-300 font-bold mb-1 font-mono">
+                  Payment Method
+                </label>
+                <div className="grid grid-cols-4 gap-2">
+                  {['Cash', 'JazzCash', 'EasyPaisa', 'Bank Transfer'].map((m) => (
+                    <button
+                      key={m}
+                      type="button"
+                      onClick={() => setPaymentMethod(m)}
+                      className={`px-2 py-1.5 rounded-lg border text-[11px] font-bold transition cursor-pointer ${
+                        paymentMethod === m
+                          ? 'bg-emerald-500 text-slate-950 border-emerald-400'
+                          : 'bg-slate-950 text-slate-300 border-slate-700 hover:border-slate-500'
+                      }`}
+                    >
+                      {m}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+
           {/* TOTAL SUMMARY CARD */}
           <div className="p-3.5 rounded-xl bg-slate-950 border border-slate-800 flex items-center justify-between gap-3">
             <div>
@@ -1015,13 +1148,31 @@ export const CreateInvoiceModal: React.FC<CreateInvoiceModalProps> = ({
                   {billingSummary.netAmount.toLocaleString()}
                 </span>
               )}
+              {priorArrearsInfo.previousArrears > 0 && initialStatus !== 'PAID' && (
+                <span className="text-[11px] text-amber-300 font-mono block mt-1">
+                  Prior Unpaid Balance ({priorArrearsInfo.priorInvoiceCount} inv): +Rs.{' '}
+                  {priorArrearsInfo.previousArrears.toLocaleString()} |{' '}
+                  <strong className="text-rose-300">
+                    Total Payable: Rs.{' '}
+                    {(billingSummary.netAmount + priorArrearsInfo.previousArrears).toLocaleString()}
+                  </strong>
+                </span>
+              )}
             </div>
             <div className="text-right shrink-0">
-              <span className="px-2 py-0.5 rounded text-[10px] font-mono font-bold bg-rose-950 text-rose-300 border border-rose-800">
-                Initial Status: DUE
+              <span
+                className={`px-2 py-0.5 rounded text-[10px] font-mono font-bold border ${
+                  initialStatus === 'PAID'
+                    ? 'bg-emerald-950 text-emerald-300 border-emerald-800'
+                    : 'bg-rose-950 text-rose-300 border-rose-800'
+                }`}
+              >
+                Initial Status: {initialStatus}
               </span>
               <span className="text-[10px] text-amber-400 font-mono block mt-1">
-                Recharges +31 Days on PAID • Auto WA
+                {initialStatus === 'PAID'
+                  ? `Received ${paymentReceivedDate} • Auto WA`
+                  : 'Recharges +31 Days on PAID • Auto WA'}
               </span>
             </div>
           </div>

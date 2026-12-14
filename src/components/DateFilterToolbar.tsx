@@ -32,11 +32,13 @@ export const DateFilterToolbar: React.FC<DateFilterToolbarProps> = ({
   extraActions,
 }) => {
   const handleModeChange = (mode: DateFilterMode) => {
+    const day = value.day || getTodayDateInputValue();
     const currentMonth = value.month || getCurrentMonthInputValue();
     const startDate = value.startDate || getMonthStartDateInputValue(currentMonth);
     const endDate = value.endDate || getTodayDateInputValue();
     onChange({
       mode,
+      day,
       month: currentMonth,
       startDate,
       endDate,
@@ -63,10 +65,21 @@ export const DateFilterToolbar: React.FC<DateFilterToolbarProps> = ({
       <div className="flex flex-wrap items-center gap-2.5">
         <div className="flex items-center gap-1.5 text-slate-400 font-medium shrink-0">
           <Calendar className="w-3.5 h-3.5 text-cyan-400" />
-          <span>Period Filter:</span>
+          <span>Period Filter (PKT):</span>
         </div>
 
-        <div className="flex items-center gap-1 p-1 bg-slate-950 border border-slate-800 rounded-lg">
+        <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-950 border border-slate-800 rounded-lg">
+          <button
+            type="button"
+            onClick={() => handleModeChange('day')}
+            className={`px-3 py-1.5 rounded-md font-semibold transition cursor-pointer whitespace-nowrap shrink-0 ${
+              value.mode === 'day'
+                ? 'bg-cyan-600 text-slate-950 font-bold'
+                : 'text-slate-400 hover:text-white'
+            }`}
+          >
+            Single Day
+          </button>
           <button
             type="button"
             onClick={() => handleModeChange('month')}
@@ -113,6 +126,25 @@ export const DateFilterToolbar: React.FC<DateFilterToolbarProps> = ({
 
       {/* Right: Date Pickers + Clear Reset */}
       <div className="flex flex-wrap items-center gap-2.5">
+        {value.mode === 'day' && (
+          <label className="flex items-center gap-2 bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5">
+            <span className="text-[11px] font-mono text-slate-400 whitespace-nowrap">Date (PKT):</span>
+            <input
+              type="date"
+              aria-label="Single Day Date"
+              value={value.day || getTodayDateInputValue()}
+              onChange={(e) =>
+                onChange({
+                  ...value,
+                  mode: 'day',
+                  day: e.target.value || getTodayDateInputValue(),
+                })
+              }
+              className="bg-transparent text-white font-mono text-xs focus:outline-none cursor-pointer"
+            />
+          </label>
+        )}
+
         {value.mode === 'month' && (
           <label className="flex items-center gap-2 bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5">
             <span className="text-[11px] font-mono text-slate-400 whitespace-nowrap">Month:</span>

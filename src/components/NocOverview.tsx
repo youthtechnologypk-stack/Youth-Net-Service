@@ -34,6 +34,7 @@ import {
   supabase,
   SupabaseAgentCashTransaction,
   SupabaseInvoice,
+  SupabaseIspCommissionPayout,
   SupabaseIspExpense,
   SupabasePaymentTransaction,
   SupabasePortalUser,
@@ -129,13 +130,20 @@ export const NocOverview: React.FC<NocOverviewProps> = ({
     let isMounted = true;
     const loadMonthlyNetProfit = async () => {
       try {
-        const [usersRes, expRes, invRes, payRes, salRes] = await Promise.all([
+        const [usersRes, expRes, payoutRes, invRes, payRes, salRes] = await Promise.all([
           supabase.from('portal_users').select('*'),
           isResellerSession
             ? Promise.resolve({ data: [] as SupabaseIspExpense[] })
             : supabase
                 .from('isp_expenses')
-                .select('id,expense_category,title,amount,payment_method,expense_date,notes,recorded_by,created_at'),
+                .select(
+                  'id,expense_category,category,title,vendor_or_payee,amount,payment_method,expense_date,notes,recorded_by,created_at'
+                ),
+          isResellerSession
+            ? Promise.resolve({ data: [] as SupabaseIspCommissionPayout[] })
+            : supabase
+                .from('isp_commission_payouts')
+                .select('id,tenant_id,agent_name,agent_username,amount,status,payout_date,notes,created_at'),
           supabase.from('invoices').select('*'),
           supabase.from('payment_transactions').select('*'),
           isResellerSession
@@ -189,6 +197,9 @@ export const NocOverview: React.FC<NocOverviewProps> = ({
           invoices: effectiveInvoices,
           paymentTransactions: effectivePayments,
           expenses: isResellerSession ? [] : ((expRes.data as SupabaseIspExpense[]) || []),
+          commissionPayouts: isResellerSession
+            ? []
+            : ((payoutRes.data as SupabaseIspCommissionPayout[]) || []),
           salaryTransactions: isResellerSession
             ? []
             : ((salRes.data as SupabaseAgentCashTransaction[]) || []),
@@ -212,6 +223,7 @@ export const NocOverview: React.FC<NocOverviewProps> = ({
       .channel('public:noc_overview_monthly_pnl')
       .on('postgres_changes', { event: '*', schema: 'public', table: 'portal_users' }, loadMonthlyNetProfit)
       .on('postgres_changes', { event: '*', schema: 'public', table: 'isp_expenses' }, loadMonthlyNetProfit)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'isp_commission_payouts' }, loadMonthlyNetProfit)
       .on('postgres_changes', { event: '*', schema: 'public', table: 'payment_transactions' }, loadMonthlyNetProfit)
       .on('postgres_changes', { event: '*', schema: 'public', table: 'invoices' }, loadMonthlyNetProfit)
       .on('postgres_changes', { event: '*', schema: 'public', table: 'agent_cash_transactions' }, loadMonthlyNetProfit)
@@ -361,7 +373,7 @@ export const NocOverview: React.FC<NocOverviewProps> = ({
     const years = new Set<string>([currentPktYear, selectedRevenueYear]);
     const invSource = liveSupabaseInvoices !== null ? liveSupabaseInvoices : safeInvoices;
     for (const inv of invSource as any[]) {
-      const y = toPktYearKey(inv?.created_at || inv?.due_date || inv?.paid_at);
+      const y = toPktYearKey(inv?.payment_date || inv?.paid_at || inv?.created_at || inv?.due_date);
       if (y) years.add(y);
     }
     for (const tx of liveSupabasePayments) {
@@ -430,7 +442,7 @@ export const NocOverview: React.FC<NocOverviewProps> = ({
       // Include legacy invoice paid_amount not backed by payment_transactions without double-counting
       const txCredited = inv?.id ? totalCreditedInTxByInvoiceId[inv.id] || 0 : 0;
       const residualPaid = Math.max(0, paidAmt - txCredited);
-      if (residualPaid > 0 && matchesPeriod(inv?.paid_at || inv?.created_at || inv?.due_date)) {
+      if (residualPaid > 0 && matchesPeriod(inv?.payment_date || inv?.paid_at || inv?.created_at || inv?.due_date)) {
         collectedAmount += residualPaid;
         collectedTxCount += 1;
       }

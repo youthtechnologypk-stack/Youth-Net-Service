@@ -31,6 +31,7 @@ import {
   Copy,
   Check,
   Loader2,
+  StopCircle,
 } from 'lucide-react';
 import {
   supabase,
@@ -52,8 +53,17 @@ import {
   DateFilterState,
   createDefaultDateFilter,
   describeDateFilter,
+  formatShortPktDate,
+  getInvoicePaymentDateKey,
+  getTodayPktDateKey,
+  isValidYmdDate,
   matchesDateFilter,
+  pktYmdToIsoTimestamp,
 } from '../lib/dateFilter';
+import {
+  recordInvoicePaymentViaApi,
+  updatePaymentReceivedDateViaApi,
+} from '../lib/invoicePaymentClient';
 import {
   restoreSubscriberOnInvoicePaid,
   enforce31DayAutoExpiry,
@@ -129,6 +139,7 @@ import {
   SortDirection,
   sortBillingItems,
 } from '../lib/invoiceSort';
+import { computeSubscriberPreviousArrears } from '../lib/billingArrears';
 
 export interface BillingViewProps {
   currentRole?: SystemRole;
@@ -206,10 +217,17 @@ export const BillingView: React.FC<BillingViewProps> = ({
   const [collectingAgentId, setCollectingAgentId] = useState<string>('');
   const [paidPaymentMethod, setPaidPaymentMethod] = useState<string>('Cash Handover');
   const [paymentReceivedInput, setPaymentReceivedInput] = useState<number | string>('');
+  const [paymentReceivedDate, setPaymentReceivedDate] = useState<string>(() => getTodayPktDateKey());
   const [markPaidError, setMarkPaidError] = useState<string | null>(null);
   const [markPaidWalletStatus, setMarkPaidWalletStatus] = useState<WalletGatePreviewResult | null>(null);
   const [editInvoiceError, setEditInvoiceError] = useState<string | null>(null);
   const [editInvoiceWalletStatus, setEditInvoiceWalletStatus] = useState<WalletGatePreviewResult | null>(null);
+
+  // Quick Edit Payment Received Date Modal State
+  const [quickEditDateInvoice, setQuickEditDateInvoice] = useState<SupabaseInvoice | null>(null);
+  const [quickDateInput, setQuickDateInput] = useState<string>(() => getTodayPktDateKey());
+  const [isSavingQuickDate, setIsSavingQuickDate] = useState<boolean>(false);
+  const [quickDateError, setQuickDateError] = useState<string | null>(null);
 
   // Live MikroTik RouterOS Profiles & Secrets (Single Source of Truth)
   const [liveMikrotikProfiles, setLiveMikrotikProfiles] = useState<
@@ -221,6 +239,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
   // Edit Invoice Form State
   const [editAmount, setEditAmount] = useState<number>(0);
   const [editDueDate, setEditDueDate] = useState<string>('');
+  const [editPaymentDate, setEditPaymentDate] = useState<string>(() => getTodayPktDateKey());
   const [editCycleDay, setEditCycleDay] = useState<number>(() => new Date().getDate());
   const [editStatus, setEditStatus] = useState<'DUE' | 'PARTIAL' | 'PAID' | 'OVERDUE'>('DUE');
   const [editAssignedAgentId, setEditAssignedAgentId] = useState<string>('');
@@ -245,6 +264,15 @@ export const BillingView: React.FC<BillingViewProps> = ({
 
   // WhatsApp Row Dispatch & Non-Blocking Floating Toast State
   const [sendingWaInvoiceId, setSendingWaInvoiceId] = useState<string | null>(null);
+  const [selectedReminderKeys, setSelectedReminderKeys] = useState<Record<string, boolean>>({});
+  const [isSendingBulkReminders, setIsSendingBulkReminders] = useState<boolean>(false);
+  const [bulkReminderProgress, setBulkReminderProgress] = useState<{
+    total: number;
+    processed: number;
+    sent: number;
+    failed: number;
+  } | null>(null);
+  const cancelBulkRemindersRef = useRef<boolean>(false);
   const [waToast, setWaToast] = useState<{
     id: number;
     status: 'sending' | 'sent' | 'warning' | 'error';
@@ -524,6 +552,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
       return;
     }
     setPaymentReceivedInput(remainingDue);
+    setPaymentReceivedDate(getTodayPktDateKey());
     setCollectingAgentId(
       inv.assigned_agent_id && scopedPortalAgents.some((a) => a.id === inv.assigned_agent_id)
         ? inv.assigned_agent_id
@@ -532,7 +561,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
     setIsMarkPaidModalOpen(true);
   };
 
-  // 4. "Record Payment / Mark Paid" Direct Supabase UPDATE & Agent cash_in_hand Increment
+  // 4. "Record Payment / Mark Paid" API + Supabase UPDATE & Agent cash_in_hand Increment
   const handleConfirmMarkPaid = async () => {
     if (!perms.collect_fee) return;
     if (!selectedInvoice) return;
@@ -540,6 +569,11 @@ export const BillingView: React.FC<BillingViewProps> = ({
     const enteredVal = Number(paymentReceivedInput);
     if (isNaN(enteredVal) || enteredVal <= 0) {
       setMarkPaidError('Please enter a valid payment amount greater than 0.');
+      return;
+    }
+
+    if (!isValidYmdDate(paymentReceivedDate)) {
+      setMarkPaidError('Please choose a valid Payment Received Date (YYYY-MM-DD).');
       return;
     }
 
@@ -556,7 +590,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
       // Strictly evaluate PAID vs PARTIAL
       const newStatus = remaining <= 0 ? 'PAID' : 'PARTIAL';
       const finalPaidAmount = remaining <= 0 ? totalAmount : newPaidTotal;
-      const nowIso = new Date().toISOString();
+      const cleanPaymentYmd = paymentReceivedDate.trim();
 
       const clientForRenewal = portalClients.find(
         (c) =>
@@ -610,31 +644,12 @@ export const BillingView: React.FC<BillingViewProps> = ({
         anchoredDueDateYmd = restoreRes.anchoredFromDueDate || selectedInvoice.due_date || null;
       }
 
-      // 1. Update invoice in Supabase (preserve historical due_date; +31d validity lives on portal_users)
-      const invoiceUpdateData: Partial<SupabaseInvoice> = {
-        status: newStatus,
-        paid_amount: finalPaidAmount,
-        paid_at: newStatus === 'PAID' ? nowIso : (selectedInvoice.paid_at || null),
-        cycle_day: renewalAnchorDay,
-      };
-      if (newStatus === 'PAID') {
-        invoiceUpdateData.shifted_to_next_month = false;
-      }
-
-      const { error: invError } = await safeUpdateInvoiceInSupabase(
-        { id: invoiceId, invoiceNo: selectedInvoice.invoice_no },
-        invoiceUpdateData as Record<string, any>
-      );
-
-      if (invError) {
-        throw new Error(invError.message);
-      }
-
-      // 2. Update collecting agent's cash_in_hand in portal_users by ONLY enteredVal
+      // 1 & 2. Identify collecting agent & record payment atomically via backend API (with Supabase fallback)
       const targetAgentId = collectingAgentId || selectedInvoice.assigned_agent_id;
       let targetAgentName = selectedInvoice.assigned_agent_name || 'Field Agent';
       let targetAgentPhone = '';
       let targetAgentUpdatedCash: number | null = null;
+      let agentCurrentCash: number | null = null;
 
       if (targetAgentId) {
         const { data: agentRecord } = await supabase
@@ -646,36 +661,35 @@ export const BillingView: React.FC<BillingViewProps> = ({
         if (agentRecord) {
           targetAgentName = agentRecord.full_name;
           targetAgentPhone = String((agentRecord as any).phone || '').trim();
-          const currentCash = Number(agentRecord.cash_in_hand) || 0;
-          const updatedCash = currentCash + enteredVal;
-          targetAgentUpdatedCash = updatedCash;
-
-          await supabase
-            .from('portal_users')
-            .update({ cash_in_hand: updatedCash })
-            .eq('id', agentRecord.id);
+          agentCurrentCash = Number(agentRecord.cash_in_hand) || 0;
         }
       }
 
-      // 3. Record in payment_transactions table
       const collectorId = currentUser?.id || targetAgentId || null;
       const collectorName = currentUser?.fullName || targetAgentName;
 
-      const { error: txError } = await supabase
-        .from('payment_transactions')
-        .insert([{
-          invoice_id: selectedInvoice.id,
-          subscriber_username: selectedInvoice.subscriber_username,
-          collected_by_id: collectorId,
-          collected_by_name: collectorName,
-          amount_paid: enteredVal,
-          payment_mode: paidPaymentMethod,
-          payment_date: nowIso,
-          notes: `Billing collection for Invoice #${selectedInvoice.invoice_no}`,
-        }]);
+      await recordInvoicePaymentViaApi({
+        invoiceId,
+        invoiceNo: selectedInvoice.invoice_no,
+        subscriberUsername: selectedInvoice.subscriber_username,
+        totalAmount,
+        previousPaidAmount: previousPaid,
+        amountPaidNow: collectedNow,
+        paymentMethod: paidPaymentMethod,
+        paymentDateYmd: cleanPaymentYmd,
+        cycleDay: renewalAnchorDay,
+        collectorId,
+        collectorName,
+        notes: `Billing collection for Invoice #${selectedInvoice.invoice_no} (${paidPaymentMethod})`,
+      });
 
-      if (txError) {
-        console.warn('payment_transactions insert notice:', txError.message);
+      if (targetAgentId && agentCurrentCash !== null) {
+        const updatedCash = agentCurrentCash + enteredVal;
+        targetAgentUpdatedCash = updatedCash;
+        await supabase
+          .from('portal_users')
+          .update({ cash_in_hand: updatedCash })
+          .eq('id', targetAgentId);
       }
 
       const clientMatch = portalClients.find(
@@ -813,6 +827,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
     setInvoiceToEdit(inv);
     setEditAmount(Number(inv.amount) || 0);
     setEditDueDate(inv.due_date || '');
+    setEditPaymentDate(getInvoicePaymentDateKey(inv) || getTodayPktDateKey());
     setEditCycleDay(inv.cycle_day || new Date().getDate());
     setEditStatus((inv.status as any) || 'DUE');
     setEditAssignedAgentId(inv.assigned_agent_id || '');
@@ -914,15 +929,23 @@ export const BillingView: React.FC<BillingViewProps> = ({
         updatedData.package_name = selectedProfileClean;
       }
 
-      if (editStatus === 'PAID') {
-        if (!invoiceToEdit.paid_at) {
-          updatedData.paid_at = new Date().toISOString();
+      if (editStatus === 'PAID' || editStatus === 'PARTIAL') {
+        const cleanPayYmd = isValidYmdDate(editPaymentDate)
+          ? editPaymentDate.trim()
+          : getInvoicePaymentDateKey(invoiceToEdit) || getTodayPktDateKey();
+        updatedData.payment_date = cleanPayYmd;
+        updatedData.paid_at = pktYmdToIsoTimestamp(cleanPayYmd);
+        if (editStatus === 'PAID') {
+          updatedData.paid_amount = Number(editAmount) || Number(invoiceToEdit.amount) || 0;
         }
-        updatedData.paid_amount = Number(editAmount) || Number(invoiceToEdit.amount) || 0;
       } else if (editStatus === 'DUE' || editStatus === 'OVERDUE') {
-        if (String(invoiceToEdit.status || '').toUpperCase() === 'PAID') {
+        if (
+          String(invoiceToEdit.status || '').toUpperCase() === 'PAID' ||
+          String(invoiceToEdit.status || '').toUpperCase() === 'PARTIAL'
+        ) {
           updatedData.paid_amount = 0;
           updatedData.paid_at = null;
+          updatedData.payment_date = null;
         }
       }
 
@@ -972,7 +995,8 @@ export const BillingView: React.FC<BillingViewProps> = ({
         package_profile: updatedData.package_profile || null,
         package_name: updatedData.package_name || null,
         paid_amount: updatedData.paid_amount,
-        paid_at: updatedData.paid_at,
+        payment_date: updatedData.payment_date ?? null,
+        paid_at: updatedData.paid_at ?? null,
       });
 
       // Update local state immediately
@@ -1041,6 +1065,21 @@ export const BillingView: React.FC<BillingViewProps> = ({
     }
     return map;
   }, [portalClients]);
+
+  // Index open unpaid/partial invoices per lowercase username for O(1) prior-arrears computation
+  const unpaidInvoicesByUsername = useMemo(() => {
+    const map: Record<string, SupabaseInvoice[]> = {};
+    for (const inv of invoices || []) {
+      const uname = (inv.subscriber_username || '').trim().toLowerCase();
+      if (!uname) continue;
+      const st = (inv.status || '').toUpperCase();
+      const bal = Math.max(0, (Number(inv.amount) || 0) - (Number(inv.paid_amount) || 0));
+      if (st === 'PAID' || bal <= 0) continue;
+      if (!map[uname]) map[uname] = [];
+      map[uname].push(inv);
+    }
+    return map;
+  }, [invoices]);
 
   // Multi-Tier Reseller Scope Isolation + Admin Dealer/Sub-Dealer Filter
   const resellerScope = useMemo(
@@ -1160,10 +1199,18 @@ export const BillingView: React.FC<BillingViewProps> = ({
     });
   }, [invoices, clientByUsername, resellerScope, adminDealerSelection, subscriberOwnerByUsername]);
 
+  const invoiceById = useMemo(() => {
+    const map = new Map<string, SupabaseInvoice>();
+    for (const inv of scopedInvoices) {
+      if (inv?.id) map.set(inv.id, inv);
+    }
+    return map;
+  }, [scopedInvoices]);
+
   // Date-filtered Invoices & Payments (strictly scoped by reseller/dealer filter)
   const dateFilteredInvoices = useMemo(() => {
     return scopedInvoices.filter((inv) =>
-      matchesDateFilter([inv.created_at, inv.due_date, inv.paid_at], dateFilter)
+      matchesDateFilter([inv.payment_date, inv.paid_at, inv.created_at, inv.due_date], dateFilter)
     );
   }, [scopedInvoices, dateFilter]);
 
@@ -1177,10 +1224,15 @@ export const BillingView: React.FC<BillingViewProps> = ({
         const u = String(tx.subscriber_username || '').trim().toLowerCase();
         if (!scopedUsernames.has(u)) return false;
       }
-      return matchesDateFilter(tx.payment_date || tx.created_at, dateFilter);
+      const linkedInv = tx.invoice_id ? invoiceById.get(tx.invoice_id) : undefined;
+      return matchesDateFilter(
+        tx.payment_date || linkedInv?.payment_date || linkedInv?.paid_at || tx.created_at,
+        dateFilter
+      );
     });
   }, [
     paymentTransactions,
+    invoiceById,
     dateFilter,
     scopedInvoices,
     scopedPortalClients,
@@ -1389,6 +1441,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
 
   const handleConfirmBulkReceive = async (payload: {
     paymentMethod: string;
+    paymentDateYmd: string;
     agentId: string;
     agentName: string;
     referenceNote: string;
@@ -1406,6 +1459,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
         allInvoices: invoices,
         portalClients,
         paymentMethod: payload.paymentMethod,
+        paymentDateYmd: payload.paymentDateYmd,
         agentId: payload.agentId || null,
         agentName: payload.agentName,
         collectedByName: currentUser?.fullName || payload.agentName,
@@ -1419,7 +1473,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
       setSelectedInvoiceIds({});
       setIsBulkReceiveModalOpen(false);
       setActionNotice(
-        `Bulk Payment Complete: Settled ${res.settledInvoicesCount} invoice(s) (${formatCurrency(
+        `Bulk Payment Complete (${payload.paymentDateYmd}): Settled ${res.settledInvoicesCount} invoice(s) (${formatCurrency(
           res.totalCollected,
           0
         )}) via ${payload.paymentMethod}${
@@ -1438,12 +1492,35 @@ export const BillingView: React.FC<BillingViewProps> = ({
     }
   };
 
-  // Dynamic Period Aggregate Metrics
+  // Dynamic Period Aggregate Metrics (Collections strictly evaluated by Payment Received Date)
   const totalBilled = dateFilteredInvoices.reduce((acc, i) => acc + (Number(i.amount) || 0), 0);
-  const totalPaid = dateFilteredInvoices.reduce(
-    (acc, i) => acc + (Number(i.paid_amount) || ((i.status || '').toUpperCase() === 'PAID' ? Number(i.amount) : 0)),
-    0
-  );
+  const totalPaid = useMemo(() => {
+    const recordedPaidByInvId: Record<string, number> = {};
+    for (const tx of paymentTransactions || []) {
+      const amt = Number(tx.amount_paid) || 0;
+      if (amt > 0 && tx.invoice_id) {
+        recordedPaidByInvId[tx.invoice_id] = (recordedPaidByInvId[tx.invoice_id] || 0) + amt;
+      }
+    }
+    let collectedSum = 0;
+    for (const tx of dateFilteredPayments) {
+      collectedSum += Number(tx.amount_paid) || 0;
+    }
+    for (const inv of scopedInvoices) {
+      const totalAmt = Number(inv.amount) || 0;
+      const statusUpper = String(inv.status || '').toUpperCase();
+      const paidAmt = Number(inv.paid_amount) || (statusUpper === 'PAID' ? totalAmt : 0);
+      const residual = Math.max(0, paidAmt - (recordedPaidByInvId[inv.id] || 0));
+      if (residual > 0) {
+        const receiptRaw = inv.payment_date || inv.paid_at || inv.created_at || inv.due_date;
+        if (matchesDateFilter(receiptRaw, dateFilter)) {
+          collectedSum += residual;
+        }
+      }
+    }
+    return collectedSum;
+  }, [paymentTransactions, dateFilteredPayments, scopedInvoices, dateFilter]);
+
   const totalDue = dateFilteredInvoices
     .reduce((acc, i) => acc + Math.max(0, (Number(i.amount) || 0) - (Number(i.paid_amount) || 0)), 0);
   const totalAgentCash =
@@ -1562,6 +1639,31 @@ export const BillingView: React.FC<BillingViewProps> = ({
 
   const supportWhatsapp = whatsappConfig.support_whatsapp || DEFAULT_SUPPORT_WHATSAPP;
 
+  const allRemindersSelected =
+    preExpiryReminderQueue.length > 0 &&
+    preExpiryReminderQueue.every((item) => Boolean(selectedReminderKeys[item.key]));
+
+  const selectedReminderItems = useMemo(
+    () => preExpiryReminderQueue.filter((item) => Boolean(selectedReminderKeys[item.key])),
+    [preExpiryReminderQueue, selectedReminderKeys]
+  );
+
+  const toggleSelectReminderKey = (key: string) => {
+    setSelectedReminderKeys((prev) => ({ ...prev, [key]: !prev[key] }));
+  };
+
+  const toggleSelectAllReminders = () => {
+    if (allRemindersSelected) {
+      setSelectedReminderKeys({});
+      return;
+    }
+    const next: Record<string, boolean> = {};
+    for (const item of preExpiryReminderQueue) {
+      next[item.key] = true;
+    }
+    setSelectedReminderKeys(next);
+  };
+
   const handleSendPreExpiryReminder = async (item: (typeof preExpiryReminderQueue)[number]) => {
     if (!isValidWhatsAppPhone(item.phone)) {
       showWaToast(
@@ -1597,6 +1699,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
         amountDue: item.amountDue,
         baseAmount: item.baseAmount,
         discountAmount: item.discountAmount,
+        previousUnpaidBalance: item.previousArrears,
         paymentAccounts: activePaymentAccounts,
       },
     });
@@ -1621,6 +1724,89 @@ export const BillingView: React.FC<BillingViewProps> = ({
     }
   };
 
+  const handleSendBulkPreExpiryReminders = async () => {
+    if (isSendingBulkReminders) return;
+    const targets =
+      selectedReminderItems.length > 0 ? selectedReminderItems : preExpiryReminderQueue;
+    if (targets.length === 0) return;
+
+    setIsSendingBulkReminders(true);
+    cancelBulkRemindersRef.current = false;
+    let sentCount = 0;
+    let failedCount = 0;
+    let skippedNoPhone = 0;
+    const total = targets.length;
+    setBulkReminderProgress({ total, processed: 0, sent: 0, failed: 0 });
+
+    showWaToast({
+      status: 'sending',
+      title: `Sending Bulk WhatsApp Reminders (0/${total})...`,
+      subtitle: 'Dispatching pre-expiry & combined arrears reminders',
+    });
+
+    for (let i = 0; i < total; i++) {
+      if (cancelBulkRemindersRef.current) break;
+      const item = targets[i];
+      if (!isValidWhatsAppPhone(item.phone)) {
+        skippedNoPhone++;
+        failedCount++;
+      } else {
+        try {
+          const res = await triggerAutoWhatsAppNotification({
+            eventType: 'PRE_EXPIRY_3D',
+            manualTrigger: true,
+            subscriberUsername: item.username,
+            messageVars: {
+              subscriberName: item.fullName,
+              username: item.username,
+              phone: item.phone,
+              packageName: item.packageSpeed,
+              daysRemaining: item.daysRemaining,
+              expiryDate: item.expiryDate,
+              invoiceNo: item.invoiceNo,
+              amountDue: item.amountDue,
+              baseAmount: item.baseAmount,
+              discountAmount: item.discountAmount,
+              previousUnpaidBalance: item.previousArrears,
+              paymentAccounts: activePaymentAccounts,
+            },
+          });
+          if (res.ok && res.status === 'SENT') {
+            sentCount++;
+          } else {
+            failedCount++;
+          }
+        } catch {
+          failedCount++;
+        }
+      }
+
+      setBulkReminderProgress({
+        total,
+        processed: i + 1,
+        sent: sentCount,
+        failed: failedCount,
+      });
+
+      if (i < total - 1 && !cancelBulkRemindersRef.current) {
+        await new Promise((r) => setTimeout(r, 450));
+      }
+    }
+
+    setIsSendingBulkReminders(false);
+    showWaToast(
+      {
+        status: sentCount > 0 && failedCount === 0 ? 'sent' : sentCount > 0 ? 'warning' : 'error',
+        title: `Bulk WA Reminders Complete: ${sentCount}/${total} Sent`,
+        subtitle:
+          failedCount > 0
+            ? `${failedCount} failed${skippedNoPhone > 0 ? ` (${skippedNoPhone} missing phone)` : ''}.`
+            : 'All selected subscribers notified with combined payable totals.',
+      },
+      9000
+    );
+  };
+
   const handleCopyPreExpiryReminder = (item: (typeof preExpiryReminderQueue)[number]) => {
     const msg = buildPreExpiryReminderMessage({
       fullName: item.fullName,
@@ -1632,6 +1818,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
       amountDue: item.amountDue,
       baseAmount: item.baseAmount,
       discountAmount: item.discountAmount,
+      previousArrears: item.previousArrears,
       activePaymentAccounts,
       supportWhatsapp,
     });
@@ -1705,6 +1892,16 @@ export const BillingView: React.FC<BillingViewProps> = ({
             ? totalAmount + resolvedDiscount
             : totalAmount;
       const isPaid = balanceDue <= 0 || (inv.status || '').toUpperCase() === 'PAID';
+      const { previousArrears } = isPaid
+        ? { previousArrears: 0 }
+        : computeSubscriberPreviousArrears({
+            subscriberUsername: inv.subscriber_username,
+            invoices: unpaidInvoicesByUsername[unameLower] || [],
+            excludeInvoiceId: inv.id,
+            excludeInvoiceNo: inv.invoice_no,
+            targetDueDateYmd: inv.due_date,
+            targetCreatedAt: inv.created_at,
+          });
       const displayName = resolvedClient?.full_name || inv.subscriber_username;
       const formattedPhone = formatWhatsAppDisplayPhone(resolvedPhone);
       const docTypeLabel = isPaid ? 'receipt' : 'invoice';
@@ -1742,6 +1939,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
           totalAmount,
           baseAmount: resolvedBaseAmount,
           discountAmount: resolvedDiscount,
+          previousUnpaidBalance: isPaid ? 0 : previousArrears,
           remainingBalance: balanceDue,
           dueDate: inv.due_date,
           expiryDate: inv.due_date,
@@ -2004,7 +2202,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
 
       {/* 3-Day Pre-Expiry WhatsApp Reminder Queue */}
       <div className="p-4 rounded-xl border border-slate-800 bg-[#111A2E] space-y-3">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-2.5 border-b border-slate-800">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-2.5 pb-2.5 border-b border-slate-800">
           <div>
             <h3 className="text-sm font-bold text-white flex items-center gap-2">
               <MessageSquare className="w-4 h-4 text-emerald-400 shrink-0" />
@@ -2014,14 +2212,62 @@ export const BillingView: React.FC<BillingViewProps> = ({
               Expiring within 0&ndash;{whatsappConfig.auto_remind_days_before ?? 3} days &middot; {activePaymentAccounts.length} active payment account{activePaymentAccounts.length === 1 ? '' : 's'} &middot; Support: {supportWhatsapp}
             </p>
           </div>
-          <button
-            type="button"
-            onClick={() => setIsPaymentAccountsOpen(true)}
-            className="px-3 py-1.5 rounded-lg bg-[#F8FAFC] hover:bg-[#E2E8F0] text-[#334155] border border-[#CBD5E1] dark:bg-slate-900 dark:hover:bg-slate-800 dark:text-cyan-300 dark:border-slate-700 text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap shrink-0 self-start sm:self-auto"
-          >
-            <Landmark className="w-3.5 h-3.5 text-[#166534] dark:text-emerald-400" />
-            <span>Edit Accounts ({activePaymentAccounts.length} Active)</span>
-          </button>
+          <div className="flex flex-wrap items-center gap-2 self-start lg:self-auto">
+            {preExpiryReminderQueue.length > 0 && (
+              <>
+                <label className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#F1F5F9] border border-[#CBD5E1] text-[#1E293B] dark:bg-slate-900 dark:border-slate-700 dark:text-slate-200 text-xs font-semibold cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={allRemindersSelected}
+                    onChange={toggleSelectAllReminders}
+                    className="w-3.5 h-3.5 rounded border-slate-500 text-emerald-500 focus:ring-emerald-500 cursor-pointer"
+                  />
+                  <span>
+                    Select All ({selectedReminderItems.length}/{preExpiryReminderQueue.length})
+                  </span>
+                </label>
+
+                {isSendingBulkReminders ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      cancelBulkRemindersRef.current = true;
+                    }}
+                    className="px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap"
+                  >
+                    <StopCircle className="w-3.5 h-3.5" />
+                    <span>
+                      Stop ({bulkReminderProgress?.processed ?? 0}/{bulkReminderProgress?.total ?? 0})
+                    </span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={handleSendBulkPreExpiryReminders}
+                    className="px-3 py-1.5 rounded-lg bg-[#3B66F5] hover:bg-[#2F58E3] text-white dark:bg-emerald-600 dark:hover:bg-emerald-500 dark:text-white text-xs font-bold flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap shadow-sm"
+                  >
+                    <Send className="w-3.5 h-3.5" />
+                    <span>
+                      Send Bulk WA Reminders (
+                      {selectedReminderItems.length > 0
+                        ? selectedReminderItems.length
+                        : preExpiryReminderQueue.length}
+                      )
+                    </span>
+                  </button>
+                )}
+              </>
+            )}
+
+            <button
+              type="button"
+              onClick={() => setIsPaymentAccountsOpen(true)}
+              className="px-3 py-1.5 rounded-lg bg-[#F8FAFC] hover:bg-[#E2E8F0] text-[#334155] border border-[#CBD5E1] dark:bg-slate-900 dark:hover:bg-slate-800 dark:text-cyan-300 dark:border-slate-700 text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap shrink-0"
+            >
+              <Landmark className="w-3.5 h-3.5 text-[#166534] dark:text-emerald-400" />
+              <span>Edit Accounts ({activePaymentAccounts.length} Active)</span>
+            </button>
+          </div>
         </div>
 
         {preExpiryReminderQueue.length === 0 ? (
@@ -2033,73 +2279,96 @@ export const BillingView: React.FC<BillingViewProps> = ({
           </div>
         ) : (
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-            {preExpiryReminderQueue.map((item) => (
-              <div
-                key={item.key}
-                className="p-3.5 rounded-xl bg-slate-950 border border-slate-800 flex flex-col justify-between gap-2.5 text-xs"
-              >
-                <div className="flex items-start justify-between gap-2">
-                  <div className="min-w-0">
-                    <div className="font-bold text-white truncate">
-                      {item.fullName}{' '}
-                      <span className="font-mono text-cyan-400 font-normal">@{item.username}</span>
-                    </div>
-                    <div className="text-[11px] text-slate-400 font-mono mt-0.5">
-                      {item.packageSpeed} &middot; {item.invoiceNo} &middot; {item.phone || 'No phone'}
-                    </div>
-                  </div>
-                  <div className="text-right font-mono tabular-nums shrink-0">
-                    <div className="font-bold text-amber-400">
-                      {formatCurrency(item.amountDue, 0)}
-                    </div>
-                    {item.discountAmount > 0 && (
-                      <div className="text-[10px] text-emerald-400/90">
-                        Base: Rs. {Math.round(item.baseAmount).toLocaleString()} • Disc: -Rs.{' '}
-                        {Math.round(item.discountAmount).toLocaleString()}
+            {preExpiryReminderQueue.map((item) => {
+              const isItemSelected = Boolean(selectedReminderKeys[item.key]);
+              return (
+                <div
+                  key={item.key}
+                  className={`p-3.5 rounded-xl border flex flex-col justify-between gap-2.5 text-xs transition ${
+                    isItemSelected
+                      ? 'bg-emerald-950/25 border-emerald-600/70'
+                      : 'bg-slate-950 border-slate-800'
+                  }`}
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="flex items-start gap-2.5 min-w-0">
+                      <input
+                        type="checkbox"
+                        checked={isItemSelected}
+                        onChange={() => toggleSelectReminderKey(item.key)}
+                        aria-label={`Select reminder for ${item.fullName}`}
+                        className="mt-0.5 w-3.5 h-3.5 rounded border-slate-600 bg-slate-900 text-emerald-500 focus:ring-emerald-500 cursor-pointer shrink-0"
+                      />
+                      <div className="min-w-0">
+                        <div className="font-bold text-white truncate">
+                          {item.fullName}{' '}
+                          <span className="font-mono text-cyan-400 font-normal">@{item.username}</span>
+                        </div>
+                        <div className="text-[11px] text-slate-400 font-mono mt-0.5">
+                          {item.packageSpeed} &middot; {item.invoiceNo} &middot; {item.phone || 'No phone'}
+                        </div>
                       </div>
-                    )}
-                    <div
-                      className={`text-[11px] font-semibold ${
-                        item.daysRemaining === 0 ? 'text-rose-400' : 'text-amber-300'
-                      }`}
-                    >
-                      {item.daysRemaining === 0
-                        ? 'Expires Today'
-                        : `${item.daysRemaining} day(s) left · ${item.expiryDate}`}
+                    </div>
+                    <div className="text-right font-mono tabular-nums shrink-0">
+                      <div className="font-bold text-amber-400">
+                        {formatCurrency(item.totalPayableWithArrears, 0)}
+                      </div>
+                      {item.previousArrears > 0 && (
+                        <div className="text-[10px] text-rose-400 font-semibold mt-0.5">
+                          Current Net: Rs. {Math.round(item.amountDue).toLocaleString()} + Prev Due: Rs.{' '}
+                          {Math.round(item.previousArrears).toLocaleString()} = Total: Rs.{' '}
+                          {Math.round(item.totalPayableWithArrears).toLocaleString()}
+                        </div>
+                      )}
+                      {item.discountAmount > 0 && (
+                        <div className="text-[10px] text-emerald-400/90">
+                          Base: Rs. {Math.round(item.baseAmount).toLocaleString()} • Disc: -Rs.{' '}
+                          {Math.round(item.discountAmount).toLocaleString()}
+                        </div>
+                      )}
+                      <div
+                        className={`text-[11px] font-semibold ${
+                          item.daysRemaining === 0 ? 'text-rose-400' : 'text-amber-300'
+                        }`}
+                      >
+                        {item.daysRemaining === 0
+                          ? 'Expires Today'
+                          : `${item.daysRemaining} day(s) left · ${item.expiryDate}`}
+                      </div>
                     </div>
                   </div>
-                </div>
 
-                <div className="flex items-center justify-end gap-2 pt-2 border-t border-[#D5DEE8] dark:border-slate-800/80">
-                  <button
-                    type="button"
-                    onClick={() => handleCopyPreExpiryReminder(item)}
-                    className="px-2.5 py-1.5 rounded-lg bg-[#F8FAFC] hover:bg-[#E2E8F0] text-[#334155] border border-[#CBD5E1] dark:bg-slate-800 dark:hover:bg-slate-700 dark:text-slate-200 dark:border-slate-700 text-xs font-semibold flex items-center gap-1 transition cursor-pointer whitespace-nowrap"
-                  >
-                    {copiedReminderKey === item.key ? (
-                      <>
-                        <Check className="w-3.5 h-3.5 text-[#166534] dark:text-emerald-400" />
-                        <span className="text-[#166534] dark:text-emerald-400">Copied</span>
-                      </>
-                    ) : (
-                      <>
-                        <Copy className="w-3.5 h-3.5 text-[#475569] dark:text-slate-300" />
-                        <span>Copy Message</span>
-                      </>
-                    )}
-                  </button>
+                  <div className="flex items-center justify-end gap-2 pt-2 border-t border-[#D5DEE8] dark:border-slate-800/80">
+                    <button
+                      type="button"
+                      onClick={() => handleCopyPreExpiryReminder(item)}
+                      className="px-2.5 py-1.5 rounded-lg bg-[#F8FAFC] hover:bg-[#E2E8F0] text-[#334155] border border-[#CBD5E1] dark:bg-slate-800 dark:hover:bg-slate-700 dark:text-slate-200 dark:border-slate-700 text-xs font-semibold flex items-center gap-1 transition cursor-pointer whitespace-nowrap"
+                    >
+                      {copiedReminderKey === item.key ? (
+                        <>
+                          <Check className="w-3.5 h-3.5 text-[#166534] dark:text-emerald-400" />
+                          <span className="text-[#166534] dark:text-emerald-400">Copied</span>
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="w-3.5 h-3.5 text-[#475569] dark:text-slate-300" />
+                          <span>Copy Message</span>
+                        </>
+                      )}
+                    </button>
 
-                  <button
-                    type="button"
-                    onClick={() => handleSendPreExpiryReminder(item)}
-                    className="px-3 py-1.5 rounded-lg bg-[#ECFDF5] hover:bg-[#D1FAE5] text-[#065F46] border border-[#A7F3D0] dark:bg-emerald-600 dark:hover:bg-emerald-500 dark:text-white dark:border-transparent font-semibold text-xs flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap"
-                  >
-                    <Send className="w-3.5 h-3.5 text-[#065F46] dark:text-white" />
-                    <span>Send WhatsApp Reminder</span>
-                  </button>
+                    <button
+                      type="button"
+                      onClick={() => handleSendPreExpiryReminder(item)}
+                      className="px-3 py-1.5 rounded-lg bg-[#ECFDF5] hover:bg-[#D1FAE5] text-[#065F46] border border-[#A7F3D0] dark:bg-emerald-600 dark:hover:bg-emerald-500 dark:text-white dark:border-transparent font-semibold text-xs flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap"
+                    >
+                      <Send className="w-3.5 h-3.5 text-[#065F46] dark:text-white" />
+                      <span>Send WhatsApp Reminder</span>
+                    </button>
+                  </div>
                 </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         )}
       </div>
@@ -2320,6 +2589,17 @@ export const BillingView: React.FC<BillingViewProps> = ({
             const hasGrace = !isPaid && hasSubscriberActiveGrace(clientMatch);
             const graceIso = hasGrace ? getSubscriberGraceUntilIso(clientMatch) : null;
             const isShifted = !isPaid && isSubscriberShiftedNextMonth(clientMatch, inv);
+            const unameKey = (inv.subscriber_username || '').trim().toLowerCase();
+            const rowPrevArrears = !isPaid
+              ? computeSubscriberPreviousArrears({
+                  subscriberUsername: inv.subscriber_username,
+                  invoices: unpaidInvoicesByUsername[unameKey] || [],
+                  excludeInvoiceId: inv.id,
+                  excludeInvoiceNo: inv.invoice_no,
+                  targetDueDateYmd: inv.due_date,
+                  targetCreatedAt: inv.created_at,
+                }).previousArrears
+              : 0;
 
             return (
               <div
@@ -2409,7 +2689,15 @@ export const BillingView: React.FC<BillingViewProps> = ({
                     </span>
                   </div>
                   <div className="min-w-0 col-span-2 flex items-center justify-between pt-1.5 border-t border-slate-800/80">
-                    <span className="font-semibold text-amber-300">Remaining Balance</span>
+                    <div>
+                      <span className="font-semibold text-amber-300 block">Remaining Balance</span>
+                      {rowPrevArrears > 0 && (
+                        <span className="text-[10px] font-mono text-rose-400 font-semibold block">
+                          Prev Due: +Rs. {rowPrevArrears.toLocaleString()} · Total Payable:{' '}
+                          {formatCurrency(balanceDue + rowPrevArrears, 0)}
+                        </span>
+                      )}
+                    </div>
                     <span
                       className={`font-mono font-bold text-sm ${
                         balanceDue > 0 ? 'text-amber-400' : 'text-emerald-400'
@@ -2419,8 +2707,29 @@ export const BillingView: React.FC<BillingViewProps> = ({
                     </span>
                   </div>
                   <div className="min-w-0 pt-1 border-t border-slate-800/80">
-                    <span className="text-[11px] text-slate-400 block">Due Date</span>
-                    <span className="font-mono text-slate-200">{inv.due_date}</span>
+                    <span className="text-[11px] text-slate-400 block">Due / Paid Date</span>
+                    <span className="font-mono text-slate-200 block">Due: {inv.due_date}</span>
+                    {(isPaid || isPartial) && (inv.payment_date || inv.paid_at) && (
+                      <div className="flex items-center gap-1.5 mt-0.5">
+                        <span className="font-mono text-[11px] text-emerald-400">
+                          Paid: {formatShortPktDate(inv.payment_date || inv.paid_at)}
+                        </span>
+                        {(perms.edit_delete_invoice || perms.collect_fee) && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setQuickEditDateInvoice(inv);
+                              setQuickDateInput(getInvoicePaymentDateKey(inv) || getTodayPktDateKey());
+                              setQuickDateError(null);
+                            }}
+                            className="p-0.5 rounded text-cyan-400 hover:text-cyan-300 cursor-pointer"
+                            title="Edit Payment Received Date"
+                          >
+                            <Calendar className="w-3 h-3" />
+                          </button>
+                        )}
+                      </div>
+                    )}
                   </div>
                   <div className="min-w-0 pt-1 border-t border-slate-800/80 text-right">
                     <span className="text-[11px] text-slate-400 block">Agent</span>
@@ -2657,7 +2966,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
                       sortField === 'due_date' ? 'text-cyan-300 font-bold' : 'text-slate-400 hover:text-cyan-300'
                     }`}
                   >
-                    <span>Due Date</span>
+                    <span>Due / Paid Date</span>
                     {renderSortIndicator('due_date')}
                   </button>
                 </th>
@@ -2741,6 +3050,17 @@ export const BillingView: React.FC<BillingViewProps> = ({
                   const hasGrace = !isPaidRow && hasSubscriberActiveGrace(clientMatch);
                   const graceIso = hasGrace ? getSubscriberGraceUntilIso(clientMatch) : null;
                   const isShifted = !isPaidRow && isSubscriberShiftedNextMonth(clientMatch, inv);
+                  const rowUnameKey = (inv.subscriber_username || '').trim().toLowerCase();
+                  const rowPrevArrears = !isPaidRow
+                    ? computeSubscriberPreviousArrears({
+                        subscriberUsername: inv.subscriber_username,
+                        invoices: unpaidInvoicesByUsername[rowUnameKey] || [],
+                        excludeInvoiceId: inv.id,
+                        excludeInvoiceNo: inv.invoice_no,
+                        targetDueDateYmd: inv.due_date,
+                        targetCreatedAt: inv.created_at,
+                      }).previousArrears
+                    : 0;
 
                   return (
                     <tr
@@ -2808,7 +3128,28 @@ export const BillingView: React.FC<BillingViewProps> = ({
                         )}
                       </td>
                       <td className="py-2 px-2.5 text-slate-300 font-mono text-[11px] whitespace-nowrap">
-                        {inv.due_date}
+                        <div>Due: {inv.due_date}</div>
+                        {(isPaidRow || isPartial) && (inv.payment_date || inv.paid_at) && (
+                          <div className="flex items-center gap-1 mt-0.5 text-[10px] text-emerald-400">
+                            <span>Paid: {formatShortPktDate(inv.payment_date || inv.paid_at)}</span>
+                            {(perms.edit_delete_invoice || perms.collect_fee) && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setQuickEditDateInvoice(inv);
+                                  setQuickDateInput(
+                                    getInvoicePaymentDateKey(inv) || getTodayPktDateKey()
+                                  );
+                                  setQuickDateError(null);
+                                }}
+                                className="p-0.5 rounded hover:bg-slate-800 text-cyan-400 hover:text-cyan-300 transition cursor-pointer"
+                                title="Edit Payment Received Date"
+                              >
+                                <Calendar className="w-3 h-3" />
+                              </button>
+                            )}
+                          </div>
+                        )}
                       </td>
                       <td className="py-2 px-2.5 text-right whitespace-nowrap">
                         <div className="font-mono font-bold text-white text-xs">
@@ -2831,6 +3172,12 @@ export const BillingView: React.FC<BillingViewProps> = ({
                             <>Bal: {formatCurrency(balanceDue, 0)}</>
                           )}
                         </div>
+                        {!isPaidRow && rowPrevArrears > 0 && (
+                          <div className="text-[10px] font-mono font-semibold text-rose-400 mt-0.5">
+                            Prev Due: +Rs. {rowPrevArrears.toLocaleString()} · Total:{' '}
+                            {formatCurrency(balanceDue + rowPrevArrears, 0)}
+                          </div>
+                        )}
                       </td>
                       <td className="py-2 px-2 text-center whitespace-nowrap">
                         {displayStatus === 'PAID' ? (
@@ -3200,6 +3547,34 @@ export const BillingView: React.FC<BillingViewProps> = ({
                         {formatCurrency(remainingDue)}
                       </span>
                     </div>
+                    {(() => {
+                      const unameKey = (selectedInvoice.subscriber_username || '').trim().toLowerCase();
+                      const modalPrevArrears = computeSubscriberPreviousArrears({
+                        subscriberUsername: selectedInvoice.subscriber_username,
+                        invoices: unpaidInvoicesByUsername[unameKey] || [],
+                        excludeInvoiceId: selectedInvoice.id,
+                        excludeInvoiceNo: selectedInvoice.invoice_no,
+                        targetDueDateYmd: selectedInvoice.due_date,
+                        targetCreatedAt: selectedInvoice.created_at,
+                      }).previousArrears;
+                      if (modalPrevArrears <= 0) return null;
+                      return (
+                        <div className="pt-1.5 border-t border-slate-800/80 space-y-1 text-xs">
+                          <div className="flex justify-between items-center gap-2">
+                            <span className="text-rose-300 shrink-0">Prior Unpaid Arrears:</span>
+                            <span className="text-rose-400 font-mono font-semibold">
+                              +Rs. {modalPrevArrears.toLocaleString()}
+                            </span>
+                          </div>
+                          <div className="flex justify-between items-center gap-2 font-bold">
+                            <span className="text-amber-200 shrink-0">Total Combined Balance:</span>
+                            <span className="text-amber-300 font-mono">
+                              {formatCurrency(remainingDue + modalPrevArrears)}
+                            </span>
+                          </div>
+                        </div>
+                      );
+                    })()}
                   </div>
 
                   {/* Payment Input Field */}
@@ -3290,6 +3665,23 @@ export const BillingView: React.FC<BillingViewProps> = ({
                       <option value="EasyPaisa">EasyPaisa</option>
                       <option value="Bank Transfer">Bank Transfer</option>
                     </select>
+                  </div>
+
+                  {/* Selectable Payment Received Date */}
+                  <div className="w-full min-w-0">
+                    <label className="block text-xs font-medium text-emerald-300 mb-1">
+                      Payment Received Date (PKT)
+                    </label>
+                    <input
+                      type="date"
+                      required
+                      value={paymentReceivedDate}
+                      onChange={(e) => setPaymentReceivedDate(e.target.value)}
+                      className="w-full min-w-0 px-3 py-2.5 bg-slate-900 border border-emerald-700/70 rounded-xl text-base text-emerald-200 font-mono focus:outline-none focus:border-emerald-500"
+                    />
+                    <p className="text-[11px] text-slate-400 mt-1">
+                      Defaults to today (PKT). Change if payment was received on an earlier date.
+                    </p>
                   </div>
 
                   {willBeFullyPaid && (
@@ -3530,6 +3922,21 @@ export const BillingView: React.FC<BillingViewProps> = ({
                   </div>
                 </div>
 
+                {(editStatus === 'PAID' || editStatus === 'PARTIAL') && (
+                  <div className="w-full min-w-0">
+                    <label className="block text-xs font-medium text-emerald-300 mb-1">
+                      Payment Received Date (PKT)
+                    </label>
+                    <input
+                      type="date"
+                      required
+                      value={editPaymentDate}
+                      onChange={(e) => setEditPaymentDate(e.target.value)}
+                      className="w-full min-w-0 px-3 py-2 bg-slate-900 border border-emerald-700/70 rounded-xl text-base text-emerald-200 font-mono focus:outline-none focus:border-emerald-500"
+                    />
+                  </div>
+                )}
+
                 <div className="w-full min-w-0">
                   <label className="block text-xs font-medium text-slate-300 mb-1">
                     Assigned Field Recovery Agent
@@ -3741,6 +4148,123 @@ export const BillingView: React.FC<BillingViewProps> = ({
         progressLabel={bulkReceiveProgress}
         onConfirm={handleConfirmBulkReceive}
       />
+
+      {/* Quick Edit Payment Received Date Modal */}
+      {quickEditDateInvoice &&
+        typeof document !== 'undefined' &&
+        ReactDOM.createPortal(
+          <div
+            style={{
+              position: 'fixed',
+              top: 0,
+              left: 0,
+              right: 0,
+              bottom: 0,
+              width: '100vw',
+              height: '100dvh',
+              zIndex: 999999,
+            }}
+            className="bg-black/85 backdrop-blur-sm flex items-center justify-center p-3 overflow-y-auto font-sans"
+          >
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                if (!isValidYmdDate(quickDateInput)) {
+                  setQuickDateError('Please choose a valid YYYY-MM-DD payment received date.');
+                  return;
+                }
+                setIsSavingQuickDate(true);
+                setQuickDateError(null);
+                try {
+                  await updatePaymentReceivedDateViaApi({
+                    invoiceId: quickEditDateInvoice.id,
+                    paymentDateYmd: quickDateInput,
+                  });
+                  const invNo = quickEditDateInvoice.invoice_no;
+                  const savedYmd = quickDateInput;
+                  setQuickEditDateInvoice(null);
+                  await fetchInvoices();
+                  setActionNotice(
+                    `Payment received date for Invoice #${invNo} updated to ${savedYmd}.`
+                  );
+                  setTimeout(() => setActionNotice(null), 6000);
+                } catch (err: any) {
+                  setQuickDateError(err?.message || 'Failed to update payment received date.');
+                } finally {
+                  setIsSavingQuickDate(false);
+                }
+              }}
+              style={{ width: '100%', maxWidth: '380px' }}
+              className="rounded-2xl p-5 bg-[#111A2E] border border-slate-700 shadow-2xl space-y-4 text-xs"
+            >
+              <div className="flex items-start justify-between gap-2 pb-3 border-b border-slate-800">
+                <div className="flex items-center gap-2.5">
+                  <div className="p-2 rounded-xl bg-cyan-950 border border-cyan-700/60 text-cyan-400">
+                    <Calendar className="w-4 h-4" />
+                  </div>
+                  <div>
+                    <h3 className="text-sm font-bold text-white">Edit Payment Received Date</h3>
+                    <p className="text-[11px] font-mono text-slate-400">
+                      #{quickEditDateInvoice.invoice_no} • @{quickEditDateInvoice.subscriber_username}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={isSavingQuickDate}
+                  onClick={() => setQuickEditDateInvoice(null)}
+                  className="text-slate-400 hover:text-white cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              {quickDateError && (
+                <div className="p-2.5 rounded-lg bg-rose-950/90 border border-rose-700 text-rose-200 flex items-center gap-2">
+                  <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
+                  <span>{quickDateError}</span>
+                </div>
+              )}
+
+              <div>
+                <label className="block text-slate-300 font-semibold mb-1.5">
+                  Payment Received Date (PKT)
+                </label>
+                <input
+                  type="date"
+                  required
+                  disabled={isSavingQuickDate}
+                  value={quickDateInput}
+                  onChange={(e) => setQuickDateInput(e.target.value)}
+                  className="w-full px-3 py-2.5 bg-slate-900 border border-slate-700 rounded-xl text-sm font-mono text-white focus:outline-none focus:border-cyan-500"
+                />
+                <p className="text-[11px] text-slate-400 mt-1.5">
+                  Updates invoice and receipt timestamps in PostgreSQL and syncs KPI totals &amp; reports immediately.
+                </p>
+              </div>
+
+              <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-800">
+                <button
+                  type="button"
+                  disabled={isSavingQuickDate}
+                  onClick={() => setQuickEditDateInvoice(null)}
+                  className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 font-semibold cursor-pointer disabled:opacity-50"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={isSavingQuickDate}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-cyan-600 hover:bg-cyan-500 text-slate-950 font-bold cursor-pointer disabled:opacity-50 whitespace-nowrap shrink-0"
+                >
+                  {isSavingQuickDate && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                  <span>Save Date</span>
+                </button>
+              </div>
+            </form>
+          </div>,
+          document.body
+        )}
 
       {/* Payment Accounts & WhatsApp Billing Center Drawer */}
       <WhatsAppBillingCenter

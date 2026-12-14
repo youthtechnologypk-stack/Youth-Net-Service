@@ -1,8 +1,10 @@
-export type DateFilterMode = 'month' | 'range' | 'all';
+export type DateFilterMode = 'day' | 'month' | 'range' | 'all';
 
 export interface DateFilterState {
   mode: DateFilterMode;
-  /** YYYY-MM format, e.g. '2026-11' */
+  /** YYYY-MM-DD format for single-day PKT filter */
+  day?: string;
+  /** YYYY-MM format, e.g. '2026-12' */
   month: string;
   /** YYYY-MM-DD format */
   startDate: string;
@@ -11,18 +13,11 @@ export interface DateFilterState {
 }
 
 export function getTodayDateInputValue(): string {
-  const now = new Date();
-  const y = now.getFullYear();
-  const m = String(now.getMonth() + 1).padStart(2, '0');
-  const d = String(now.getDate()).padStart(2, '0');
-  return `${y}-${m}-${d}`;
+  return getTodayPktDateKey();
 }
 
 export function getCurrentMonthInputValue(): string {
-  const now = new Date();
-  const y = now.getFullYear();
-  const m = String(now.getMonth() + 1).padStart(2, '0');
-  return `${y}-${m}`;
+  return getCurrentPktMonthKey();
 }
 
 export function getMonthStartDateInputValue(monthStr?: string): string {
@@ -31,19 +26,21 @@ export function getMonthStartDateInputValue(monthStr?: string): string {
 }
 
 export function createDefaultDateFilter(mode: DateFilterMode = 'month'): DateFilterState {
-  const currentMonth = getCurrentMonthInputValue();
+  const today = getTodayPktDateKey();
+  const currentMonth = getCurrentPktMonthKey();
   return {
     mode,
+    day: today,
     month: currentMonth,
     startDate: getMonthStartDateInputValue(currentMonth),
-    endDate: getTodayDateInputValue(),
+    endDate: today,
   };
 }
 
 /**
  * Parses a date string into local Date components safely:
  * - Date-only 'YYYY-MM-DD' is anchored at local noon to prevent UTC timezone day shifts.
- * - Full ISO timestamps are parsed into local Date.
+ * - Full ISO timestamps are parsed into Date.
  */
 export function parseFlexibleDate(raw?: string | null): Date | null {
   if (!raw) return null;
@@ -55,7 +52,7 @@ export function parseFlexibleDate(raw?: string | null): Date | null {
     const year = Number(dateOnlyMatch[1]);
     const month = Number(dateOnlyMatch[2]);
     const day = Number(dateOnlyMatch[3]);
-    const d = new Date(year, month - 1, day, 12, 0, 0, 0);
+    const d = new Date(Date.UTC(year, month - 1, day, 7, 0, 0, 0));
     return isNaN(d.getTime()) ? null : d;
   }
 
@@ -64,21 +61,16 @@ export function parseFlexibleDate(raw?: string | null): Date | null {
 }
 
 export function toLocalYearMonthKey(date: Date): string {
-  const y = date.getFullYear();
-  const m = String(date.getMonth() + 1).padStart(2, '0');
-  return `${y}-${m}`;
+  return getPktDateParts(date).ym;
 }
 
 export function toLocalDateKey(date: Date): string {
-  const y = date.getFullYear();
-  const m = String(date.getMonth() + 1).padStart(2, '0');
-  const d = String(date.getDate()).padStart(2, '0');
-  return `${y}-${m}-${d}`;
+  return getPktDateParts(date).ymd;
 }
 
 /**
  * Checks whether a single candidate date string (or any of an array of candidate dates)
- * matches the active DateFilterState.
+ * matches the active DateFilterState in Asia/Karachi (PKT) timezone.
  */
 export function matchesDateFilter(
   candidates: string | null | undefined | Array<string | null | undefined>,
@@ -87,20 +79,22 @@ export function matchesDateFilter(
   if (filter.mode === 'all') return true;
 
   const list = Array.isArray(candidates) ? candidates : [candidates];
-  const validDates = list
-    .map((raw) => ({ raw: raw ? String(raw).trim() : '', parsed: parseFlexibleDate(raw) }))
-    .filter((item): item is { raw: string; parsed: Date } => item.parsed !== null);
+  const validPktKeys = list
+    .map((raw) => toPktDateKey(raw))
+    .filter((ymd): ymd is string => Boolean(ymd));
 
-  if (validDates.length === 0) return false;
+  if (validPktKeys.length === 0) return false;
+
+  if (filter.mode === 'day') {
+    const targetDay = (filter.day || getTodayPktDateKey()).trim();
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(targetDay)) return true;
+    return validPktKeys.some((ymd) => ymd === targetDay);
+  }
 
   if (filter.mode === 'month') {
     const targetMonth = (filter.month || '').trim();
     if (!/^\d{4}-\d{2}$/.test(targetMonth)) return true;
-
-    return validDates.some(({ raw, parsed }) => {
-      if (raw.startsWith(targetMonth)) return true;
-      return toLocalYearMonthKey(parsed) === targetMonth;
-    });
+    return validPktKeys.some((ymd) => ymd.slice(0, 7) === targetMonth);
   }
 
   if (filter.mode === 'range') {
@@ -108,21 +102,10 @@ export function matchesDateFilter(
     const hasEnd = Boolean(filter.endDate && /^\d{4}-\d{2}-\d{2}$/.test(filter.endDate));
     if (!hasStart && !hasEnd) return true;
 
-    let startMs = -Infinity;
-    let endMs = Infinity;
-
-    if (hasStart) {
-      const [sy, sm, sd] = filter.startDate.split('-').map(Number);
-      startMs = new Date(sy, sm - 1, sd, 0, 0, 0, 0).getTime();
-    }
-    if (hasEnd) {
-      const [ey, em, ed] = filter.endDate.split('-').map(Number);
-      endMs = new Date(ey, em - 1, ed, 23, 59, 59, 999).getTime();
-    }
-
-    return validDates.some(({ parsed }) => {
-      const ts = parsed.getTime();
-      return ts >= startMs && ts <= endMs;
+    return validPktKeys.some((ymd) => {
+      if (hasStart && ymd < filter.startDate) return false;
+      if (hasEnd && ymd > filter.endDate) return false;
+      return true;
     });
   }
 
@@ -131,11 +114,13 @@ export function matchesDateFilter(
 
 export function describeDateFilter(filter: DateFilterState): string {
   if (filter.mode === 'all') return 'All Time';
+  if (filter.mode === 'day') {
+    const target = filter.day || getTodayPktDateKey();
+    return formatPktDateLabel(target);
+  }
   if (filter.mode === 'month') {
     if (!/^\d{4}-\d{2}$/.test(filter.month)) return 'Selected Month';
-    const [y, m] = filter.month.split('-').map(Number);
-    const d = new Date(y, m - 1, 1);
-    return d.toLocaleDateString('en-US', { month: 'short', year: 'numeric' });
+    return formatPktMonthLabel(filter.month);
   }
   const s = filter.startDate || '...';
   const e = filter.endDate || '...';
@@ -242,4 +227,66 @@ export function formatPktMonthLabel(ym: string): string {
     year: 'numeric',
   });
 }
+
+export function isValidYmdDate(raw?: string | null): boolean {
+  if (!raw) return false;
+  const trimmed = String(raw).trim();
+  const match = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!match) return false;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return false;
+  const dt = new Date(Date.UTC(year, month - 1, day, 12, 0, 0));
+  return (
+    !Number.isNaN(dt.getTime()) &&
+    dt.getUTCFullYear() === year &&
+    dt.getUTCMonth() === month - 1 &&
+    dt.getUTCDate() === day
+  );
+}
+
+/**
+ * Anchors a YYYY-MM-DD date to 12:00 PM Asia/Karachi (+05:00) in UTC ISO format
+ * so converting back with toPktDateKey() never drifts across day boundaries.
+ */
+export function pktYmdToIsoTimestamp(ymd?: string | null): string {
+  const clean = String(ymd || '').trim().slice(0, 10);
+  const validYmd = isValidYmdDate(clean) ? clean : getTodayPktDateKey();
+  const parsed = new Date(`${validYmd}T12:00:00+05:00`);
+  if (!Number.isNaN(parsed.getTime())) {
+    return parsed.toISOString();
+  }
+  return new Date().toISOString();
+}
+
+/**
+ * Formats a date or ISO timestamp as "05 Dec 2026" in PKT timezone.
+ */
+export function formatShortPktDate(raw?: string | null): string {
+  const ymd = toPktDateKey(raw);
+  if (!ymd) return '—';
+  const match = ymd.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!match) return ymd;
+  const d = new Date(Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3]), 7, 0, 0));
+  return d.toLocaleDateString('en-GB', {
+    timeZone: PKT_TIMEZONE,
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+  });
+}
+
+/**
+ * Extracts the canonical PKT YYYY-MM-DD payment receipt date from an invoice
+ * (`payment_date` prioritized over `paid_at`).
+ */
+export function getInvoicePaymentDateKey(inv?: {
+  payment_date?: string | null;
+  paid_at?: string | null;
+} | null): string | null {
+  if (!inv) return null;
+  return toPktDateKey(inv.payment_date) || toPktDateKey(inv.paid_at);
+}
+
 

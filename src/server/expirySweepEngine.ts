@@ -20,6 +20,7 @@ import {
   upsertOrigPkgComment,
 } from '../lib/mikrotikProfileSync';
 import { baileysManager } from './baileysManager';
+import { computeSubscriberPreviousArrears } from '../lib/billingArrears';
 
 export {
   DEFAULT_ISP_BILLING_SETTINGS,
@@ -698,6 +699,7 @@ export async function runExpirySweep(
                 phone: sub.phone,
                 packageName: packageLabel,
                 amountDue,
+                previousUnpaidBalance: 0,
                 dueDate: expiryDateLabel,
                 expiryDate: expiryDateLabel,
                 daysRemaining,
@@ -849,6 +851,7 @@ export async function runExpirySweep(
               phone: sub.phone,
               packageName: packageLabel,
               amountDue,
+              previousUnpaidBalance: 0,
               dueDate: dueDateYmd,
               graceDate: graceDateYmd,
               expiryDate: graceDateYmd,
@@ -1018,6 +1021,7 @@ export async function runExpirySweep(
                 phone: sub.phone,
                 packageName: backupProfile,
                 amountDue,
+                previousUnpaidBalance: 0,
               },
             })
             .catch(() => {});
@@ -1327,12 +1331,12 @@ export async function runAutoBillingCycle(options?: {
     if (invErr) errors.push(`Invoices query warning: ${invErr.message}`);
 
     // Build per-subscriber duplicate detection index:
-    // - Open unpaid/due monthly invoices
+    // - Open unpaid/due invoices per billing month (prior-month overdue invoices don't block current cycle)
     // - Existing billing cycle months (YYYY-MM)
     // - Existing invoice due dates (UTC ms for ±10 day window check)
-    const openNonMaterialByUser = new Set<string>();
     const existingMonthsByUser = new Set<string>();
     const existingDueMsByUser = new Map<string, number[]>();
+    const openInvoicesByUser = new Map<string, Array<Record<string, any>>>();
 
     for (const inv of (existingInvoices || []) as Array<Record<string, any>>) {
       const uname = String(inv.subscriber_username || '').trim().toLowerCase();
@@ -1343,7 +1347,9 @@ export async function runAutoBillingCycle(options?: {
       const st = String(inv.status || '').toUpperCase();
       const bal = Math.max(0, (Number(inv.amount) || 0) - (Number(inv.paid_amount) || 0));
       if (st !== 'PAID' && st !== 'CANCELLED' && bal > 0) {
-        openNonMaterialByUser.add(uname);
+        const list = openInvoicesByUser.get(uname) || [];
+        list.push(inv);
+        openInvoicesByUser.set(uname, list);
       }
 
       const dueYmd = extractYmdString(inv.due_date);
@@ -1405,7 +1411,6 @@ export async function runAutoBillingCycle(options?: {
       );
 
       if (
-        openNonMaterialByUser.has(uname) ||
         existingMonthsByUser.has(targetMonthKey) ||
         hasWithinTenDays
       ) {
@@ -1439,6 +1444,18 @@ export async function runAutoBillingCycle(options?: {
       const anchorDay = computeBillingAnchorDay(sub as any);
       const subTenantId = String(sub.tenant_id || cleanTenantFilter || 'youth-net').trim().toLowerCase();
 
+      const { previousArrears } = computeSubscriberPreviousArrears({
+        subscriberUsername: uname,
+        invoices: openInvoicesByUser.get(uname) || [],
+        excludeInvoiceNo: invoiceNo,
+        targetDueDateYmd: expiryYmd,
+      });
+
+      const autoNotes =
+        previousArrears > 0
+          ? `Auto-generated pre-expiry cycle bill. Previous unpaid balance: Rs. ${previousArrears.toLocaleString()}.`
+          : undefined;
+
       const { error: insertErr } = await safeInsertDueInvoiceServer(supabase, {
         tenant_id: subTenantId,
         invoice_no: invoiceNo,
@@ -1458,6 +1475,7 @@ export async function runAutoBillingCycle(options?: {
         package_name: pkgName,
         dealer_id: sub.dealer_id || null,
         sub_dealer_id: sub.sub_dealer_id || null,
+        notes: autoNotes,
         created_at: nowIso,
       });
 
@@ -1469,7 +1487,6 @@ export async function runAutoBillingCycle(options?: {
 
       invoicesGenerated++;
       totalBilled += finalPayable;
-      openNonMaterialByUser.add(uname);
       existingMonthsByUser.add(targetMonthKey);
       existingDates.push(expUtcMs);
       existingDueMsByUser.set(uname, existingDates);
@@ -1492,6 +1509,7 @@ export async function runAutoBillingCycle(options?: {
               discountAmount: discount,
               amountDue: finalPayable,
               totalAmount: finalPayable,
+              previousUnpaidBalance: previousArrears,
               dueDate: expiryYmd,
               expiryDate: expiryYmd,
               daysRemaining: Math.max(0, daysUntilExpiry),

@@ -116,6 +116,11 @@ import {
   normalizeTicketPriority,
   runAnniversaryInvoicingCron,
 } from '../lib/anniversaryBilling';
+import {
+  createExpenseViaApi,
+  fetchExpensesFromApi,
+} from '../lib/expensesLedgerClient';
+import { getTodayPktDateKey } from '../lib/dateFilter';
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -412,7 +417,6 @@ function getInitialRouters(): MikrotikRouter[] {
 const STORAGE_KEY_INVOICES = 'youthnet_invoices';
 const STORAGE_KEY_TICKETS = 'youthnet_tickets';
 const STORAGE_KEY_OUTAGES = 'youthnet_outages';
-const STORAGE_KEY_EXPENSES = 'youthnet_expenses';
 const STORAGE_KEY_CASH_HANDOVERS = 'youthnet_cash_handovers';
 const STORAGE_KEY_SALARY_TX = 'youthnet_salary_transactions';
 
@@ -453,14 +457,6 @@ function getInitialOutages(): AreaOutage[] {
 }
 
 function getInitialExpenses(): IspExpense[] {
-  if (typeof window === 'undefined') return [];
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY_EXPENSES);
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed)) return parsed;
-    }
-  } catch {}
   return [];
 }
 
@@ -747,9 +743,9 @@ export const ISPProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
   useEffect(() => {
     try {
-      localStorage.setItem(STORAGE_KEY_EXPENSES, JSON.stringify(expenses));
+      localStorage.removeItem('youthnet_expenses');
     } catch {}
-  }, [expenses]);
+  }, []);
 
   useEffect(() => {
     try {
@@ -929,9 +925,66 @@ export const ISPProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       }
     };
 
+    const fetchSupabaseExpenses = async () => {
+      try {
+        const res = await fetchExpensesFromApi({ mode: 'all' });
+        if (!res.tableMissing && Array.isArray(res.expenses)) {
+          setExpenses(
+            res.expenses.map((row) => ({
+              id: String(row.id || ''),
+              title: row.title,
+              category: (String(row.expense_category || 'OTHER').toLowerCase() as any),
+              amount: Number(row.amount) || 0,
+              date: row.expense_date,
+              paidTo: row.vendor_or_payee || 'Office Cashier',
+              paymentMode:
+                row.payment_method === 'BANK_TRANSFER' || row.payment_method === 'JAZZCASH_EASYPAISA'
+                  ? 'bank_transfer'
+                  : 'cash',
+              receiptReference: '',
+              notes: row.notes || undefined,
+            }))
+          );
+          return;
+        }
+      } catch {
+        // Fallback to direct Supabase query if API proxy unavailable
+      }
+      try {
+        const { data } = await supabase
+          .from('isp_expenses')
+          .select('*')
+          .order('expense_date', { ascending: false });
+        if (Array.isArray(data)) {
+          setExpenses(
+            data
+              .filter((r: any) => String(r.expense_category || '').toUpperCase() !== 'AGENT_COMMISSION')
+              .map((row: any) => ({
+                id: String(row.id || ''),
+                title: row.title || '',
+                category: (String(row.expense_category || 'OTHER').toLowerCase() as any),
+                amount: Number(row.amount) || 0,
+                date: row.expense_date || getTodayPktDateKey(),
+                paidTo: row.vendor_or_payee || 'Office Cashier',
+                paymentMode:
+                  row.payment_method === 'BANK_TRANSFER' ||
+                  row.payment_method === 'JAZZCASH_EASYPAISA'
+                    ? 'bank_transfer'
+                    : 'cash',
+                receiptReference: '',
+                notes: row.notes || undefined,
+              }))
+          );
+        }
+      } catch {
+        // leave empty on uninitialized DB
+      }
+    };
+
     fetchSupabaseInvoices();
     fetchSupabaseTickets();
     fetchSupabaseUsers();
+    void fetchSupabaseExpenses();
 
     // Enable Supabase Realtime Subscriptions
     const realtimeChannel = supabase
@@ -977,6 +1030,7 @@ export const ISPProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       })
       .on('postgres_changes', { event: '*', schema: 'public', table: 'isp_expenses' }, () => {
         fetchSupabaseUsers();
+        void fetchSupabaseExpenses();
       })
       .subscribe();
 
@@ -3520,18 +3574,6 @@ export const ISPProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
     setSalaryTransactions((prev) => [newTx, ...prev]);
 
-    // Record as ISP expense
-    addExpense({
-      title: `Salary Advance Disbursed: ${targetAgent.name}`,
-      category: 'staff_salaries',
-      amount,
-      paidTo: targetAgent.name,
-      date: now.toISOString().split('T')[0],
-      paymentMode: paymentMethod === 'cash' ? 'cash' : 'bank_transfer',
-      receiptReference: txNum,
-      notes: `Advance salary: ${notes}`,
-    });
-
     const outstanding = targetAgent.advanceSalaryTaken + amount - targetAgent.advanceSalaryReturned;
 
     if (UUID_REGEX.test(agentId)) {
@@ -3722,18 +3764,6 @@ export const ISPProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
     setSalaryTransactions((prev) => [newTx, ...prev]);
 
-    // Record in ISP Expenses
-    addExpense({
-      title: `Salary Disbursed: ${targetAgent.name} (${month})`,
-      category: 'staff_salaries',
-      amount: netAmount,
-      paidTo: targetAgent.name,
-      date: now.toISOString().split('T')[0],
-      paymentMode: paymentMethod === 'cash' ? 'cash' : 'bank_transfer',
-      receiptReference: txNum,
-      notes: `Net Salary for ${month}. Gross: ${formatCurrency(targetAgent.baseSalary)}, Advance Deducted: ${formatCurrency(deduction)}`,
-    });
-
     if (UUID_REGEX.test(agentId)) {
       if (deductAdvance) {
         await supabase
@@ -3742,13 +3772,30 @@ export const ISPProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           .eq('id', agentId);
       }
 
-      await supabase.from('agent_cash_transactions').insert([
+      const { data: insertedSal } = await supabase
+        .from('agent_cash_transactions')
+        .insert([
+          {
+            agent_id: agentId,
+            agent_name: targetAgent.name,
+            transaction_type: 'SALARY_PAYOUT',
+            amount: netAmount,
+            notes: `${txNum} (${month}) · Base ${targetAgent.baseSalary}, Advance Deducted ${deduction}: ${notes}`,
+            created_at: now.toISOString(),
+          },
+        ])
+        .select('id')
+        .single();
+
+      const salTag = insertedSal?.id ? `[sal_tx_id:${insertedSal.id}] ` : '';
+      await supabase.from('isp_commission_payouts').insert([
         {
-          agent_id: agentId,
           agent_name: targetAgent.name,
-          transaction_type: 'SALARY_PAYOUT',
+          agent_username: null,
           amount: netAmount,
-          notes: `${txNum} (${month}) · Base ${targetAgent.baseSalary}, Advance Deducted ${deduction}: ${notes}`,
+          status: 'PAID',
+          payout_date: getTodayPktDateKey(),
+          notes: `${salTag}[Salary Payout] ${txNum} (${month}) · Net Salary`,
           created_at: now.toISOString(),
         },
       ]);
@@ -4550,13 +4597,42 @@ export const ISPProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     });
   };
 
-  // Add Expense
+  // Add Expense — persists directly to PostgreSQL via POST /api/expenses (never localStorage-only)
   const addExpense = (expense: Omit<IspExpense, 'id'>) => {
-    const newExp: IspExpense = {
-      ...expense,
-      id: `exp-${Date.now()}`,
-    };
-    setExpenses((prev) => [newExp, ...prev]);
+    const tempId = `exp-pending-${Date.now()}`;
+    const optimistic: IspExpense = { ...expense, id: tempId };
+    setExpenses((prev) => [optimistic, ...prev]);
+
+    void createExpenseViaApi({
+      title: expense.title,
+      category: expense.category,
+      expense_category: expense.category,
+      amount: expense.amount,
+      expense_date: expense.date || getTodayPktDateKey(),
+      paid_by: expense.paidTo,
+      vendor_or_payee: expense.paidTo,
+      payment_method: expense.paymentMode,
+      notes: expense.notes || expense.receiptReference || undefined,
+    })
+      .then((created) => {
+        if (created.expense?.id) {
+          setExpenses((prev) =>
+            prev.map((item) =>
+              item.id === tempId
+                ? {
+                    ...item,
+                    id: String(created.expense!.id),
+                    date: created.expense!.expense_date,
+                  }
+                : item
+            )
+          );
+        }
+      })
+      .catch((err) => {
+        console.warn('POST /api/expenses persistence error:', err);
+        setExpenses((prev) => prev.filter((item) => item.id !== tempId));
+      });
   };
 
   // Complaints & SLA actions

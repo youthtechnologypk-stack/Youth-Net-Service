@@ -34,6 +34,8 @@ import {
   Receipt,
   Package,
   Layers,
+  Database,
+  Award,
 } from 'lucide-react';
 import {
   supabase,
@@ -43,11 +45,19 @@ import {
   SupabaseInventoryItem,
   SupabaseInventorySale,
   SupabaseInvoice,
+  SupabaseIspCommissionPayout,
   SupabaseIspExpense,
   SupabasePaymentTransaction,
   SupabasePortalUser,
 } from '../services/supabaseClient';
-import { fetchInventoryItems, fetchInventorySales } from '../services/erpInventoryService';
+import {
+  createExpenseViaApi,
+  deleteCommissionPayoutViaApi,
+  deleteExpenseViaApi,
+  fetchUnifiedLedgerDirectSupabase,
+  fetchUnifiedLedgerFromApi,
+  updateExpenseViaApi,
+} from '../lib/expensesLedgerClient';
 import { useCurrency } from '../context/CurrencyContext';
 import { useTheme } from '../context/ThemeContext';
 import { getStoredUser } from '../lib/auth';
@@ -57,6 +67,7 @@ import {
   describeDateFilter,
   getTodayDateInputValue,
   parseFlexibleDate,
+  toPktDateKey,
 } from '../lib/dateFilter';
 import { DateFilterToolbar } from './DateFilterToolbar';
 import {
@@ -82,8 +93,9 @@ export interface ProfitLossLedgerViewProps {
 
 interface UnifiedLedgerRow {
   uid: string;
-  sourceType: 'EXPENSE' | 'SALARY';
+  sourceType: 'EXPENSE' | 'COMMISSION';
   expenseRecord?: SupabaseIspExpense;
+  commissionRecord?: SupabaseIspCommissionPayout;
   dateValue: string;
   sortTimeMs: number;
   category: string;
@@ -138,6 +150,7 @@ export const ProfitLossLedgerView: React.FC<ProfitLossLedgerViewProps> = ({
     useState<boolean>(false);
 
   const [expenses, setExpenses] = useState<SupabaseIspExpense[]>([]);
+  const [commissionPayouts, setCommissionPayouts] = useState<SupabaseIspCommissionPayout[]>([]);
   const [invoices, setInvoices] = useState<SupabaseInvoice[]>([]);
   const [paymentTransactions, setPaymentTransactions] = useState<
     SupabasePaymentTransaction[]
@@ -152,6 +165,7 @@ export const ProfitLossLedgerView: React.FC<ProfitLossLedgerViewProps> = ({
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const [isRefreshing, setIsRefreshing] = useState<boolean>(false);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
 
   // Ledger filters
   const [searchQuery, setSearchQuery] = useState<string>('');
@@ -171,6 +185,8 @@ export const ProfitLossLedgerView: React.FC<ProfitLossLedgerViewProps> = ({
   // Delete confirmation modal state
   const [pendingDeleteExpense, setPendingDeleteExpense] =
     useState<SupabaseIspExpense | null>(null);
+  const [pendingDeleteCommission, setPendingDeleteCommission] =
+    useState<SupabaseIspCommissionPayout | null>(null);
   const [isDeleting, setIsDeleting] = useState<boolean>(false);
 
   // Feedback banner
@@ -193,90 +209,74 @@ export const ProfitLossLedgerView: React.FC<ProfitLossLedgerViewProps> = ({
     if (!quiet) setIsRefreshing(true);
     setLoadError(null);
     try {
-      const [expRes, invRes, payRes, salRes, staffRes, hwSalesData, hwItemsRes] = await Promise.all([
-        supabase
-          .from('isp_expenses')
-          .select(
-            'id,expense_category,title,amount,payment_method,expense_date,notes,recorded_by,created_at'
-          )
-          .order('expense_date', { ascending: false })
-          .order('created_at', { ascending: false }),
-        supabase
-          .from('invoices')
-          .select('*')
-          .order('created_at', { ascending: false }),
-        supabase
-          .from('payment_transactions')
-          .select('*')
-          .order('payment_date', { ascending: false }),
-        supabase
-          .from('agent_cash_transactions')
-          .select('*')
-          .eq('transaction_type', 'SALARY_PAYOUT')
-          .order('created_at', { ascending: false }),
-        supabase
-          .from('portal_users')
-          .select('id,username,full_name,role,base_salary')
-          .in('role', ['AGENT', 'MANAGER']),
-        fetchInventorySales(),
-        fetchInventoryItems(),
-      ]);
+      let payload;
+      try {
+        payload = await fetchUnifiedLedgerFromApi(dateFilter);
+      } catch {
+        payload = await fetchUnifiedLedgerDirectSupabase(dateFilter);
+      }
 
-      if (expRes.error) throw expRes.error;
-      if (Array.isArray(expRes.data))
-        setExpenses(expRes.data as SupabaseIspExpense[]);
-      if (Array.isArray(invRes.data))
-        setInvoices(invRes.data as SupabaseInvoice[]);
-      if (Array.isArray(payRes.data))
-        setPaymentTransactions(payRes.data as SupabasePaymentTransaction[]);
-      if (Array.isArray(salRes.data))
-        setSalaryTransactions(salRes.data as SupabaseAgentCashTransaction[]);
-      if (Array.isArray(staffRes.data))
-        setStaffUsers(staffRes.data as SupabasePortalUser[]);
-      setInventorySales(hwSalesData);
-      setInventoryItems(hwItemsRes.data);
+      setExpenses(payload.data.expenses || []);
+      setCommissionPayouts(payload.data.commissionPayouts || []);
+      setInvoices(payload.data.invoices || []);
+      setPaymentTransactions(payload.data.paymentTransactions || []);
+      setSalaryTransactions(payload.data.salaryTransactions || []);
+      setStaffUsers(payload.data.staffUsers || []);
+      setInventorySales(payload.data.inventorySales || []);
+      setInventoryItems(payload.data.inventoryItems || []);
+      setLastSyncedAt(payload.syncedAt || new Date().toISOString());
     } catch (err: any) {
-      setLoadError(err?.message || 'Failed to load financial ledger from Supabase.');
+      setLoadError(err?.message || 'Failed to load financial ledger from PostgreSQL.');
     } finally {
       setIsLoading(false);
       setIsRefreshing(false);
     }
-  }, []);
+  }, [dateFilter]);
 
   useEffect(() => {
-    fetchFinancialLedgerData(true);
+    void fetchFinancialLedgerData(true);
 
     const channel = supabase
-      .channel('public:profit_loss_ledger_sync')
+      .channel('public:profit_loss_ledger_unified_sync')
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'isp_expenses' },
-        () => fetchFinancialLedgerData(true)
+        () => void fetchFinancialLedgerData(true)
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'isp_commission_payouts' },
+        () => void fetchFinancialLedgerData(true)
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'daily_expenses' },
+        () => void fetchFinancialLedgerData(true)
       )
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'payment_transactions' },
-        () => fetchFinancialLedgerData(true)
+        () => void fetchFinancialLedgerData(true)
       )
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'invoices' },
-        () => fetchFinancialLedgerData(true)
+        () => void fetchFinancialLedgerData(true)
       )
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'agent_cash_transactions' },
-        () => fetchFinancialLedgerData(true)
+        () => void fetchFinancialLedgerData(true)
       )
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'inventory_sales' },
-        () => fetchFinancialLedgerData(true)
+        () => void fetchFinancialLedgerData(true)
       )
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'agent_commissions' },
-        () => fetchFinancialLedgerData(true)
+        () => void fetchFinancialLedgerData(true)
       )
       .subscribe();
 
@@ -291,6 +291,7 @@ export const ProfitLossLedgerView: React.FC<ProfitLossLedgerViewProps> = ({
         invoices,
         paymentTransactions,
         expenses,
+        commissionPayouts,
         salaryTransactions,
         staffUsers,
         inventorySales,
@@ -302,6 +303,7 @@ export const ProfitLossLedgerView: React.FC<ProfitLossLedgerViewProps> = ({
       invoices,
       paymentTransactions,
       expenses,
+      commissionPayouts,
       salaryTransactions,
       staffUsers,
       inventorySales,
@@ -322,13 +324,16 @@ export const ProfitLossLedgerView: React.FC<ProfitLossLedgerViewProps> = ({
         uid: `exp-${exp.id || `${exp.expense_date}-${exp.title}`}`,
         sourceType: 'EXPENSE',
         expenseRecord: exp,
-        dateValue: exp.expense_date || (exp.created_at ? exp.created_at.slice(0, 10) : ''),
+        dateValue:
+          toPktDateKey(exp.expense_date || exp.created_at) ||
+          exp.expense_date ||
+          (exp.created_at ? exp.created_at.slice(0, 10) : ''),
         sortTimeMs: parsedDate ? parsedDate.getTime() : 0,
         category: exp.expense_category,
         categoryLabel: meta.shortLabel,
         categoryColor: meta.color,
         title: exp.title,
-        vendor,
+        vendor: exp.vendor_or_payee || vendor,
         paymentMethod: formatPaymentMethodLabel(exp.payment_method),
         amount: Number(exp.amount) || 0,
         recordedBy: exp.recorded_by || 'Admin',
@@ -336,31 +341,33 @@ export const ProfitLossLedgerView: React.FC<ProfitLossLedgerViewProps> = ({
       });
     }
 
-    for (const sal of summary.filteredSalaries) {
-      const meta = getExpenseCategoryMeta('SALARY_PAYOUT');
-      const parsedDate = parseFlexibleDate(sal.created_at);
-      const dateStr = parsedDate
-        ? parsedDate.toISOString().slice(0, 10)
-        : (sal.created_at || '').slice(0, 10);
+    for (const comm of summary.filteredCommissions) {
+      const meta = getExpenseCategoryMeta('AGENT_COMMISSION');
+      const parsedDate = parseFlexibleDate(comm.payout_date || comm.created_at);
+      const dateStr =
+        toPktDateKey(comm.payout_date || comm.created_at) ||
+        comm.payout_date ||
+        (comm.created_at || '').slice(0, 10);
       rows.push({
-        uid: `sal-${sal.id || `${sal.agent_id}-${sal.created_at}`}`,
-        sourceType: 'SALARY',
+        uid: `comm-${comm.id || `${comm.agent_name}-${comm.payout_date}`}`,
+        sourceType: 'COMMISSION',
+        commissionRecord: comm,
         dateValue: dateStr,
         sortTimeMs: parsedDate ? parsedDate.getTime() : 0,
-        category: 'SALARY_PAYOUT',
+        category: 'AGENT_COMMISSION',
         categoryLabel: meta.shortLabel,
         categoryColor: meta.color,
-        title: `Salary Payout — ${sal.agent_name || sal.agent_username || 'Staff Member'}`,
-        vendor: sal.agent_name || sal.agent_username || 'Field Staff',
-        paymentMethod: 'Payroll / Cash',
-        amount: Number(sal.amount) || 0,
-        recordedBy: sal.received_by || 'Admin',
-        notes: sal.notes || 'Monthly staff salary disbursement',
+        title: `Commission / Payout — ${comm.agent_name || comm.agent_username || 'Field Agent'}`,
+        vendor: comm.agent_username ? `@${comm.agent_username}` : comm.agent_name || 'Field Staff',
+        paymentMethod: comm.status || 'PAID',
+        amount: Number(comm.amount) || 0,
+        recordedBy: 'PostgreSQL Ledger',
+        notes: comm.notes || 'Agent commission / staff payout',
       });
     }
 
     return rows.sort((a, b) => b.sortTimeMs - a.sortTimeMs);
-  }, [summary.filteredExpenses, summary.filteredSalaries]);
+  }, [summary.filteredExpenses, summary.filteredCommissions]);
 
   const filteredLedgerRows = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -435,10 +442,12 @@ export const ProfitLossLedgerView: React.FC<ProfitLossLedgerViewProps> = ({
     const payload = {
       expense_category: formState.expense_category,
       title: cleanTitle,
+      vendor: formState.vendor.trim(),
+      vendor_or_payee: formState.vendor.trim(),
       amount: Math.round(numericAmount * 100) / 100,
       payment_method: formState.payment_method,
       expense_date: formState.expense_date,
-      notes: encodeExpenseNotes(formState.vendor, formState.notes),
+      notes: encodeExpenseNotes(formState.vendor, formState.notes) || undefined,
       recorded_by:
         currentUser?.fullName || currentUser?.username || 'NOC Administrator',
     };
@@ -446,23 +455,31 @@ export const ProfitLossLedgerView: React.FC<ProfitLossLedgerViewProps> = ({
     setIsSaving(true);
     try {
       if (editingExpense?.id) {
-        const { error } = await supabase
-          .from('isp_expenses')
-          .update(payload)
-          .eq('id', editingExpense.id);
-        if (error) throw error;
-        showToast('success', `Updated expense "${cleanTitle}" (${formatCurrency(payload.amount)}).`);
+        await updateExpenseViaApi(editingExpense.id, payload);
+        showToast(
+          'success',
+          `Updated expense "${cleanTitle}" (${formatCurrency(payload.amount)}) in PostgreSQL.`
+        );
       } else {
-        const { error } = await supabase.from('isp_expenses').insert([payload]);
-        if (error) throw error;
-        showToast('success', `Recorded expense "${cleanTitle}" (${formatCurrency(payload.amount)}).`);
+        const res = await createExpenseViaApi(payload);
+        if (res.kind === 'COMMISSION_PAYOUT') {
+          showToast(
+            'success',
+            `Recorded commission payout "${cleanTitle}" (${formatCurrency(payload.amount)}) in PostgreSQL.`
+          );
+        } else {
+          showToast(
+            'success',
+            `Recorded expense "${cleanTitle}" (${formatCurrency(payload.amount)}) in PostgreSQL.`
+          );
+        }
       }
 
       setIsFormModalOpen(false);
       setEditingExpense(null);
       await fetchFinancialLedgerData(true);
     } catch (err: any) {
-      setFormError(err?.message || 'Failed to save expense to Supabase.');
+      setFormError(err?.message || 'Failed to save expense to PostgreSQL.');
     } finally {
       setIsSaving(false);
     }
@@ -470,33 +487,60 @@ export const ProfitLossLedgerView: React.FC<ProfitLossLedgerViewProps> = ({
 
   const handleConfirmDelete = async () => {
     if (!canManageExpenses) return;
-    if (!pendingDeleteExpense?.id) return;
-    setIsDeleting(true);
-    try {
-      const { error } = await supabase
-        .from('isp_expenses')
-        .delete()
-        .eq('id', pendingDeleteExpense.id);
-      if (error) throw error;
+    if (pendingDeleteExpense?.id) {
+      setIsDeleting(true);
+      try {
+        await deleteExpenseViaApi(pendingDeleteExpense.id);
+        showToast('success', `Deleted expense "${pendingDeleteExpense.title}" from PostgreSQL.`);
+        setPendingDeleteExpense(null);
+        await fetchFinancialLedgerData(true);
+      } catch (err: any) {
+        showToast('error', err?.message || 'Failed to delete expense record.');
+      } finally {
+        setIsDeleting(false);
+      }
+      return;
+    }
 
-      showToast('success', `Deleted expense "${pendingDeleteExpense.title}".`);
-      setPendingDeleteExpense(null);
-      await fetchFinancialLedgerData(true);
-    } catch (err: any) {
-      showToast('error', err?.message || 'Failed to delete expense record.');
-    } finally {
-      setIsDeleting(false);
+    if (pendingDeleteCommission?.id) {
+      setIsDeleting(true);
+      try {
+        await deleteCommissionPayoutViaApi(pendingDeleteCommission.id);
+        showToast(
+          'success',
+          `Deleted commission payout for "${pendingDeleteCommission.agent_name}" from PostgreSQL.`
+        );
+        setPendingDeleteCommission(null);
+        await fetchFinancialLedgerData(true);
+      } catch (err: any) {
+        showToast('error', err?.message || 'Failed to delete commission payout.');
+      } finally {
+        setIsDeleting(false);
+      }
     }
   };
 
   const isProfitPositive = summary.netProfit >= 0;
+
+  const syncedTimeLabel = useMemo(() => {
+    if (!lastSyncedAt) return null;
+    try {
+      return new Date(lastSyncedAt).toLocaleTimeString('en-GB', {
+        timeZone: 'Asia/Karachi',
+        hour: '2-digit',
+        minute: '2-digit',
+      });
+    } catch {
+      return null;
+    }
+  }, [lastSyncedAt]);
 
   const CustomBarTooltip = ({ active, payload }: any) => {
     if (!active || !payload || !payload.length) return null;
     const row = payload[0]?.payload;
     if (!row) return null;
     return (
-      <div className="bg-slate-950 border border-slate-700 rounded-xl p-3 shadow-2xl text-xs font-mono tabular-nums space-y-1.5 min-w-[220px]">
+      <div className="bg-slate-950 border border-slate-700 rounded-xl p-3 shadow-2xl text-xs font-mono tabular-nums space-y-1.5 min-w-[235px]">
         <div className="text-white font-bold border-b border-slate-800 pb-1">
           {row.label}
         </div>
@@ -505,8 +549,12 @@ export const ProfitLossLedgerView: React.FC<ProfitLossLedgerViewProps> = ({
           <span className="font-bold">{formatCurrency(row.collections)}</span>
         </div>
         <div className="flex items-center justify-between gap-4 text-rose-400">
-          <span>Expenses &amp; Salaries:</span>
-          <span className="font-bold">{formatCurrency(row.expenses)}</span>
+          <span>Operational Exp.:</span>
+          <span className="font-bold">{formatCurrency(row.operationalExpenses ?? row.expenses)}</span>
+        </div>
+        <div className="flex items-center justify-between gap-4 text-purple-300">
+          <span>Commissions:</span>
+          <span className="font-bold">{formatCurrency(row.commissions || 0)}</span>
         </div>
         <div
           className={`pt-1 border-t border-slate-800 flex items-center justify-between gap-4 font-bold ${
@@ -546,12 +594,21 @@ export const ProfitLossLedgerView: React.FC<ProfitLossLedgerViewProps> = ({
       {/* Page Header */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div>
-          <h1 className="text-xl font-bold text-slate-900 dark:text-white flex items-center gap-2">
-            <Wallet className="w-5 h-5 text-cyan-400 shrink-0" />
-            <span>ISP Profit &amp; Expense Ledger</span>
-          </h1>
+          <div className="flex flex-wrap items-center gap-2">
+            <h1 className="text-xl font-bold text-slate-900 dark:text-white flex items-center gap-2">
+              <Wallet className="w-5 h-5 text-cyan-400 shrink-0" />
+              <span>ISP Profit &amp; Expense Ledger</span>
+            </h1>
+            <span
+              className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md bg-emerald-950/70 border border-emerald-700/60 text-[11px] font-mono font-semibold text-emerald-300 whitespace-nowrap shrink-0"
+              title={syncedTimeLabel ? `Synced at ${syncedTimeLabel} PKT` : 'Synced with Supabase PostgreSQL'}
+            >
+              <Database className="w-3 h-3 text-emerald-400 shrink-0" />
+              <span>Live PostgreSQL Synced</span>
+            </span>
+          </div>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-            Youth Net Service &middot; Upstream CIR Bills, Infrastructure Spend, Agent Salaries &amp; Automated Net P&amp;L
+            Youth Net Service &middot; Upstream CIR Bills, Infrastructure Spend, Commissions &amp; Automated Net P&amp;L (PKT)
           </p>
         </div>
 
@@ -564,13 +621,13 @@ export const ProfitLossLedgerView: React.FC<ProfitLossLedgerViewProps> = ({
                 ? 'bg-indigo-600/20 text-indigo-300 border-indigo-500/50'
                 : 'bg-slate-900 text-slate-300 border-slate-800 hover:border-slate-700'
             }`}
-            title="Include contracted monthly base salaries from portal_users alongside actual SALARY_PAYOUT transactions"
+            title="Include contracted monthly base salaries from portal_users alongside actual commission & salary payouts"
           >
             <Users className="w-3.5 h-3.5 text-indigo-400" />
             <span>
               {includeProjectedBaseSalaries
                 ? 'Including Base Salaries'
-                : 'Actual Salary Payouts'}
+                : 'Actual Payouts Only'}
             </span>
           </button>
 
@@ -647,7 +704,7 @@ export const ProfitLossLedgerView: React.FC<ProfitLossLedgerViewProps> = ({
       <DateFilterToolbar
         value={dateFilter}
         onChange={setDateFilter}
-        totalCount={expenses.length + salaryTransactions.length}
+        totalCount={expenses.length + commissionPayouts.length}
         filteredCount={unifiedRows.length}
         recordLabel="ledger entries"
       />
@@ -689,15 +746,15 @@ export const ProfitLossLedgerView: React.FC<ProfitLossLedgerViewProps> = ({
               </strong>
             </div>
             <div>
-              <span className="text-slate-500 dark:text-slate-400 block">Commissions</span>
-              <strong className="text-purple-600 dark:text-purple-400">
-                {formatCurrency(summary.agentCommissionsCost, 0)}
+              <span className="text-slate-500 dark:text-slate-400 block">Operational</span>
+              <strong className="text-rose-600 dark:text-rose-400">
+                {formatCurrency(summary.totalOperationalExpenses, 0)}
               </strong>
             </div>
             <div>
-              <span className="text-slate-500 dark:text-slate-400 block">All Costs</span>
-              <strong className="text-rose-600 dark:text-rose-400">
-                {formatCurrency(summary.totalOutgoing, 0)}
+              <span className="text-slate-500 dark:text-slate-400 block">Commissions</span>
+              <strong className="text-purple-600 dark:text-purple-400">
+                {formatCurrency(summary.totalCommissions, 0)}
               </strong>
             </div>
           </div>
@@ -920,27 +977,27 @@ export const ProfitLossLedgerView: React.FC<ProfitLossLedgerViewProps> = ({
           </div>
         </div>
 
-        {/* Card 3: Staff & Field Agent Salaries */}
+        {/* Card 3: Commissions & Payouts (`isp_commission_payouts`) */}
         <div className="bg-slate-900/90 border border-slate-800 p-4 rounded-xl flex flex-col justify-between">
           <div className="flex items-center justify-between gap-2">
             <span className="text-[11px] font-semibold text-slate-400 uppercase tracking-wider">
-              Staff &amp; Agent Salaries
+              Commissions &amp; Payouts
             </span>
-            <Users className="w-4 h-4 text-indigo-400 shrink-0" />
+            <Award className="w-4 h-4 text-purple-400 shrink-0" />
           </div>
           <div className="mt-2">
             <div className="text-xl font-bold font-mono tabular-nums text-white">
-              {isLoading ? '—' : formatCurrency(summary.staffSalaries, 0)}
+              {isLoading ? '—' : formatCurrency(summary.totalCommissions, 0)}
             </div>
             <p className="text-[11px] text-slate-400 mt-1 font-mono tabular-nums">
               {includeProjectedBaseSalaries
-                ? `Disbursed: ${formatCurrency(summary.actualSalaryPayouts, 0)}`
-                : `Base Roster: ${formatCurrency(summary.projectedBaseSalaries, 0)}/mo`}
+                ? `Base Roster: ${formatCurrency(summary.projectedBaseSalaries, 0)}/mo`
+                : 'Agent Commissions & Staff Payouts'}
             </p>
           </div>
-          <div className="mt-3 pt-2 border-t border-slate-800 flex items-center justify-between text-[11px] font-mono text-indigo-300 tabular-nums">
-            <span>{summary.filteredSalaries.length} payouts logged</span>
-            <span>{includeProjectedBaseSalaries ? 'Projected' : 'Actual'}</span>
+          <div className="mt-3 pt-2 border-t border-slate-800 flex items-center justify-between text-[11px] font-mono text-purple-300 tabular-nums">
+            <span>{summary.filteredCommissions.length} payouts logged</span>
+            <span>{includeProjectedBaseSalaries ? 'Projected' : 'PostgreSQL'}</span>
           </div>
         </div>
 
@@ -961,8 +1018,8 @@ export const ProfitLossLedgerView: React.FC<ProfitLossLedgerViewProps> = ({
             </p>
           </div>
           <div className="mt-3 pt-2 border-t border-slate-800 flex items-center justify-between text-[11px] font-mono text-amber-300 tabular-nums">
-            <span>Total Outgoing</span>
-            <span>{formatCurrency(summary.totalOutgoing, 0)}</span>
+            <span>Operational Total</span>
+            <span>{formatCurrency(summary.totalOperationalExpenses, 0)}</span>
           </div>
         </div>
 
@@ -997,7 +1054,7 @@ export const ProfitLossLedgerView: React.FC<ProfitLossLedgerViewProps> = ({
               {isLoading ? '—' : formatCurrency(summary.netProfit, 0)}
             </div>
             <p className="text-[11px] text-slate-300 mt-1 font-mono tabular-nums">
-              Income &minus; All Outgoing
+              Collections &minus; Expenses &minus; Comm.
             </p>
           </div>
           <div
@@ -1274,7 +1331,6 @@ export const ProfitLossLedgerView: React.FC<ProfitLossLedgerViewProps> = ({
                   {c.shortLabel}
                 </option>
               ))}
-              <option value="SALARY_PAYOUT">Agent Salaries</option>
             </select>
           </div>
         </div>
@@ -1383,9 +1439,25 @@ export const ProfitLossLedgerView: React.FC<ProfitLossLedgerViewProps> = ({
                             Read-only
                           </span>
                         )
+                      ) : row.sourceType === 'COMMISSION' &&
+                        row.commissionRecord &&
+                        row.commissionRecord.id &&
+                        !row.commissionRecord.id.startsWith('exp-comm-') &&
+                        !row.commissionRecord.id.startsWith('sal-comm-') &&
+                        canManageExpenses ? (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setPendingDeleteCommission(row.commissionRecord!)
+                          }
+                          className="p-1.5 rounded-lg bg-slate-800 hover:bg-rose-950 text-rose-400 border border-slate-700 hover:border-rose-800 transition cursor-pointer"
+                          title="Delete Commission Payout"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
                       ) : (
-                        <span className="text-[11px] font-mono text-indigo-300">
-                          Agent Payroll
+                        <span className="text-[11px] font-mono text-purple-300">
+                          Commission Synced
                         </span>
                       )}
                     </td>
@@ -1407,7 +1479,7 @@ export const ProfitLossLedgerView: React.FC<ProfitLossLedgerViewProps> = ({
                   {editingExpense ? 'Edit ISP Expense' : 'Record New ISP Expense'}
                 </h3>
                 <p className="text-xs text-slate-400 mt-0.5">
-                  Persists directly to Supabase PostgreSQL `isp_expenses`
+                  Persists directly to Supabase PostgreSQL (`isp_expenses` / `isp_commission_payouts`)
                 </p>
               </div>
               <button
@@ -1568,7 +1640,7 @@ export const ProfitLossLedgerView: React.FC<ProfitLossLedgerViewProps> = ({
                 <button
                   type="submit"
                   disabled={isSaving}
-                  className="px-4 py-2 rounded-lg bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-slate-950 font-bold cursor-pointer"
+                  className="px-4 py-2 rounded-lg bg-sky-600 hover:bg-sky-500 disabled:opacity-50 text-white font-bold cursor-pointer"
                 >
                   {isSaving
                     ? 'Saving...'
@@ -1583,7 +1655,7 @@ export const ProfitLossLedgerView: React.FC<ProfitLossLedgerViewProps> = ({
       )}
 
       {/* Inline Delete Confirmation Modal */}
-      {pendingDeleteExpense && (
+      {(pendingDeleteExpense || pendingDeleteCommission) && (
         <div className="fixed inset-0 z-[9999] flex items-center justify-center bg-black/75 backdrop-blur-sm p-3 overflow-y-auto">
           <div className="w-[95vw] sm:w-full max-w-lg max-h-[90vh] overflow-y-auto mx-auto my-auto rounded-2xl box-border bg-slate-900 border border-rose-800/70 shadow-2xl p-4 sm:p-5 space-y-4 text-xs">
             <div className="flex items-start gap-3">
@@ -1591,22 +1663,38 @@ export const ProfitLossLedgerView: React.FC<ProfitLossLedgerViewProps> = ({
                 <Trash2 className="w-5 h-5" />
               </div>
               <div>
-                <h3 className="text-sm font-bold text-white">Delete Expense Record?</h3>
-                <p className="text-slate-300 mt-1">
-                  This will permanently remove{' '}
-                  <strong className="text-white">{pendingDeleteExpense.title}</strong> (
-                  <strong className="font-mono text-rose-400">
-                    {formatCurrency(Number(pendingDeleteExpense.amount) || 0)}
-                  </strong>
-                  ) from Supabase and recalculate Monthly Net Profit.
-                </p>
+                <h3 className="text-sm font-bold text-white">
+                  {pendingDeleteExpense ? 'Delete Expense Record?' : 'Delete Commission Payout?'}
+                </h3>
+                {pendingDeleteExpense ? (
+                  <p className="text-slate-300 mt-1">
+                    This will permanently remove{' '}
+                    <strong className="text-white">{pendingDeleteExpense.title}</strong> (
+                    <strong className="font-mono text-rose-400">
+                      {formatCurrency(Number(pendingDeleteExpense.amount) || 0)}
+                    </strong>
+                    ) from PostgreSQL and recalculate Net Profit across all reports.
+                  </p>
+                ) : pendingDeleteCommission ? (
+                  <p className="text-slate-300 mt-1">
+                    This will permanently remove commission payout for{' '}
+                    <strong className="text-white">{pendingDeleteCommission.agent_name}</strong> (
+                    <strong className="font-mono text-rose-400">
+                      {formatCurrency(Number(pendingDeleteCommission.amount) || 0)}
+                    </strong>
+                    ) from PostgreSQL and recalculate Net Profit.
+                  </p>
+                ) : null}
               </div>
             </div>
 
             <div className="flex items-center justify-end gap-2.5 pt-2 border-t border-slate-800">
               <button
                 type="button"
-                onClick={() => setPendingDeleteExpense(null)}
+                onClick={() => {
+                  setPendingDeleteExpense(null);
+                  setPendingDeleteCommission(null);
+                }}
                 disabled={isDeleting}
                 className="px-3.5 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold cursor-pointer"
               >

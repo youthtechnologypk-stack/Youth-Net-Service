@@ -83,6 +83,19 @@ import {
 import { registerTenantUsersApi } from './src/server/tenantUsersApi.ts';
 import { registerOltBridgeApi } from './src/server/oltBridgeApi.ts';
 import { registerGoogleDriveBackupApi } from './src/server/googleDriveBackupApi.ts';
+import { registerExpensesLedgerApi } from './src/server/expensesLedgerApi.ts';
+import {
+  getWorkingInvoicesDb,
+  registerInvoicesPaymentApi,
+  safeUpdateInvoiceRowAdaptive,
+  syncLinkedPaymentTransactionsDate,
+} from './src/server/invoicesPaymentApi.ts';
+import {
+  getTodayPktDateKey,
+  isValidYmdDate,
+  pktYmdToIsoTimestamp,
+  toPktDateKey,
+} from './src/lib/dateFilter.ts';
 import {
   evaluateStrictPrepaidWalletGate,
   formatInsufficientWalletError,
@@ -169,6 +182,12 @@ registerOltBridgeApi(app, serverSupabase);
 // Register Automated & One-Click Google Drive Database Export API + 03:00 AM PKT Daily Scheduler
 registerGoogleDriveBackupApi(app, serverSupabase);
 
+// Register Unified Expenses, Commission Payouts & Ledger API (/api/expenses, /api/commissions/payouts, /api/ledger)
+registerExpensesLedgerApi(app, serverSupabase);
+
+// Register Invoice Payment Date & Payment Transaction Date Sync API (/api/invoices/:id/pay, /api/payment-transactions/:id)
+registerInvoicesPaymentApi(app, serverSupabase);
+
 /**
  * Authoritatively resolves the caller's multi-tier Dealer / Sub-Dealer isolation scope
  * by verifying JWT Bearer tokens (when present) and querying Supabase `portal_users`.
@@ -193,13 +212,14 @@ async function resolveServerResellerScope(req: Request): Promise<{
   const claimedParentId = String(req.headers['x-portal-parent-dealer-id'] || '').trim() || null;
 
   // Verify Bearer JWT token if provided (never blindly trust unverified role headers)
+  let verifiedJwt: ReturnType<typeof verifyJwtToken> = null;
   const rawAuth = String(req.headers['x-portal-auth-token'] || req.headers['authorization'] || '');
   if (rawAuth.startsWith('Bearer ')) {
     const token = rawAuth.slice(7).trim();
-    const verified = verifyJwtToken(token);
-    if (verified) {
-      if (verified.userId) callerId = String(verified.userId);
-      if (verified.username) callerUsername = String(verified.username).trim().toLowerCase();
+    verifiedJwt = verifyJwtToken(token);
+    if (verifiedJwt) {
+      if (verifiedJwt.userId) callerId = String(verifiedJwt.userId);
+      if (verifiedJwt.username) callerUsername = String(verifiedJwt.username).trim().toLowerCase();
     }
   }
 
@@ -214,7 +234,8 @@ async function resolveServerResellerScope(req: Request): Promise<{
   }
 
   try {
-    const { data: allRows, error } = await serverSupabase.from('portal_users').select('*');
+    const db = await getWorkingInvoicesDb(serverSupabase);
+    const { data: allRows, error } = await db.from('portal_users').select('*');
     if (error || !Array.isArray(allRows)) {
       if (looksReseller) {
         return {
@@ -225,6 +246,18 @@ async function resolveServerResellerScope(req: Request): Promise<{
             resellerId: callerId || null,
             allowedResellerIds: callerId ? new Set([callerId]) : new Set(),
             allowedSubscriberUsernames: new Set(),
+          },
+        };
+      }
+      if (verifiedJwt) {
+        return {
+          scope: unrestricted,
+          caller: {
+            id: verifiedJwt.userId || callerId || 'verified-jwt',
+            username: verifiedJwt.username || callerUsername,
+            full_name: verifiedJwt.fullName || verifiedJwt.username || 'Portal Staff',
+            role: verifiedJwt.role || 'ADMIN',
+            tenant_id: verifiedJwt.tenantId || verifiedJwt.tenant_id || 'youth-net',
           },
         };
       }
@@ -256,6 +289,19 @@ async function resolveServerResellerScope(req: Request): Promise<{
       return {
         caller: syntheticCaller,
         scope: resolveResellerScope(syntheticCaller, allRows as any[]),
+      };
+    }
+
+    if (verifiedJwt) {
+      return {
+        scope: unrestricted,
+        caller: {
+          id: verifiedJwt.userId || callerId || 'verified-jwt',
+          username: verifiedJwt.username || callerUsername,
+          full_name: verifiedJwt.fullName || verifiedJwt.username || 'Portal Staff',
+          role: verifiedJwt.role || 'ADMIN',
+          tenant_id: verifiedJwt.tenantId || verifiedJwt.tenant_id || 'youth-net',
+        },
       };
     }
 
@@ -4265,13 +4311,14 @@ async function applyMaterialInvoiceSyncOnServer(params: {
   updatedItem: MinimalInventoryLog | null;
 }): Promise<MaterialInvoiceSyncPlan> {
   const { subscriberUsername, previousItem, updatedItem } = params;
+  const db = await getWorkingInvoicesDb(serverSupabase);
   const [{ data: remainingLogs }, { data: subscriberInvoices }] = await Promise.all([
-    serverSupabase
+    db
       .from('subscriber_inventory_logs')
       .select('*')
       .ilike('subscriber_username', subscriberUsername)
       .order('created_at', { ascending: false }),
-    serverSupabase
+    db
       .from('invoices')
       .select('*')
       .ilike('subscriber_username', subscriberUsername)
@@ -4286,12 +4333,16 @@ async function applyMaterialInvoiceSyncOnServer(params: {
   });
 
   if (plan.action === 'DELETE_INVOICE' && plan.targetInvoiceId) {
-    await serverSupabase.from('invoices').delete().eq('id', plan.targetInvoiceId);
+    await db.from('invoices').delete().eq('id', plan.targetInvoiceId);
   } else if (plan.action === 'UPDATE_INVOICE' && plan.targetInvoiceId && plan.newAmount !== undefined) {
     const patch: Record<string, any> = { amount: plan.newAmount };
     if (plan.newStatus) patch.status = plan.newStatus;
-    if (plan.newStatus === 'PAID') patch.paid_at = new Date().toISOString();
-    await serverSupabase.from('invoices').update(patch).eq('id', plan.targetInvoiceId);
+    if (plan.newStatus === 'PAID') {
+      const todayYmd = getTodayPktDateKey();
+      patch.payment_date = todayYmd;
+      patch.paid_at = pktYmdToIsoTimestamp(todayYmd);
+    }
+    await safeUpdateInvoiceRowAdaptive(db, plan.targetInvoiceId, patch);
   }
 
   return plan;
@@ -4309,7 +4360,8 @@ const handleUpdateInventoryLog = async (req: Request, res: Response) => {
       return res.status(400).json({ success: false, error: 'Invalid inventory log ID.' });
     }
 
-    const { data: existing, error: fetchErr } = await serverSupabase
+    const db = await getWorkingInvoicesDb(serverSupabase);
+    const { data: existing, error: fetchErr } = await db
       .from('subscriber_inventory_logs')
       .select('*')
       .eq('id', logId)
@@ -4373,7 +4425,7 @@ const handleUpdateInventoryLog = async (req: Request, res: Response) => {
     let updateErr: any = null;
 
     for (let attempt = 0; attempt < 5; attempt++) {
-      const { data, error } = await serverSupabase
+      const { data, error } = await db
         .from('subscriber_inventory_logs')
         .update(working)
         .eq('id', logId)
@@ -4429,7 +4481,8 @@ const handleDeleteInventoryLog = async (req: Request, res: Response) => {
       return res.status(400).json({ success: false, error: 'Invalid inventory log ID.' });
     }
 
-    const { data: existing, error: fetchErr } = await serverSupabase
+    const db = await getWorkingInvoicesDb(serverSupabase);
+    const { data: existing, error: fetchErr } = await db
       .from('subscriber_inventory_logs')
       .select('*')
       .eq('id', logId)
@@ -4449,7 +4502,7 @@ const handleDeleteInventoryLog = async (req: Request, res: Response) => {
       });
     }
 
-    const { error: delErr } = await serverSupabase
+    const { error: delErr } = await db
       .from('subscriber_inventory_logs')
       .delete()
       .eq('id', logId);
@@ -4498,7 +4551,8 @@ const handleUpdateInvoice = async (req: Request, res: Response) => {
       return res.status(400).json({ success: false, error: 'Invalid invoice ID.' });
     }
 
-    const { data: existing, error: fetchErr } = await serverSupabase
+    const db = await getWorkingInvoicesDb(serverSupabase);
+    const { data: existing, error: fetchErr } = await db
       .from('invoices')
       .select('*')
       .eq('id', invoiceId)
@@ -4523,7 +4577,8 @@ const handleUpdateInvoice = async (req: Request, res: Response) => {
       });
     }
 
-    const amount = Number(req.body?.amount);
+    const amount =
+      req.body?.amount !== undefined ? Number(req.body.amount) : Number(existing.amount ?? 0);
     const dueDate = String(req.body?.due_date ?? existing.due_date ?? '').trim();
     const rawStatus = String(req.body?.status ?? existing.status ?? 'DUE').trim().toUpperCase();
     const validStatuses = new Set(['DUE', 'PARTIAL', 'PAID', 'OVERDUE']);
@@ -4577,18 +4632,56 @@ const handleUpdateInvoice = async (req: Request, res: Response) => {
       updatePayload.package_name = pkg;
     }
 
+    // Resolve explicit payment_date / paid_at if supplied
+    let explicitPaymentDateYmd: string | null = null;
+    let explicitPaymentDateIso: string | null = null;
+    if (req.body?.payment_date !== undefined) {
+      if (req.body.payment_date === null || String(req.body.payment_date).trim() === '') {
+        explicitPaymentDateYmd = null;
+      } else {
+        const ymdCandidate = String(req.body.payment_date).trim().slice(0, 10);
+        if (!isValidYmdDate(ymdCandidate)) {
+          return res.status(400).json({
+            success: false,
+            error: 'Invalid Payment Received Date. Expected YYYY-MM-DD.',
+          });
+        }
+        explicitPaymentDateYmd = ymdCandidate;
+        explicitPaymentDateIso = pktYmdToIsoTimestamp(ymdCandidate);
+      }
+    } else if (req.body?.paid_at) {
+      const ymdFromPaidAt = toPktDateKey(String(req.body.paid_at));
+      if (ymdFromPaidAt && isValidYmdDate(ymdFromPaidAt)) {
+        explicitPaymentDateYmd = ymdFromPaidAt;
+        explicitPaymentDateIso = pktYmdToIsoTimestamp(ymdFromPaidAt);
+      }
+    }
+
     if (rawStatus === 'PAID') {
       updatePayload.paid_amount =
         req.body?.paid_amount !== undefined && Number.isFinite(Number(req.body.paid_amount))
           ? Math.max(amount, Number(req.body.paid_amount))
           : amount;
-      updatePayload.paid_at = existing.paid_at || req.body?.paid_at || new Date().toISOString();
+      if (explicitPaymentDateYmd && explicitPaymentDateIso) {
+        updatePayload.payment_date = explicitPaymentDateYmd;
+        updatePayload.paid_at = explicitPaymentDateIso;
+      } else {
+        const fallbackYmd =
+          toPktDateKey(existing.payment_date || existing.paid_at) || getTodayPktDateKey();
+        updatePayload.payment_date = existing.payment_date || fallbackYmd;
+        updatePayload.paid_at = existing.paid_at || pktYmdToIsoTimestamp(fallbackYmd);
+      }
     } else if (rawStatus === 'DUE' || rawStatus === 'OVERDUE') {
       if (req.body?.paid_amount !== undefined && Number.isFinite(Number(req.body.paid_amount))) {
         updatePayload.paid_amount = Math.max(0, Math.min(amount, Number(req.body.paid_amount)));
       } else if (String(existing.status || '').toUpperCase() === 'PAID') {
         updatePayload.paid_amount = 0;
         updatePayload.paid_at = null;
+        updatePayload.payment_date = null;
+      }
+      if (req.body?.paid_at === null || req.body?.payment_date === null) {
+        updatePayload.paid_at = null;
+        updatePayload.payment_date = null;
       }
     } else if (rawStatus === 'PARTIAL') {
       const existingPaid = Number(existing.paid_amount) || 0;
@@ -4597,53 +4690,36 @@ const handleUpdateInvoice = async (req: Request, res: Response) => {
           ? Number(req.body.paid_amount)
           : existingPaid;
       updatePayload.paid_amount = Math.max(0, Math.min(amount, requestedPaid));
+      if (explicitPaymentDateYmd && explicitPaymentDateIso) {
+        updatePayload.payment_date = explicitPaymentDateYmd;
+        updatePayload.paid_at = explicitPaymentDateIso;
+      }
     }
 
-    // Adaptive optional-column stripping if PostgreSQL invoices table lacks optional columns
-    const working = { ...updatePayload };
-    const optionalCols = new Set([
-      'notes',
-      'package_profile',
-      'package_name',
-      'billing_cycle_day',
-      'assigned_agent',
-      'shifted_to_next_month',
-    ]);
-    let updatedRow: any = null;
-    let lastError: any = null;
-
-    for (let attempt = 0; attempt < 8; attempt++) {
-      const { data, error } = await serverSupabase
-        .from('invoices')
-        .update(working)
-        .eq('id', invoiceId)
-        .select('*')
-        .maybeSingle();
-
-      if (!error) {
-        updatedRow = data;
-        lastError = null;
-        break;
-      }
-      lastError = error;
-      const msg = String(error.message || '');
-      const colMatch =
-        msg.match(/Could not find the ['"]([a-zA-Z0-9_]+)['"] column/i) ||
-        msg.match(/column\s+["']?([a-zA-Z0-9_]+)["']?\s+(?:of relation|does not exist)/i);
-      if (colMatch?.[1] && colMatch[1] in working && optionalCols.has(colMatch[1])) {
-        delete working[colMatch[1]];
-        continue;
-      }
-      break;
-    }
+    const { data: updatedRow, error: lastError, appliedPayload } =
+      await safeUpdateInvoiceRowAdaptive(db, invoiceId, updatePayload);
 
     if (lastError) {
       return res.status(500).json({ success: false, error: lastError.message });
     }
 
+    let syncedPaymentsCount = 0;
+    if (
+      explicitPaymentDateIso &&
+      (rawStatus === 'PAID' || rawStatus === 'PARTIAL') &&
+      req.body?.update_linked_payments !== false
+    ) {
+      syncedPaymentsCount = await syncLinkedPaymentTransactionsDate(
+        db,
+        invoiceId,
+        explicitPaymentDateIso
+      );
+    }
+
     return res.json({
       success: true,
-      data: updatedRow || { ...existing, ...working },
+      data: updatedRow || { ...existing, ...appliedPayload },
+      syncedPaymentsCount,
     });
   } catch (err: any) {
     return res.status(500).json({ success: false, error: err?.message || 'Failed to update invoice.' });
@@ -4662,7 +4738,8 @@ const handleDeleteInvoice = async (req: Request, res: Response) => {
       return res.status(400).json({ success: false, error: 'Invalid invoice ID.' });
     }
 
-    const { data: existing, error: fetchErr } = await serverSupabase
+    const db = await getWorkingInvoicesDb(serverSupabase);
+    const { data: existing, error: fetchErr } = await db
       .from('invoices')
       .select('*')
       .eq('id', invoiceId)
@@ -4693,7 +4770,7 @@ const handleDeleteInvoice = async (req: Request, res: Response) => {
 
     let deletedPaymentsCount = 0;
     if (deleteLinkedPayments) {
-      const { data: deletedTxs } = await serverSupabase
+      const { data: deletedTxs } = await db
         .from('payment_transactions')
         .delete()
         .eq('invoice_id', invoiceId)
@@ -4701,7 +4778,7 @@ const handleDeleteInvoice = async (req: Request, res: Response) => {
       deletedPaymentsCount = Array.isArray(deletedTxs) ? deletedTxs.length : 0;
     }
 
-    const { error: delErr } = await serverSupabase
+    const { error: delErr } = await db
       .from('invoices')
       .delete()
       .eq('id', invoiceId);

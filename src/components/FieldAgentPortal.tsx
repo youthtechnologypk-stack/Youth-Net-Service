@@ -23,6 +23,7 @@ import {
   FileText,
   Check,
   Wrench,
+  Calendar,
 } from 'lucide-react';
 import { useISP } from '../context/ISPContext';
 import { useCurrency } from '../context/CurrencyContext';
@@ -41,6 +42,7 @@ import {
   SupabaseWhatsappBillingConfig,
 } from '../services/supabaseClient';
 import { restoreSubscriberOnInvoicePaid, addCalendarMonthDateString } from '../lib/billingAndNetwork';
+import { normalizePaymentTransactionMode } from '../lib/ledgerCanonical';
 import { dispatchDualPaymentReceiptWhatsApp } from '../lib/whatsappRouting';
 import {
   DEFAULT_SUPPORT_WHATSAPP,
@@ -62,6 +64,13 @@ import {
 import { reportSupabaseReachability } from '../lib/offlineFieldQueue';
 import { GisMapPermission } from '../lib/gisAccessControl';
 import { StaffPermissions, resolveStaffPermissions } from '../lib/staffPermissions';
+import {
+  getTodayPktDateKey,
+  isValidYmdDate,
+  pktYmdToIsoTimestamp,
+} from '../lib/dateFilter';
+import { isMissingTableOrColumnError } from '../lib/expiryUtils';
+import { computeSubscriberPreviousArrears } from '../lib/billingArrears';
 
 interface FieldAgentPortalProps {
   currentUser: UserAccount;
@@ -136,6 +145,7 @@ export const FieldAgentPortal: React.FC<FieldAgentPortalProps> = ({
   const [isCollectModalOpen, setIsCollectModalOpen] = useState<boolean>(false);
   const [selectedInvForCollection, setSelectedInvForCollection] = useState<SupabaseInvoice | null>(null);
   const [collectionAmountInput, setCollectionAmountInput] = useState<number | string>('');
+  const [collectionPaymentDate, setCollectionPaymentDate] = useState<string>(() => getTodayPktDateKey());
   const [isSubmittingCollection, setIsSubmittingCollection] = useState<boolean>(false);
 
   const showNoticeToast = (msg: string, durationMs = 6000) => {
@@ -468,6 +478,7 @@ export const FieldAgentPortal: React.FC<FieldAgentPortalProps> = ({
     }
     setSelectedInvForCollection(inv);
     setCollectionAmountInput(remainingDue);
+    setCollectionPaymentDate(getTodayPktDateKey());
     setIsCollectModalOpen(true);
   };
 
@@ -484,6 +495,11 @@ export const FieldAgentPortal: React.FC<FieldAgentPortalProps> = ({
       return;
     }
 
+    const cleanPayYmd = isValidYmdDate(collectionPaymentDate)
+      ? collectionPaymentDate.trim()
+      : getTodayPktDateKey();
+    const payIso = pktYmdToIsoTimestamp(cleanPayYmd);
+
     setIsSubmittingCollection(true);
     const inv = selectedInvForCollection;
     const totalAmount = Number(inv.amount || 0);
@@ -493,7 +509,7 @@ export const FieldAgentPortal: React.FC<FieldAgentPortalProps> = ({
     const remaining = totalAmount - newPaidTotal;
     const newStatus: 'PAID' | 'PARTIAL' = remaining <= 0 ? 'PAID' : 'PARTIAL';
     const finalPaidAmount = remaining <= 0 ? totalAmount : newPaidTotal;
-    const nowIso = new Date().toISOString();
+    const nowIso = payIso;
     const anchorDay = inv.cycle_day && inv.cycle_day >= 1 && inv.cycle_day <= 31 ? inv.cycle_day : new Date().getDate();
     const nextExpiryDate =
       newStatus === 'PAID'
@@ -568,18 +584,32 @@ export const FieldAgentPortal: React.FC<FieldAgentPortalProps> = ({
         return;
       }
 
-      // 1. Update invoice in Supabase: status, paid_amount, paid_at (preserve historical due_date)
+      // 1. Update invoice in Supabase: status, paid_amount, payment_date, paid_at (preserve historical due_date)
       const invoiceUpdateData: Partial<SupabaseInvoice> = {
         status: newStatus,
         paid_amount: finalPaidAmount,
-        paid_at: newStatus === 'PAID' ? nowIso : (inv.paid_at || null),
+        payment_date: cleanPayYmd,
+        paid_at: newStatus === 'PAID' ? payIso : (inv.paid_at || payIso),
         cycle_day: anchorDay,
       };
 
-      const { error: invErr } = await supabase
+      let { error: invErr } = await supabase
         .from('invoices')
         .update(invoiceUpdateData)
         .eq('id', inv.id);
+
+      if (invErr && isMissingTableOrColumnError(invErr)) {
+        const retry = await supabase
+          .from('invoices')
+          .update({
+            status: newStatus,
+            paid_amount: finalPaidAmount,
+            paid_at: invoiceUpdateData.paid_at,
+            cycle_day: anchorDay,
+          })
+          .eq('id', inv.id);
+        invErr = retry.error;
+      }
 
       if (invErr) throw invErr;
 
@@ -628,9 +658,9 @@ export const FieldAgentPortal: React.FC<FieldAgentPortalProps> = ({
           collected_by_id: effectiveAgentId,
           collected_by_name: currentUser.fullName,
           amount_paid: enteredVal,
-          payment_mode: 'Cash Handover',
+          payment_mode: normalizePaymentTransactionMode('Cash Handover'),
           payment_date: nowIso,
-          notes: `Field collection for Invoice #${inv.invoice_no}`,
+          notes: `Field collection for Invoice #${inv.invoice_no} (Cash Handover)`,
         }]);
 
       if (txError) {
@@ -789,6 +819,14 @@ export const FieldAgentPortal: React.FC<FieldAgentPortalProps> = ({
       openWhatsAppLink(subPhone, msg);
     } else {
       const daysLeft = computeDaysUntilDate(inv.due_date);
+      const { previousArrears } = computeSubscriberPreviousArrears({
+        subscriberUsername: inv.subscriber_username,
+        invoices: assignedInvoices,
+        excludeInvoiceId: inv.id,
+        excludeInvoiceNo: inv.invoice_no,
+        targetDueDateYmd: inv.due_date,
+        targetCreatedAt: inv.created_at,
+      });
       const msg = buildPreExpiryReminderMessage({
         fullName: subInfo?.full_name || inv.subscriber_username,
         username: inv.subscriber_username,
@@ -797,6 +835,7 @@ export const FieldAgentPortal: React.FC<FieldAgentPortalProps> = ({
         expiryDate: inv.due_date,
         invoiceNo: inv.invoice_no,
         amountDue: balanceDue,
+        previousArrears,
         activePaymentAccounts,
         supportWhatsapp,
       });
@@ -1652,6 +1691,21 @@ export const FieldAgentPortal: React.FC<FieldAgentPortalProps> = ({
                       </span>
                     )}
                   </div>
+                </div>
+
+                {/* Payment Received Date */}
+                <div>
+                  <label className="block text-xs font-medium text-emerald-300 mb-1 flex items-center gap-1.5">
+                    <Calendar className="w-3.5 h-3.5" />
+                    <span>Payment Received Date (PKT)</span>
+                  </label>
+                  <input
+                    type="date"
+                    required
+                    value={collectionPaymentDate}
+                    onChange={(e) => setCollectionPaymentDate(e.target.value)}
+                    className="w-full px-3 py-1.5 bg-slate-900 border border-emerald-700/70 rounded-lg text-emerald-200 font-mono text-sm focus:outline-none focus:border-emerald-500"
+                  />
                 </div>
 
                 <div className="p-2.5 bg-emerald-950/40 border border-emerald-900/60 rounded-lg text-[11px] text-emerald-300 flex items-center gap-2">

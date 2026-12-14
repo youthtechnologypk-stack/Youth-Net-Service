@@ -33,7 +33,10 @@ import {
 import { getStoredUser, getStoredToken } from './auth';
 import { hasExplicitAdminGracePermission } from './staffPermissions';
 import { buildPortalAuthHeaders, triggerAutoWhatsAppNotification } from './whatsappRouting';
+import { normalizePaymentTransactionMode } from './ledgerCanonical';
 import { getCachedGlobalSystemSettings } from './systemSettings';
+import { getTodayPktDateKey, isValidYmdDate, pktYmdToIsoTimestamp } from './dateFilter';
+import { computeSubscriberPreviousArrears } from './billingArrears';
 
 export const PARENT_FLEET_ROUTER = 'SADDAR FLEET ROUTER';
 
@@ -1693,6 +1696,7 @@ export async function bulkReceivePayments(params: {
   allInvoices: SupabaseInvoice[];
   portalClients: Array<Record<string, any>>;
   paymentMethod: string;
+  paymentDateYmd?: string;
   agentId?: string | null;
   agentName?: string | null;
   collectedByName?: string | null;
@@ -1712,6 +1716,7 @@ export async function bulkReceivePayments(params: {
     allInvoices,
     portalClients,
     paymentMethod,
+    paymentDateYmd,
     agentId,
     agentName,
     collectedByName,
@@ -1732,8 +1737,12 @@ export async function bulkReceivePayments(params: {
     };
   }
 
+  const cleanPaymentYmd = isValidYmdDate(paymentDateYmd)
+    ? String(paymentDateYmd).trim()
+    : getTodayPktDateKey();
+  const paymentIso = pktYmdToIsoTimestamp(cleanPaymentYmd);
   const nowIso = new Date().toISOString();
-  const todayYmd = nowIso.slice(0, 10);
+  const todayYmd = cleanPaymentYmd;
   const errors: string[] = [];
 
   // Track open balances per subscriber across all invoices so we only auto-restore once balance hits 0
@@ -1787,15 +1796,29 @@ export async function bulkReceivePayments(params: {
 
       // Preserve the paid invoice's original due_date for historical audit accuracy;
       // the subscriber's +31 day validity is updated on portal_users by restoreSubscriberOnInvoicePaid.
-      const { error: invErr } = await supabase
+      let { error: invErr } = await supabase
         .from('invoices')
         .update({
           status: 'PAID',
           paid_amount: totalAmount,
-          paid_at: nowIso,
+          payment_date: cleanPaymentYmd,
+          paid_at: paymentIso,
           cycle_day: anchorDay,
         })
         .eq('id', invoice.id);
+
+      if (invErr && isMissingTableOrColumnError(invErr)) {
+        const retry = await supabase
+          .from('invoices')
+          .update({
+            status: 'PAID',
+            paid_amount: totalAmount,
+            paid_at: paymentIso,
+            cycle_day: anchorDay,
+          })
+          .eq('id', invoice.id);
+        invErr = retry.error;
+      }
 
       if (invErr) throw new Error(invErr.message);
 
@@ -1813,8 +1836,8 @@ export async function bulkReceivePayments(params: {
           collected_by_id: collectorId,
           collected_by_name: collectorLabel,
           amount_paid: amountToCollect,
-          payment_mode: paymentMethod,
-          payment_date: nowIso,
+          payment_mode: normalizePaymentTransactionMode(paymentMethod),
+          payment_date: paymentIso,
           notes: noteText,
         },
       ]);
@@ -2970,12 +2993,11 @@ export async function generateNextMonthBillOnShift(params: {
   }
 
   // Compute prior unpaid balance (e.g., if the source invoice or earlier bills are still DUE)
-  const previousUnpaidBalance = userInvoices.reduce((sum, row) => {
-    const st = String(row.status || '').toUpperCase();
-    if (st === 'PAID' || st === 'CANCELLED') return sum;
-    const bal = Math.max(0, (Number(row.amount) || 0) - (Number(row.paid_amount) || 0));
-    return sum + bal;
-  }, 0);
+  const { previousArrears: previousUnpaidBalance } = computeSubscriberPreviousArrears({
+    subscriberUsername: uname,
+    invoices: userInvoices,
+    targetDueDateYmd: newDueDate,
+  });
 
   const packageName =
     String(
@@ -3290,7 +3312,7 @@ export async function runFiveDayPreExpiryAutoBillingClient(options?: {
     return true;
   });
 
-  const openNonMaterialInvoiceByUser = new Set<string>();
+  const openInvoicesByUser = new Map<string, Array<Record<string, any>>>();
   const existingCycleKey = new Set<string>();
   const existingDueDatesByUser = new Map<string, number[]>();
 
@@ -3304,7 +3326,9 @@ export async function runFiveDayPreExpiryAutoBillingClient(options?: {
     if (st === 'CANCELLED') continue;
     const balance = Math.max(0, (Number(inv.amount) || 0) - (Number(inv.paid_amount) || 0));
     if (st !== 'PAID' && balance > 0) {
-      openNonMaterialInvoiceByUser.add(uname);
+      const list = openInvoicesByUser.get(uname) || [];
+      list.push(inv);
+      openInvoicesByUser.set(uname, list);
     }
     const dueYmd = extractYmdString(inv.due_date);
     if (dueYmd) {
@@ -3357,7 +3381,6 @@ export async function runFiveDayPreExpiryAutoBillingClient(options?: {
     );
 
     if (
-      openNonMaterialInvoiceByUser.has(uname) ||
       existingCycleKey.has(`${uname}::${targetYm}`) ||
       existingCycleKey.has(`${uname}::${expiryYmd.slice(0, 7)}`) ||
       hasNearbyDue
@@ -3393,6 +3416,18 @@ export async function runFiveDayPreExpiryAutoBillingClient(options?: {
     const compactYm = alignedDueYmd.slice(0, 7).replace('-', '');
     const invoiceNo = `INV-${compactYm}-${Math.floor(1000 + Math.random() * 9000)}`;
 
+    const { previousArrears } = computeSubscriberPreviousArrears({
+      subscriberUsername: uname,
+      invoices: openInvoicesByUser.get(uname) || [],
+      excludeInvoiceNo: invoiceNo,
+      targetDueDateYmd: alignedDueYmd,
+    });
+
+    const autoNotes =
+      previousArrears > 0
+        ? `Auto-generated pre-expiry cycle bill. Previous unpaid balance: Rs. ${previousArrears.toLocaleString()}.`
+        : undefined;
+
     const { error } = await safeInsertInvoiceInSupabase({
       invoice_no: invoiceNo,
       subscriber_username: uname,
@@ -3411,6 +3446,7 @@ export async function runFiveDayPreExpiryAutoBillingClient(options?: {
       package_name: pkgName,
       dealer_id: sub.dealer_id || null,
       sub_dealer_id: sub.sub_dealer_id || null,
+      notes: autoNotes,
       created_at: nowIso,
     });
 
@@ -3422,7 +3458,6 @@ export async function runFiveDayPreExpiryAutoBillingClient(options?: {
 
     invoicesGenerated++;
     totalBilled += finalPayable;
-    openNonMaterialInvoiceByUser.add(uname);
     existingCycleKey.add(`${uname}::${targetYm}`);
     const list = existingDueDatesByUser.get(uname) || [];
     list.push(alignedDueMs);
@@ -3445,6 +3480,7 @@ export async function runFiveDayPreExpiryAutoBillingClient(options?: {
             totalAmount: finalPayable,
             baseAmount,
             discountAmount,
+            previousUnpaidBalance: previousArrears,
             dueDate: alignedDueYmd,
             expiryDate: expiryYmd,
           },

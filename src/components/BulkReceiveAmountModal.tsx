@@ -1,7 +1,8 @@
 import React, { useState, useEffect } from 'react';
 import ReactDOM from 'react-dom';
-import { CheckCircle2, DollarSign, RefreshCw, ShieldCheck, Users, X } from 'lucide-react';
+import { Calendar, CheckCircle2, DollarSign, RefreshCw, ShieldCheck, Users, X } from 'lucide-react';
 import { useCurrency } from '../context/CurrencyContext';
+import { getTodayPktDateKey } from '../lib/dateFilter';
 
 export interface BulkReceivePreviewRow {
   key: string;
@@ -29,6 +30,7 @@ export interface BulkReceiveAmountModalProps {
   progressLabel?: string | null;
   onConfirm: (payload: {
     paymentMethod: string;
+    paymentDateYmd: string;
     agentId: string;
     agentName: string;
     referenceNote: string;
@@ -49,12 +51,14 @@ export const BulkReceiveAmountModal: React.FC<BulkReceiveAmountModalProps> = ({
 }) => {
   const { formatCurrency } = useCurrency();
   const [paymentMethod, setPaymentMethod] = useState<string>('Cash');
+  const [paymentDateYmd, setPaymentDateYmd] = useState<string>(() => getTodayPktDateKey());
   const [selectedAgentId, setSelectedAgentId] = useState<string>('');
   const [referenceNote, setReferenceNote] = useState<string>('');
 
   useEffect(() => {
     if (isOpen) {
       setPaymentMethod('Cash');
+      setPaymentDateYmd(getTodayPktDateKey());
       setSelectedAgentId('');
       setReferenceNote('');
     }
@@ -69,6 +73,7 @@ export const BulkReceiveAmountModal: React.FC<BulkReceiveAmountModalProps> = ({
     if (isProcessing || previewRows.length === 0) return;
     await onConfirm({
       paymentMethod,
+      paymentDateYmd: paymentDateYmd || getTodayPktDateKey(),
       agentId: selectedAgentId,
       agentName: selectedAgent ? selectedAgent.full_name : 'Direct NOC / Office Account',
       referenceNote: referenceNote.trim(),
@@ -196,6 +201,22 @@ export const BulkReceiveAmountModal: React.FC<BulkReceiveAmountModalProps> = ({
                   )}.`
                 : `Posts ${formatCurrency(totalAmount, 0)} directly to Direct NOC / ${paymentMethod} Ledger.`}
             </p>
+          </div>
+
+          {/* Payment Received Date */}
+          <div>
+            <label className="block text-xs font-semibold text-slate-300 mb-1.5 flex items-center gap-1.5">
+              <Calendar className="w-3.5 h-3.5 text-emerald-400" />
+              <span>Payment Received Date</span>
+            </label>
+            <input
+              type="date"
+              required
+              disabled={isProcessing}
+              value={paymentDateYmd}
+              onChange={(e) => setPaymentDateYmd(e.target.value)}
+              className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-xl text-xs font-mono text-white focus:outline-none focus:border-emerald-500"
+            />
           </div>
 
           {/* Reference Note */}

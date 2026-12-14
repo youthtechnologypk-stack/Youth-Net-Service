@@ -7,6 +7,7 @@ import type {
   SupabaseRecoveryLedgerRow,
 } from '../services/supabaseClient';
 import { isMissingTableOrColumnError } from './expiryUtils';
+import { normalizePaymentTransactionMode } from './ledgerCanonical';
 
 export type AuditLedgerSourceTable =
   | 'recovery_ledger'
@@ -471,9 +472,10 @@ export async function updateFieldAuditLedgerEntry(
     }
     updatedRow = data as Record<string, any>;
   } else if (entry.sourceTable === 'payment_transactions') {
+    const txPaymentMode = normalizePaymentTransactionMode(paymentMethod);
     const fullPayload = {
       amount_paid: amount,
-      payment_mode: paymentMethod,
+      payment_mode: txPaymentMode,
       payment_method: paymentMethod,
       payment_date: collectedAtIso,
       collected_by_id: agentId || null,
@@ -499,7 +501,7 @@ export async function updateFieldAuditLedgerEntry(
         .from('payment_transactions')
         .update({
           amount_paid: amount,
-          payment_mode: paymentMethod,
+          payment_mode: txPaymentMode,
           payment_date: collectedAtIso,
           collected_by_id: agentId || null,
           collected_by_name: agentName || null,

@@ -45,8 +45,11 @@ export const WHATSAPP_TEMPLATE_PLACEHOLDERS: Array<{
   { token: '{username}', label: 'Username', sample: 'bilal_fiber' },
   { token: '{password}', label: 'Password', sample: 'Yn@4821' },
   { token: '{package}', label: 'Package', sample: '20Mbps-Fiber' },
-  { token: '{amount}', label: 'Net Payable Amount (Rs.)', sample: 'Rs. 2,500' },
-  { token: '{bill_amount}', label: 'Bill Amount (Net Rs.)', sample: 'Rs. 2,500' },
+  { token: '{amount}', label: 'Total Payable Amount (Rs.)', sample: 'Rs. 2,500' },
+  { token: '{total_due}', label: 'Total Payable Incl. Arrears (Rs.)', sample: 'Rs. 2,500' },
+  { token: '{current_bill}', label: 'Current Cycle Net Bill (Rs.)', sample: 'Rs. 2,500' },
+  { token: '{prev_due}', label: 'Previous Unpaid Arrears (Rs.)', sample: 'Rs. 0' },
+  { token: '{bill_amount}', label: 'Bill Amount (Total Rs.)', sample: 'Rs. 2,500' },
   { token: '{base_amount}', label: 'Package Base Rate (Rs.)', sample: 'Rs. 3,000' },
   { token: '{discount_amount}', label: 'Monthly Discount (Rs.)', sample: 'Rs. 500' },
   { token: '{due_date}', label: 'Due Date', sample: '2026-11-28' },
@@ -334,6 +337,9 @@ export interface TemplateRenderValues {
   password?: string | null;
   package?: string | null;
   amount?: string | number | null;
+  total_due?: string | number | null;
+  current_bill?: string | number | null;
+  prev_due?: string | number | null;
   bill_amount?: string | number | null;
   net_amount?: string | number | null;
   base_amount?: string | number | null;
@@ -381,10 +387,13 @@ export function renderWhatsAppTemplate(
     username: String(values.username || 'N/A').trim(),
     password: String(values.password || 'As configured').trim(),
     package: String(values.package || 'Fiber Broadband').trim(),
-    amount: formatMoneyValue(values.amount ?? values.bill_amount ?? values.net_amount),
-    bill_amount: formatMoneyValue(values.bill_amount ?? values.amount ?? values.net_amount),
-    net_amount: formatMoneyValue(values.net_amount ?? values.amount ?? values.bill_amount),
-    base_amount: formatMoneyValue(values.base_amount ?? values.amount),
+    amount: formatMoneyValue(values.amount ?? values.total_due ?? values.bill_amount ?? values.net_amount),
+    total_due: formatMoneyValue(values.total_due ?? values.amount ?? values.bill_amount ?? values.net_amount),
+    current_bill: formatMoneyValue(values.current_bill ?? values.net_amount ?? values.amount ?? values.bill_amount),
+    prev_due: formatMoneyValue(values.prev_due ?? 0),
+    bill_amount: formatMoneyValue(values.bill_amount ?? values.total_due ?? values.amount ?? values.net_amount),
+    net_amount: formatMoneyValue(values.net_amount ?? values.current_bill ?? values.amount ?? values.bill_amount),
+    base_amount: formatMoneyValue(values.base_amount ?? values.current_bill ?? values.amount),
     discount_amount: formatMoneyValue(values.discount_amount ?? 0),
     due_date: String(values.due_date || values.expiry_date || 'N/A').trim(),
     grace_date: String(values.grace_date || 'N/A').trim(),
@@ -418,6 +427,9 @@ export function getSampleTemplateValues(overrides?: Partial<TemplateRenderValues
     password: 'Yn@4821',
     package: '20Mbps-Fiber',
     amount: 2500,
+    total_due: 2500,
+    current_bill: 2500,
+    prev_due: 0,
     due_date: '2026-11-28',
     grace_date: '2026-12-01',
     expiry_date: '2026-12-26',

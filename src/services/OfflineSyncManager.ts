@@ -9,6 +9,7 @@ import {
   restoreSubscriberOnInvoicePaid,
 } from '../lib/billingAndNetwork';
 import { sqliteOfflineAdapter } from '../lib/sqliteOfflineAdapter';
+import { normalizePaymentTransactionMode } from '../lib/ledgerCanonical';
 import {
   mirrorPendingPaymentsInSyncQueue,
   reportSupabaseReachability,
@@ -565,9 +566,9 @@ class OfflineSyncManager {
                   collected_by_id: p.agentId,
                   collected_by_name: p.agentName,
                   amount_paid: collectedNow,
-                  payment_mode: p.paymentMethod || 'Cash Handover',
+                  payment_mode: normalizePaymentTransactionMode(p.paymentMethod || 'Cash Handover'),
                   payment_date: p.collectedAtIso || nowIso,
-                  notes: `Offline auto-sync collection [action_id:${item.action_id}]`,
+                  notes: `Offline auto-sync collection (${p.paymentMethod || 'Cash Handover'}) [action_id:${item.action_id}]`,
                 },
               ]);
 
