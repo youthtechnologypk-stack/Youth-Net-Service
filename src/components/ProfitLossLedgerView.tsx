@@ -51,6 +51,7 @@ import {
   SupabasePortalUser,
 } from '../services/supabaseClient';
 import {
+  EXPENSES_LEDGER_UPDATED_EVENT,
   createExpenseViaApi,
   deleteCommissionPayoutViaApi,
   deleteExpenseViaApi,
@@ -280,7 +281,13 @@ export const ProfitLossLedgerView: React.FC<ProfitLossLedgerViewProps> = ({
       )
       .subscribe();
 
+    const handleCrossViewUpdate = () => {
+      void fetchFinancialLedgerData(true);
+    };
+    window.addEventListener(EXPENSES_LEDGER_UPDATED_EVENT, handleCrossViewUpdate);
+
     return () => {
+      window.removeEventListener(EXPENSES_LEDGER_UPDATED_EVENT, handleCrossViewUpdate);
       supabase.removeChannel(channel);
     };
   }, [fetchFinancialLedgerData]);
@@ -439,7 +446,9 @@ export const ProfitLossLedgerView: React.FC<ProfitLossLedgerViewProps> = ({
       return;
     }
 
+    const categoryMeta = getExpenseCategoryMeta(formState.expense_category);
     const payload = {
+      category: categoryMeta.label,
       expense_category: formState.expense_category,
       title: cleanTitle,
       vendor: formState.vendor.trim(),

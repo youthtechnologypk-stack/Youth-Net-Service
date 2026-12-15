@@ -123,6 +123,7 @@ import {
   updateComplaintViaApi,
 } from '../lib/complaintsClient';
 import {
+  EXPENSES_LEDGER_UPDATED_EVENT,
   createExpenseViaApi,
   fetchExpensesFromApi,
 } from '../lib/expensesLedgerClient';
@@ -1080,7 +1081,17 @@ export const ISPProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       })
       .subscribe();
 
+    const handleCrossViewUpdate = () => {
+      void fetchSupabaseExpenses();
+    };
+    if (typeof window !== 'undefined') {
+      window.addEventListener(EXPENSES_LEDGER_UPDATED_EVENT, handleCrossViewUpdate);
+    }
+
     return () => {
+      if (typeof window !== 'undefined') {
+        window.removeEventListener(EXPENSES_LEDGER_UPDATED_EVENT, handleCrossViewUpdate);
+      }
       supabase.removeChannel(realtimeChannel);
     };
   }, []);

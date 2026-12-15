@@ -58,6 +58,7 @@ import {
   updateDailyExpense,
 } from '../services/dailyCashReportService';
 import {
+  EXPENSES_LEDGER_UPDATED_EVENT,
   deleteCommissionPayoutViaApi,
   fetchUnifiedLedgerDirectSupabase,
   fetchUnifiedLedgerFromApi,
@@ -237,7 +238,13 @@ export const DailyCashReportView: React.FC<DailyCashReportViewProps> = ({
       )
       .subscribe();
 
+    const handleCrossViewUpdate = () => {
+      void loadReportData(true);
+    };
+    window.addEventListener(EXPENSES_LEDGER_UPDATED_EVENT, handleCrossViewUpdate);
+
     return () => {
+      window.removeEventListener(EXPENSES_LEDGER_UPDATED_EVENT, handleCrossViewUpdate);
       supabase.removeChannel(ch);
     };
   }, [loadReportData]);

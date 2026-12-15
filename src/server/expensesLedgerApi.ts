@@ -125,13 +125,20 @@ async function safeSelectTenantRows(
   }
 }
 
+function extractMissingColName(msg: string): string | null {
+  const m =
+    msg.match(/Could not find the ['"]([a-zA-Z0-9_]+)['"] column/i) ||
+    msg.match(/column\s+["']?([a-zA-Z0-9_]+)["']?/i);
+  return m?.[1] || null;
+}
+
 async function safeInsertAdaptive(
   sb: SupabaseClient,
   table: string,
   payload: Record<string, any>
 ): Promise<{ row: Record<string, any> | null; tableMissing: boolean; error?: string }> {
   const candidate = { ...payload };
-  for (let attempt = 0; attempt < 6; attempt++) {
+  for (let attempt = 0; attempt < 12; attempt++) {
     const res = await sb.from(table).insert([candidate]).select('*').single();
     if (!res.error && res.data) {
       return { row: res.data as Record<string, any>, tableMissing: false };
@@ -144,12 +151,15 @@ async function safeInsertAdaptive(
       };
     }
     const msg = String(res.error?.message || '');
-    const colMatch =
-      msg.match(/column ["']?([a-z0-9_]+)["']?/i) ||
-      msg.match(/Could not find the ['"]([a-z0-9_]+)['"] column/i);
-    if (isMissingColumnError(res.error) && colMatch && colMatch[1] in candidate) {
-      delete candidate[colMatch[1]];
-      continue;
+    const missingCol = extractMissingColName(msg);
+    if (isMissingColumnError(res.error) && missingCol) {
+      const matchedKey = Object.keys(candidate).find(
+        (k) => k.toLowerCase() === missingCol.toLowerCase()
+      );
+      if (matchedKey) {
+        delete candidate[matchedKey];
+        continue;
+      }
     }
     return { row: null, tableMissing: false, error: msg || `Insert into ${table} failed.` };
   }
@@ -165,7 +175,7 @@ async function safeUpdateAdaptive(
 ): Promise<{ row: Record<string, any> | null; tableMissing: boolean; error?: string }> {
   const candidate = { ...patch };
   let useTenantScope = true;
-  for (let attempt = 0; attempt < 6; attempt++) {
+  for (let attempt = 0; attempt < 12; attempt++) {
     let q: any = sb.from(table).update(candidate).eq('id', id);
     q = applyTenantFilterToQuery(q, tenantId, useTenantScope);
     const res = await q.select('*').maybeSingle();
@@ -183,12 +193,15 @@ async function safeUpdateAdaptive(
       useTenantScope = false;
       continue;
     }
-    const colMatch =
-      msg.match(/column ["']?([a-z0-9_]+)["']?/i) ||
-      msg.match(/Could not find the ['"]([a-z0-9_]+)['"] column/i);
-    if (isMissingColumnError(res.error) && colMatch && colMatch[1] in candidate) {
-      delete candidate[colMatch[1]];
-      continue;
+    const missingCol = extractMissingColName(msg);
+    if (isMissingColumnError(res.error) && missingCol) {
+      const matchedKey = Object.keys(candidate).find(
+        (k) => k.toLowerCase() === missingCol.toLowerCase()
+      );
+      if (matchedKey) {
+        delete candidate[matchedKey];
+        continue;
+      }
     }
     return { row: null, tableMissing: false, error: msg || `Update on ${table} failed.` };
   }
@@ -249,16 +262,20 @@ function resolveLedgerActor(req: Request): LedgerActor {
   const viewAllowedRoles = new Set([
     'ADMIN',
     'SUPER_ADMIN',
+    'MASTER_ADMIN',
     'MANAGER',
     'OWNER',
+    'TENANT_OWNER',
     'ISP_ADMIN',
     'BILLING_AGENT',
   ]);
   const writeAllowedRoles = new Set([
     'ADMIN',
     'SUPER_ADMIN',
+    'MASTER_ADMIN',
     'MANAGER',
     'OWNER',
+    'TENANT_OWNER',
     'ISP_ADMIN',
   ]);
   const blockedRoles = new Set(['CLIENT', 'SUBSCRIBER', 'DEALER', 'SUB_DEALER', 'FIELD_TECH']);
@@ -479,8 +496,8 @@ export function registerExpensesLedgerApi(app: Express, rawSb: SupabaseClient | 
     }
   };
 
-  // 1. GET /api/expenses — live operational expenses directly from Supabase `isp_expenses`
-  app.get('/api/expenses', async (req: Request, res: Response) => {
+  // 1. GET /api/expenses (and /api/ledger/expenses) — live operational expenses from Supabase `isp_expenses`
+  const handleGetExpenses = async (req: Request, res: Response) => {
     const sb = await getDb();
     if (!sb) {
       return res.status(503).json({ ok: false, error: 'Database client not initialized.' });
@@ -550,10 +567,10 @@ export function registerExpensesLedgerApi(app: Express, rawSb: SupabaseClient | 
     } catch (err: any) {
       return res.status(500).json({ ok: false, expenses: [], error: err?.message || 'Failed to load expenses.' });
     }
-  });
+  };
 
-  // 2. POST /api/expenses — unified endpoint used by BOTH Daily Cash Report & ISP Profit/Loss Ledger
-  app.post('/api/expenses', async (req: Request, res: Response) => {
+  // 2. POST /api/expenses (and /api/ledger/expenses) — unified endpoint used by BOTH Daily Cash Report & ISP Profit/Loss Ledger
+  const handleCreateExpense = async (req: Request, res: Response) => {
     const sb = await getDb();
     if (!sb) {
       return res.status(503).json({ ok: false, error: 'Database client not initialized.' });
@@ -650,6 +667,7 @@ export function registerExpensesLedgerApi(app: Express, rawSb: SupabaseClient | 
         category: displayCategory,
         expense_category: bucket,
         title,
+        vendor: vendorOrPayee || null,
         vendor_or_payee: vendorOrPayee || null,
         amount,
         payment_method: paymentMethod,
@@ -678,10 +696,10 @@ export function registerExpensesLedgerApi(app: Express, rawSb: SupabaseClient | 
     } catch (err: any) {
       return res.status(500).json({ ok: false, error: err?.message || 'Failed to record expense.' });
     }
-  });
+  };
 
-  // 3. PUT /api/expenses/:id — update expense in Supabase `isp_expenses`
-  app.put('/api/expenses/:id', async (req: Request, res: Response) => {
+  // 3. PUT/PATCH /api/expenses/:id (and /api/ledger/expenses/:id) — update expense in Supabase `isp_expenses`
+  const handleUpdateExpense = async (req: Request, res: Response) => {
     const sb = await getDb();
     if (!sb) {
       return res.status(503).json({ ok: false, error: 'Database client not initialized.' });
@@ -740,7 +758,10 @@ export function registerExpensesLedgerApi(app: Express, rawSb: SupabaseClient | 
       }
       if (body.vendor_or_payee !== undefined || body.vendor !== undefined || body.paid_by !== undefined || body.notes !== undefined) {
         const vendor = String(body.vendor_or_payee ?? body.vendor ?? body.paid_by ?? '').trim().slice(0, 140);
-        if (vendor) patch.vendor_or_payee = vendor;
+        if (vendor) {
+          patch.vendor = vendor;
+          patch.vendor_or_payee = vendor;
+        }
         patch.notes = encodeVendorTagInNotes(vendor, body.notes);
       }
 
@@ -759,10 +780,10 @@ export function registerExpensesLedgerApi(app: Express, rawSb: SupabaseClient | 
     } catch (err: any) {
       return res.status(500).json({ ok: false, error: err?.message || 'Failed to update expense.' });
     }
-  });
+  };
 
-  // 4. DELETE /api/expenses/:id — delete from `isp_expenses` (and linked legacy `daily_expenses` if any)
-  app.delete('/api/expenses/:id', async (req: Request, res: Response) => {
+  // 4. DELETE /api/expenses/:id (and /api/ledger/expenses/:id) — delete from `isp_expenses`
+  const handleDeleteExpense = async (req: Request, res: Response) => {
     const sb = await getDb();
     if (!sb) {
       return res.status(503).json({ ok: false, error: 'Database client not initialized.' });
@@ -789,9 +810,8 @@ export function registerExpensesLedgerApi(app: Express, rawSb: SupabaseClient | 
       }
 
       if (!existingRes.data) {
-        // Check legacy daily_expenses as safety net
-        const legacyDel = await sb.from('daily_expenses').delete().eq('id', id);
-        if (!legacyDel.error) {
+        const legacyDel = await sb.from('daily_expenses').delete().eq('id', id).select('id');
+        if (!legacyDel.error && Array.isArray(legacyDel.data) && legacyDel.data.length > 0) {
           return res.json({ ok: true, deletedId: id });
         }
         return res.status(404).json({ ok: false, error: 'Expense record not found.' });
@@ -820,7 +840,18 @@ export function registerExpensesLedgerApi(app: Express, rawSb: SupabaseClient | 
     } catch (err: any) {
       return res.status(500).json({ ok: false, error: err?.message || 'Failed to delete expense.' });
     }
-  });
+  };
+
+  app.get('/api/expenses', handleGetExpenses);
+  app.get('/api/ledger/expenses', handleGetExpenses);
+  app.post('/api/expenses', handleCreateExpense);
+  app.post('/api/ledger/expenses', handleCreateExpense);
+  app.put('/api/expenses/:id', handleUpdateExpense);
+  app.patch('/api/expenses/:id', handleUpdateExpense);
+  app.put('/api/ledger/expenses/:id', handleUpdateExpense);
+  app.patch('/api/ledger/expenses/:id', handleUpdateExpense);
+  app.delete('/api/expenses/:id', handleDeleteExpense);
+  app.delete('/api/ledger/expenses/:id', handleDeleteExpense);
 
   // 5. Commission & Salary Payouts directly in Supabase `public.isp_commission_payouts`
   app.get('/api/commissions/payouts', async (req: Request, res: Response) => {
