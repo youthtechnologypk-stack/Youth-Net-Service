@@ -79,15 +79,40 @@ export async function insertTicketSafe(
   return res;
 }
 
+const TICKET_UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function extractTicketFilterParts(idOrFilter: string, ticketNoHint?: string): {
+  uuidId: string | null;
+  ticketNo: string | null;
+} {
+  const raw = String(idOrFilter || '').trim();
+  const idMatch = raw.match(/id\.eq\.([^,]+)/i);
+  const tktMatch = raw.match(/ticket_no\.eq\.([^,]+)/i);
+
+  const rawIdCandidate = idMatch ? idMatch[1].trim() : !raw.includes(',') ? raw : '';
+  const uuidId = TICKET_UUID_REGEX.test(rawIdCandidate) ? rawIdCandidate : null;
+
+  let ticketNo = tktMatch ? tktMatch[1].trim() : ticketNoHint ? String(ticketNoHint).trim() : null;
+  if (!ticketNo && rawIdCandidate && !uuidId) {
+    ticketNo = rawIdCandidate;
+  }
+  return { uuidId, ticketNo };
+}
+
 /**
- * Updates a ticket row in Supabase while normalizing priority cleanly against tickets_priority_check.
+ * Updates a ticket row in Supabase while normalizing priority cleanly against tickets_priority_check
+ * and safely matching either UUID `id` or `ticket_no` without triggering Postgres UUID syntax errors.
  */
 export async function updateTicketSafe(
   supabase: SupabaseClient,
   idOrTicketNoFilter: string,
-  payload: Record<string, any>
+  payload: Record<string, any>,
+  ticketNoHint?: string
 ): Promise<{ error: any }> {
-  const normalizedPayload: Record<string, any> = { ...payload };
+  const normalizedPayload: Record<string, any> = {};
+  for (const [k, v] of Object.entries(payload)) {
+    if (v !== undefined) normalizedPayload[k] = v;
+  }
   if (normalizedPayload.priority !== undefined) {
     normalizedPayload.priority = normalizeTicketPriority(normalizedPayload.priority);
   }
@@ -95,17 +120,53 @@ export async function updateTicketSafe(
     normalizedPayload.status = String(normalizedPayload.status).trim().toUpperCase();
   }
 
-  let res = await supabase.from('tickets').update(normalizedPayload).or(idOrTicketNoFilter);
+  const { uuidId, ticketNo } = extractTicketFilterParts(idOrTicketNoFilter, ticketNoHint);
+
+  const runUpdate = async (body: Record<string, any>) => {
+    if (uuidId && ticketNo && ticketNo !== uuidId) {
+      return supabase.from('tickets').update(body).or(`id.eq.${uuidId},ticket_no.eq.${ticketNo}`);
+    }
+    if (uuidId) {
+      return supabase.from('tickets').update(body).eq('id', uuidId);
+    }
+    if (ticketNo) {
+      return supabase.from('tickets').update(body).eq('ticket_no', ticketNo);
+    }
+    return supabase.from('tickets').update(body).or(idOrTicketNoFilter);
+  };
+
+  let res = await runUpdate(normalizedPayload);
   if (res.error && isTicketPriorityConstraintError(res.error) && normalizedPayload.priority) {
-    res = await supabase
-      .from('tickets')
-      .update({
-        ...normalizedPayload,
-        priority: String(normalizedPayload.priority).toLowerCase(),
-      })
-      .or(idOrTicketNoFilter);
+    res = await runUpdate({
+      ...normalizedPayload,
+      priority: String(normalizedPayload.priority).toLowerCase(),
+    });
   }
-  return res;
+  return { error: res.error };
+}
+
+/**
+ * Deletes a ticket row in Supabase safely by UUID `id` or `ticket_no`.
+ */
+export async function deleteTicketSafe(
+  supabase: SupabaseClient,
+  idOrTicketNo: string,
+  ticketNoHint?: string
+): Promise<{ error: any }> {
+  const { uuidId, ticketNo } = extractTicketFilterParts(idOrTicketNo, ticketNoHint);
+  if (uuidId && ticketNo && ticketNo !== uuidId) {
+    const { error } = await supabase.from('tickets').delete().or(`id.eq.${uuidId},ticket_no.eq.${ticketNo}`);
+    return { error };
+  }
+  if (uuidId) {
+    const { error } = await supabase.from('tickets').delete().eq('id', uuidId);
+    return { error };
+  }
+  if (ticketNo) {
+    const { error } = await supabase.from('tickets').delete().eq('ticket_no', ticketNo);
+    return { error };
+  }
+  return { error: new Error('Invalid ticket identifier') };
 }
 
 export interface LiveFieldAgentLedger extends FieldAgent {

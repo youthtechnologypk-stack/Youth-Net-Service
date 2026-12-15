@@ -52,31 +52,64 @@ export async function getWorkingInvoicesDb(primaryDb: SupabaseClient): Promise<S
 }
 
 function extractMissingCol(err: any): string | null {
-  const msg = String(err?.message || err || '');
+  const msg = String(err?.message || err?.details || err?.hint || '');
   const m =
     msg.match(/Could not find the ['"]([a-zA-Z0-9_]+)['"] column/i) ||
-    msg.match(/column\s+["']?([a-zA-Z0-9_]+)["']?\s+(?:of relation|does not exist)/i);
+    msg.match(/column\s+["']?([a-zA-Z0-9_]+)["']?\s+(?:of relation|does not exist)/i) ||
+    msg.match(/column\s+[a-zA-Z0-9_]+\.["']?([a-zA-Z0-9_]+)["']?\s+does not exist/i) ||
+    msg.match(/column\s+["']?([a-zA-Z0-9_]+)["']?\s+does not exist/i);
   return m?.[1] || null;
 }
+
+const SERVER_CORE_INVOICE_COLS = new Set([
+  'invoice_no',
+  'subscriber_username',
+  'amount',
+  'status',
+  'due_date',
+]);
+
+const SERVER_OPTIONAL_INVOICE_COLS = new Set([
+  'billing_month',
+  'payment_date',
+  'paid_at',
+  'paid_amount',
+  'payment_method',
+  'notes',
+  'package_profile',
+  'package_name',
+  'cycle_day',
+  'billing_cycle_day',
+  'assigned_agent',
+  'assigned_agent_id',
+  'assigned_agent_name',
+  'shifted_to_next_month',
+  'base_amount',
+  'discount_amount',
+  'net_amount',
+  'auto_generated',
+  'subscriber_id',
+  'dealer_id',
+  'sub_dealer_id',
+  'created_by_id',
+  'tenant_id',
+]);
 
 export async function safeUpdateInvoiceRowAdaptive(
   db: SupabaseClient,
   invoiceId: string,
   payload: Record<string, any>
 ): Promise<{ data: any; error: any; appliedPayload: Record<string, any> }> {
-  const working: Record<string, any> = { ...payload };
-  const optionalCols = new Set([
-    'payment_date',
-    'notes',
-    'package_profile',
-    'package_name',
-    'billing_cycle_day',
-    'assigned_agent',
-    'shifted_to_next_month',
-  ]);
+  const working: Record<string, any> = {};
+  for (const [k, v] of Object.entries(payload)) {
+    if (v !== undefined) working[k] = v;
+  }
   let lastError: any = null;
 
-  for (let attempt = 0; attempt < 10; attempt++) {
+  for (let attempt = 0; attempt < 20; attempt++) {
+    if (Object.keys(working).length === 0) {
+      return { data: null, error: null, appliedPayload: working };
+    }
     const { data, error } = await db
       .from('invoices')
       .update(working)
@@ -90,7 +123,40 @@ export async function safeUpdateInvoiceRowAdaptive(
 
     lastError = error;
     const col = extractMissingCol(error);
-    if (col && col in working && optionalCols.has(col)) {
+    if (col && col in working && (SERVER_OPTIONAL_INVOICE_COLS.has(col) || !SERVER_CORE_INVOICE_COLS.has(col))) {
+      delete working[col];
+      continue;
+    }
+    break;
+  }
+
+  return { data: null, error: lastError, appliedPayload: working };
+}
+
+export async function safeInsertInvoiceRowAdaptive(
+  db: SupabaseClient,
+  payload: Record<string, any>
+): Promise<{ data: any; error: any; appliedPayload: Record<string, any> }> {
+  const working: Record<string, any> = {};
+  for (const [k, v] of Object.entries(payload)) {
+    if (v !== undefined) working[k] = v;
+  }
+  let lastError: any = null;
+
+  for (let attempt = 0; attempt < 20; attempt++) {
+    const { data, error } = await db
+      .from('invoices')
+      .insert([working])
+      .select('*')
+      .maybeSingle();
+
+    if (!error) {
+      return { data, error: null, appliedPayload: working };
+    }
+
+    lastError = error;
+    const col = extractMissingCol(error);
+    if (col && col in working && (SERVER_OPTIONAL_INVOICE_COLS.has(col) || !SERVER_CORE_INVOICE_COLS.has(col))) {
       delete working[col];
       continue;
     }
@@ -549,4 +615,182 @@ export function registerInvoicesPaymentApi(app: Express, primaryDb: SupabaseClie
   app.patch('/api/payment-transactions/:id', handleUpdatePaymentTransaction);
   app.put('/api/payment-transactions/:id', handleUpdatePaymentTransaction);
   app.post('/api/payment-transactions/:id/update', handleUpdatePaymentTransaction);
+
+  // POST /api/invoices — Create invoice with adaptive schema column stripping
+  app.post('/api/invoices', async (req: Request, res: Response) => {
+    try {
+      const db = await getWorkingInvoicesDb(primaryDb);
+      const auth = await resolveInvoiceActorAndScope(req, db);
+      if (!auth.ok || !auth.caller) {
+        return res.status(auth.statusCode || 401).json({ success: false, error: auth.error });
+      }
+      if (!auth.perms.collect_fee && !auth.perms.edit_delete_invoice) {
+        return res.status(403).json({
+          success: false,
+          error: 'Permission Denied: Billing / Invoice creation permission is required.',
+        });
+      }
+
+      const subUsername = String(req.body?.subscriber_username || '').trim().toLowerCase();
+      if (!subUsername) {
+        return res.status(400).json({ success: false, error: 'subscriber_username is required.' });
+      }
+
+      const amount = Number(req.body?.amount ?? req.body?.net_amount ?? 0);
+      if (!Number.isFinite(amount) || amount < 0) {
+        return res.status(400).json({ success: false, error: 'Valid invoice amount >= 0 is required.' });
+      }
+
+      const dueDate = String(req.body?.due_date || getTodayPktDateKey()).trim().slice(0, 10);
+      if (!isValidYmdDate(dueDate)) {
+        return res.status(400).json({ success: false, error: 'Valid due_date (YYYY-MM-DD) is required.' });
+      }
+
+      if (
+        auth.scope.isIsolated &&
+        !auth.scope.allowedSubscriberUsernames?.has(subUsername)
+      ) {
+        return res.status(403).json({
+          success: false,
+          error: 'Access Denied: Subscriber is outside your Dealer/Sub-Dealer scope.',
+        });
+      }
+
+      const invoiceNo =
+        String(req.body?.invoice_no || '').trim() ||
+        `INV-${dueDate.slice(0, 7).replace('-', '')}-${Math.floor(1000 + Math.random() * 9000)}`;
+      const rawStatus = String(req.body?.status || 'DUE').trim().toUpperCase();
+      const allowedStatus = new Set(['DUE', 'PARTIAL', 'PAID', 'OVERDUE']);
+      const status = allowedStatus.has(rawStatus) ? rawStatus : 'DUE';
+
+      const [yr, mo] = dueDate.split('-').map(Number);
+      const defaultBillingMonth = new Date(Date.UTC(yr || new Date().getUTCFullYear(), Math.max(0, (mo || 1) - 1), 15))
+        .toLocaleString('en-US', { month: 'short', year: 'numeric', timeZone: 'UTC' });
+
+      const insertPayload: Record<string, any> = {
+        invoice_no: invoiceNo,
+        subscriber_username: subUsername,
+        subscriber_id: req.body?.subscriber_id || null,
+        assigned_agent_id: req.body?.assigned_agent_id || null,
+        assigned_agent_name: req.body?.assigned_agent_name || null,
+        amount,
+        base_amount: req.body?.base_amount !== undefined ? Number(req.body.base_amount) : undefined,
+        discount_amount: req.body?.discount_amount !== undefined ? Number(req.body.discount_amount) : undefined,
+        net_amount: req.body?.net_amount !== undefined ? Number(req.body.net_amount) : amount,
+        paid_amount: status === 'PAID' ? amount : Number(req.body?.paid_amount || 0),
+        status,
+        due_date: dueDate,
+        billing_month: req.body?.billing_month ? String(req.body.billing_month).trim() : defaultBillingMonth,
+        cycle_day: Number(req.body?.cycle_day || dueDate.split('-')[2] || 1),
+        package_profile: req.body?.package_profile || req.body?.package_name || undefined,
+        package_name: req.body?.package_name || req.body?.package_profile || undefined,
+        notes: req.body?.notes ? String(req.body.notes).trim().slice(0, 500) : undefined,
+        dealer_id: req.body?.dealer_id || undefined,
+        sub_dealer_id: req.body?.sub_dealer_id || undefined,
+        created_by_id: auth.caller.id,
+        tenant_id: req.body?.tenant_id || auth.caller.tenant_id || 'youth-net',
+        created_at: new Date().toISOString(),
+      };
+
+      const { data, error, appliedPayload } = await safeInsertInvoiceRowAdaptive(db, insertPayload);
+      if (error) {
+        return res.status(500).json({ success: false, error: error.message || 'Failed to insert invoice.' });
+      }
+      return res.json({ success: true, data: data || appliedPayload });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err?.message || 'Failed to create invoice.' });
+    }
+  });
+
+  // POST /api/invoices/:id/shift-next-month — Backend Shift +1M endpoint resilient to missing schema columns
+  app.post('/api/invoices/:id/shift-next-month', async (req: Request, res: Response) => {
+    try {
+      const db = await getWorkingInvoicesDb(primaryDb);
+      const auth = await resolveInvoiceActorAndScope(req, db);
+      if (!auth.ok || !auth.caller) {
+        return res.status(auth.statusCode || 401).json({ success: false, error: auth.error });
+      }
+      if (!auth.perms.collect_fee && !auth.perms.edit_delete_invoice) {
+        return res.status(403).json({
+          success: false,
+          error: 'Permission Denied: Billing / Shift +1M permission is required.',
+        });
+      }
+
+      const invoiceId = String(req.params.id || '').trim();
+      if (!invoiceId || invoiceId.length > 80) {
+        return res.status(400).json({ success: false, error: 'Invalid invoice ID.' });
+      }
+
+      const { data: sourceInv, error: fetchErr } = await db
+        .from('invoices')
+        .select('*')
+        .eq('id', invoiceId)
+        .maybeSingle();
+
+      if (fetchErr) {
+        return res.status(500).json({ success: false, error: fetchErr.message });
+      }
+      if (!sourceInv) {
+        return res.status(404).json({ success: false, error: 'Source invoice not found.' });
+      }
+      if (!isInvoiceInActorScope(auth.scope, sourceInv)) {
+        return res.status(403).json({
+          success: false,
+          error: 'Access Denied: Invoice is outside your Dealer/Sub-Dealer scope.',
+        });
+      }
+
+      const baseDue = String(sourceInv.due_date || getTodayPktDateKey()).slice(0, 10);
+      const [by, bm, bd] = baseDue.split('-').map(Number);
+      const anchorDay = Math.max(1, Math.min(31, Number(sourceInv.cycle_day || bd || 1)));
+      const nextMonthAnchor = new Date(Date.UTC(by || new Date().getUTCFullYear(), (bm || 1), 1));
+      const ny = nextMonthAnchor.getUTCFullYear();
+      const nm = nextMonthAnchor.getUTCMonth() + 1;
+      const daysInTarget = new Date(Date.UTC(ny, nm, 0)).getUTCDate();
+      const clampedDay = Math.min(anchorDay, daysInTarget);
+      const newDueDate = `${ny}-${String(nm).padStart(2, '0')}-${String(clampedDay).padStart(2, '0')}`;
+      const billingMonthLabel = new Date(Date.UTC(ny, nm - 1, 15)).toLocaleString('en-US', {
+        month: 'short',
+        year: 'numeric',
+        timeZone: 'UTC',
+      });
+      const compactYm = `${ny}${String(nm).padStart(2, '0')}`;
+      const invoiceNo = `INV-${compactYm}-${Math.floor(1000 + Math.random() * 9000)}`;
+
+      const { data: created, error: insertErr, appliedPayload } = await safeInsertInvoiceRowAdaptive(db, {
+        invoice_no: invoiceNo,
+        subscriber_id: sourceInv.subscriber_id || null,
+        subscriber_username: sourceInv.subscriber_username,
+        assigned_agent_id: sourceInv.assigned_agent_id || null,
+        assigned_agent_name: sourceInv.assigned_agent_name || null,
+        amount: Number(sourceInv.amount || 0),
+        paid_amount: 0,
+        status: 'DUE',
+        due_date: newDueDate,
+        billing_month: billingMonthLabel,
+        cycle_day: anchorDay,
+        package_profile: sourceInv.package_profile || sourceInv.package_name || undefined,
+        package_name: sourceInv.package_name || sourceInv.package_profile || undefined,
+        dealer_id: sourceInv.dealer_id || undefined,
+        sub_dealer_id: sourceInv.sub_dealer_id || undefined,
+        tenant_id: sourceInv.tenant_id || auth.caller.tenant_id || 'youth-net',
+        notes: `Next-month bill (${billingMonthLabel}) generated via Shift +1M from #${sourceInv.invoice_no}.`,
+        created_at: new Date().toISOString(),
+      });
+
+      if (insertErr) {
+        return res.status(500).json({ success: false, error: insertErr.message || 'Shift +1M failed.' });
+      }
+
+      return res.json({
+        success: true,
+        data: created || appliedPayload,
+        billingMonthLabel,
+        newDueDate,
+      });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err?.message || 'Shift +1M failed.' });
+    }
+  });
 }

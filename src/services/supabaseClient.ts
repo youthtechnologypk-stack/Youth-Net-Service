@@ -407,6 +407,7 @@ export interface SupabaseInvoice {
   paid_amount?: number;
   status: 'DUE' | 'PARTIAL' | 'PAID' | 'OVERDUE' | 'UNPAID';
   due_date: string;
+  billing_month?: string | null;
   cycle_day: number;
   shifted_to_next_month?: boolean | null;
   notes?: string | null;
@@ -420,11 +421,15 @@ ALTER TABLE public.portal_users
   ADD COLUMN IF NOT EXISTS discount_amount NUMERIC DEFAULT 0;
 
 ALTER TABLE public.invoices
+  ADD COLUMN IF NOT EXISTS billing_month TEXT,
+  ADD COLUMN IF NOT EXISTS notes TEXT,
   ADD COLUMN IF NOT EXISTS base_amount NUMERIC,
   ADD COLUMN IF NOT EXISTS discount_amount NUMERIC DEFAULT 0,
   ADD COLUMN IF NOT EXISTS net_amount NUMERIC,
   ADD COLUMN IF NOT EXISTS auto_generated BOOLEAN DEFAULT FALSE,
-  ADD COLUMN IF NOT EXISTS payment_date DATE;
+  ADD COLUMN IF NOT EXISTS shifted_to_next_month BOOLEAN DEFAULT FALSE,
+  ADD COLUMN IF NOT EXISTS payment_date DATE,
+  ADD COLUMN IF NOT EXISTS paid_at TIMESTAMPTZ;
 
 NOTIFY pgrst, 'reload schema';`;
 

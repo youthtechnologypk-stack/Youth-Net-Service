@@ -26,10 +26,11 @@ import {
   FileSpreadsheet,
   FileDown,
   Receipt,
+  X,
 } from 'lucide-react';
 import { useISP } from '../context/ISPContext';
 import { useCurrency } from '../context/CurrencyContext';
-import { Customer } from '../types/isp';
+import { ComplaintTicket, Customer } from '../types/isp';
 import { FeatureGate } from './FeatureGate';
 import { useAuth } from '../context/AuthContext';
 import { UserAccount } from '../types/auth';
@@ -64,6 +65,7 @@ import { safeMikrotikFetch } from '../services/mikrotikRestClient';
 import { AgentProfileView } from './AgentProfileView';
 import { EditLedgerEntryModal } from './EditLedgerEntryModal';
 import { DeleteLedgerEntryModal } from './DeleteLedgerEntryModal';
+import { EditTicketModal } from './EditTicketModal';
 import {
   FieldAuditLedgerRow,
   buildFieldAuditLedgerRows,
@@ -189,6 +191,12 @@ export const ManagerOperationsDashboard: React.FC<ManagerOperationsDashboardProp
   const [editAddress, setEditAddress] = useState('');
   const [editArea, setEditArea] = useState('');
   const [isSavingSub, setIsSavingSub] = useState(false);
+
+  // Complaint edit/delete modal state
+  const { deleteComplaintTicket } = useISP();
+  const [editingTicket, setEditingTicket] = useState<ComplaintTicket | null>(null);
+  const [deletingTicket, setDeletingTicket] = useState<SupabaseTicket | null>(null);
+  const [isDeletingTicket, setIsDeletingTicket] = useState(false);
 
   const showToast = (msg: string, type: 'success' | 'error' = 'success') => {
     setToastNotice({ text: msg, type });
@@ -1447,14 +1455,67 @@ export const ManagerOperationsDashboard: React.FC<ManagerOperationsDashboardProp
                           </span>
                         </td>
                         <td className="py-2.5 px-3 text-right">
-                          {!isResolved && (
+                          <div className="inline-flex items-center gap-1.5">
                             <button
-                              onClick={() => handleResolveTicket(ticket)}
-                              className="px-2 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-slate-950 font-bold transition cursor-pointer"
+                              type="button"
+                              onClick={() => {
+                                const rawIssue = String(ticket.issue || '').trim();
+                                const catMatch = rawIssue.match(/^\[([A-Z0-9_]+)\]\s*(.*)$/i);
+                                const parsedCat = catMatch?.[1]?.toLowerCase() || '';
+                                const validCats = new Set(['fiber_cut', 'no_internet', 'slow_speed', 'router_issue', 'billing_issue']);
+                                const body = catMatch ? catMatch[2] : rawIssue;
+                                const colIdx = body.indexOf(':');
+                                setEditingTicket({
+                                  id: ticket.id,
+                                  ticketNumber: ticket.ticket_no,
+                                  customerId: ticket.subscriber_username,
+                                  customerName: ticket.subscriber_username,
+                                  pppoeUsername: ticket.subscriber_username,
+                                  customerPhone: phone || '',
+                                  customerAddress: sub?.address || '',
+                                  areaNode: sub?.area || 'Main Node',
+                                  category: (validCats.has(parsedCat) ? parsedCat : 'router_issue') as ComplaintTicket['category'],
+                                  priority: (ticket.priority || 'medium').toLowerCase() as ComplaintTicket['priority'],
+                                  status:
+                                    stUpper === 'RESOLVED'
+                                      ? 'resolved'
+                                      : stUpper === 'IN_PROGRESS'
+                                        ? 'in_progress'
+                                        : 'open',
+                                  title: colIdx > 0 ? body.slice(0, colIdx).trim() : body,
+                                  description: colIdx > 0 ? body.slice(colIdx + 1).trim() : body,
+                                  assignedAgentId: ticket.assigned_agent_id || undefined,
+                                  assignedAgentName: ticket.assigned_agent_name || undefined,
+                                  slaTargetHours: 4,
+                                  createdAt: ticket.created_at || new Date().toISOString(),
+                                  slaDeadline: new Date().toISOString(),
+                                  routerId: 'router-ccr2004-core',
+                                });
+                              }}
+                              className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-cyan-300 border border-slate-700 transition cursor-pointer inline-flex items-center gap-1"
+                              title="Edit Ticket"
                             >
-                              Resolve
+                              <Edit className="w-3 h-3" />
+                              <span>Edit</span>
                             </button>
-                          )}
+                            <button
+                              type="button"
+                              onClick={() => setDeletingTicket(ticket)}
+                              className="px-2 py-1 rounded bg-rose-950/70 hover:bg-rose-900 text-rose-300 border border-rose-800/80 transition cursor-pointer inline-flex items-center gap-1"
+                              title="Delete Ticket"
+                            >
+                              <Trash2 className="w-3 h-3" />
+                              <span>Delete</span>
+                            </button>
+                            {!isResolved && (
+                              <button
+                                onClick={() => handleResolveTicket(ticket)}
+                                className="px-2 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-slate-950 font-bold transition cursor-pointer"
+                              >
+                                Resolve
+                              </button>
+                            )}
+                          </div>
                         </td>
                       </tr>
                     );
@@ -2243,6 +2304,71 @@ export const ManagerOperationsDashboard: React.FC<ManagerOperationsDashboardProp
           fetchOperationsData();
         }}
       />
+
+      <EditTicketModal
+        ticket={editingTicket}
+        isOpen={Boolean(editingTicket)}
+        onClose={() => setEditingTicket(null)}
+        onTicketUpdated={() => {
+          fetchOperationsData();
+          showToast('Complaint ticket updated cleanly.', 'success');
+        }}
+      />
+
+      {deletingTicket && (
+        <div className="fixed inset-0 z-[9999] flex items-center justify-center bg-black/75 backdrop-blur-sm p-3 overflow-y-auto animate-fade-in">
+          <div className="w-[95vw] sm:w-full max-w-md mx-auto my-auto rounded-2xl box-border bg-slate-900 border border-rose-800/80 p-5 space-y-4 shadow-2xl">
+            <div className="flex items-center justify-between border-b border-slate-800 pb-3">
+              <div className="flex items-center gap-2 text-rose-400">
+                <Trash2 className="w-5 h-5" />
+                <h3 className="text-base font-bold text-white">Delete Complaint Ticket?</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setDeletingTicket(null)}
+                disabled={isDeletingTicket}
+                className="text-slate-400 hover:text-white p-1 rounded-lg hover:bg-slate-800 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <p className="text-xs text-slate-300">
+              Delete ticket <strong className="font-mono text-white">{deletingTicket.ticket_no}</strong> ({deletingTicket.issue})?
+            </p>
+            <div className="flex items-center justify-end gap-2.5 pt-2">
+              <button
+                type="button"
+                onClick={() => setDeletingTicket(null)}
+                disabled={isDeletingTicket}
+                className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={isDeletingTicket}
+                onClick={async () => {
+                  setIsDeletingTicket(true);
+                  try {
+                    await deleteComplaintTicket(deletingTicket.id, deletingTicket.ticket_no);
+                    setTickets((prev) => prev.filter((t) => t.id !== deletingTicket.id));
+                    setDeletingTicket(null);
+                    showToast(`Complaint ${deletingTicket.ticket_no} deleted.`, 'success');
+                  } catch (err: any) {
+                    showToast(err?.message || 'Failed to delete complaint.', 'error');
+                  } finally {
+                    setIsDeletingTicket(false);
+                  }
+                }}
+                className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>{isDeletingTicket ? 'Deleting...' : 'Delete Complaint'}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

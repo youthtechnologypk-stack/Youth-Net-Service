@@ -40,6 +40,14 @@ ALTER TABLE public.portal_users
 ALTER TABLE IF EXISTS public.invoices
     ADD COLUMN IF NOT EXISTS package_profile TEXT,
     ADD COLUMN IF NOT EXISTS package_name TEXT,
+    ADD COLUMN IF NOT EXISTS billing_month TEXT,
+    ADD COLUMN IF NOT EXISTS notes TEXT,
+    ADD COLUMN IF NOT EXISTS base_amount NUMERIC,
+    ADD COLUMN IF NOT EXISTS discount_amount NUMERIC DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS net_amount NUMERIC,
+    ADD COLUMN IF NOT EXISTS auto_generated BOOLEAN DEFAULT FALSE,
+    ADD COLUMN IF NOT EXISTS payment_date DATE,
+    ADD COLUMN IF NOT EXISTS paid_at TIMESTAMPTZ,
     ADD COLUMN IF NOT EXISTS shifted_to_next_month BOOLEAN DEFAULT FALSE;
 
 CREATE INDEX IF NOT EXISTS idx_portal_users_role_billing_status ON public.portal_users (role, billing_status);

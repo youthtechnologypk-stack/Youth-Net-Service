@@ -1180,23 +1180,40 @@ async function safeInsertDueInvoiceServer(
   supabase: SupabaseClient,
   payload: Record<string, any>
 ): Promise<{ data: any; error: any }> {
-  const working: Record<string, any> = { ...payload };
+  const working: Record<string, any> = {};
+  for (const [k, v] of Object.entries(payload)) {
+    if (v !== undefined) working[k] = v;
+  }
+  const coreCols = new Set([
+    'invoice_no',
+    'subscriber_username',
+    'amount',
+    'status',
+    'due_date',
+  ]);
   const optionalCols = new Set([
     'tenant_id',
+    'subscriber_id',
     'package_profile',
     'package_name',
+    'billing_month',
+    'notes',
+    'cycle_day',
+    'billing_cycle_day',
     'base_amount',
     'discount_amount',
     'net_amount',
     'auto_generated',
     'shifted_to_next_month',
+    'payment_date',
+    'paid_at',
     'sub_dealer_id',
     'dealer_id',
     'created_by_id',
   ]);
   let lastResult: { data: any; error: any } = { data: null, error: null };
 
-  for (let attempt = 0; attempt < 12; attempt++) {
+  for (let attempt = 0; attempt < 20; attempt++) {
     const { data, error } = await supabase
       .from('invoices')
       .insert([working])
@@ -1205,12 +1222,13 @@ async function safeInsertDueInvoiceServer(
     if (!error) return { data, error: null };
     lastResult = { data, error };
 
-    const msg = String(error.message || error.details || '');
+    const msg = String(error.message || error.details || error.hint || '');
     const match =
       msg.match(/Could not find the ['"]([a-zA-Z0-9_]+)['"] column/i) ||
       msg.match(/column\s+["']?([a-zA-Z0-9_]+)["']?\s+(?:of relation|does not exist)/i);
-    if (match?.[1] && match[1] in working && optionalCols.has(match[1])) {
-      delete working[match[1]];
+    const missingCol = match?.[1] || null;
+    if (missingCol && missingCol in working && (optionalCols.has(missingCol) || !coreCols.has(missingCol))) {
+      delete working[missingCol];
       continue;
     }
     if (isMissingTableOrColumnError(error)) {

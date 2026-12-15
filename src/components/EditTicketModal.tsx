@@ -1,8 +1,9 @@
 import React, { useState, useEffect } from 'react';
-import { X, CheckCircle2, AlertTriangle, ShieldCheck, UserCheck, Wrench, Clock } from 'lucide-react';
+import { X, CheckCircle2, AlertTriangle, Wrench } from 'lucide-react';
 import { supabase, SupabasePortalUser } from '../services/supabaseClient';
-import { ComplaintTicket } from '../types/isp';
-import { FIELD_STAFF_ROLES, normalizeTicketPriority, updateTicketSafe } from '../lib/anniversaryBilling';
+import { ComplaintTicket, TicketCategory } from '../types/isp';
+import { FIELD_STAFF_ROLES, normalizeTicketPriority } from '../lib/anniversaryBilling';
+import { useISP } from '../context/ISPContext';
 
 export interface EditTicketModalProps {
   ticket: ComplaintTicket | null;
@@ -17,7 +18,12 @@ export const EditTicketModal: React.FC<EditTicketModalProps> = ({
   onClose,
   onTicketUpdated,
 }) => {
+  const { updateComplaintTicket } = useISP();
+
+  const [subscriberUsername, setSubscriberUsername] = useState('');
+  const [category, setCategory] = useState<TicketCategory>('router_issue');
   const [title, setTitle] = useState('');
+  const [description, setDescription] = useState('');
   const [priority, setPriority] = useState<'LOW' | 'MEDIUM' | 'HIGH' | 'CRITICAL'>('MEDIUM');
   const [status, setStatus] = useState<'OPEN' | 'IN_PROGRESS' | 'RESOLVED'>('OPEN');
   const [assignedAgentId, setAssignedAgentId] = useState<string>('');
@@ -56,11 +62,26 @@ export const EditTicketModal: React.FC<EditTicketModalProps> = ({
   // Populate form with ticket values when ticket changes
   useEffect(() => {
     if (ticket) {
-      setTitle(ticket.title || ticket.description || '');
+      const subName = ticket.pppoeUsername || ticket.customerName || ticket.customerId || '';
+      setSubscriberUsername(String(subName).replace(/^@+/, ''));
+
+      const validCats: TicketCategory[] = [
+        'fiber_cut',
+        'no_internet',
+        'slow_speed',
+        'router_issue',
+        'billing_issue',
+      ];
+      setCategory(
+        ticket.category && validCats.includes(ticket.category) ? ticket.category : 'router_issue'
+      );
+
+      setTitle(ticket.title || '');
+      setDescription(ticket.description || '');
       setPriority(normalizeTicketPriority(ticket.priority));
 
       const st = (ticket.status || 'OPEN').toUpperCase();
-      if (st === 'RESOLVED') {
+      if (st === 'RESOLVED' || st === 'CLOSED') {
         setStatus('RESOLVED');
       } else if (st === 'ASSIGNED' || st === 'IN_PROGRESS') {
         setStatus('IN_PROGRESS');
@@ -96,25 +117,25 @@ export const EditTicketModal: React.FC<EditTicketModalProps> = ({
     setIsSubmitting(true);
     setErrorMsg(null);
     try {
-      // Safe UPDATE to Supabase tickets table respecting tickets_priority_check
-      const { error: sbError } = await updateTicketSafe(
-        supabase,
-        `id.eq.${ticket.id},ticket_no.eq.${ticket.ticketNumber || ticket.id}`,
-        {
-          issue: title.trim(),
-          priority: normalizeTicketPriority(priority),
-          status: status,
-          assigned_agent_id: assignedAgentId || null,
-          assigned_agent_name: assignedAgentName || null,
-        }
-      );
+      const mappedStatus: ComplaintTicket['status'] =
+        status === 'RESOLVED' ? 'resolved' : status === 'IN_PROGRESS' ? 'in_progress' : 'open';
 
-      if (sbError) throw sbError;
+      await updateComplaintTicket(ticket.id, {
+        ticketNumber: ticket.ticketNumber,
+        subscriberUsername: subscriberUsername.trim().replace(/^@+/, '').toLowerCase() || undefined,
+        category,
+        title: title.trim(),
+        description: description.trim(),
+        priority: priority.toLowerCase() as ComplaintTicket['priority'],
+        status: mappedStatus,
+        assignedAgentId: assignedAgentId || null,
+        assignedAgentName: assignedAgentName || null,
+      });
 
       onTicketUpdated();
       onClose();
     } catch (err: any) {
-      setErrorMsg(err.message || 'Failed to update ticket in Supabase');
+      setErrorMsg(err?.message || 'Failed to update complaint ticket');
     } finally {
       setIsSubmitting(false);
     }
@@ -133,11 +154,11 @@ export const EditTicketModal: React.FC<EditTicketModalProps> = ({
               <h3 className="text-sm font-bold text-white flex items-center gap-2">
                 <span>Edit Ticket {ticket.ticketNumber}</span>
                 <span className="text-[10px] px-2 py-0.5 rounded font-mono uppercase bg-slate-800 text-slate-300 border border-slate-700">
-                  @{ticket.customerName || ticket.customerId}
+                  @{subscriberUsername || ticket.customerName || ticket.customerId}
                 </span>
               </h3>
               <p className="text-[11px] text-slate-400 font-mono">
-                Update priority, SLA category, technician assignment &amp; status
+                Update subscriber, category, priority, status, technician &amp; notes
               </p>
             </div>
           </div>
@@ -160,6 +181,35 @@ export const EditTicketModal: React.FC<EditTicketModalProps> = ({
             </div>
           )}
 
+          {/* Subscriber & Issue Category */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div className="space-y-1.5">
+              <label className="text-slate-300 font-semibold block">Subscriber Username</label>
+              <input
+                type="text"
+                value={subscriberUsername}
+                onChange={(e) => setSubscriberUsername(e.target.value)}
+                placeholder="e.g. ali_khan"
+                className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3.5 py-2 text-white font-mono placeholder-slate-500 focus:outline-none focus:border-cyan-500"
+              />
+            </div>
+
+            <div className="space-y-1.5">
+              <label className="text-slate-300 font-semibold block">Issue Category</label>
+              <select
+                value={category}
+                onChange={(e) => setCategory(e.target.value as TicketCategory)}
+                className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-white focus:outline-none focus:border-cyan-500"
+              >
+                <option value="fiber_cut">Fiber Cut (2h SLA)</option>
+                <option value="no_internet">No Internet (3h SLA)</option>
+                <option value="slow_speed">Slow Speed / Latency</option>
+                <option value="router_issue">Router / ONT Fault</option>
+                <option value="billing_issue">Billing / Walled Garden</option>
+              </select>
+            </div>
+          </div>
+
           {/* Ticket Issue Title */}
           <div className="space-y-1.5">
             <label className="text-slate-300 font-semibold block">Ticket Issue / Fault Title</label>
@@ -170,6 +220,18 @@ export const EditTicketModal: React.FC<EditTicketModalProps> = ({
               placeholder="e.g. Optical Signal Low, Fiber Cut on Pole 12"
               className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3.5 py-2.5 text-white placeholder-slate-500 focus:outline-none focus:border-cyan-500"
               required
+            />
+          </div>
+
+          {/* Description / Notes */}
+          <div className="space-y-1.5">
+            <label className="text-slate-300 font-semibold block">Description / Technical Notes</label>
+            <textarea
+              rows={3}
+              value={description}
+              onChange={(e) => setDescription(e.target.value)}
+              placeholder="Complaint observations, signal reading (-dBm), or technician notes..."
+              className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3.5 py-2.5 text-white placeholder-slate-500 focus:outline-none focus:border-cyan-500"
             />
           </div>
 
@@ -196,9 +258,9 @@ export const EditTicketModal: React.FC<EditTicketModalProps> = ({
                 onChange={(e) => setStatus(e.target.value as any)}
                 className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-white focus:outline-none focus:border-cyan-500 font-mono"
               >
-                <option value="OPEN">OPEN (Unassigned/Pending)</option>
-                <option value="IN_PROGRESS">IN_PROGRESS (Dispatched)</option>
-                <option value="RESOLVED">RESOLVED (Closed)</option>
+                <option value="OPEN">Open</option>
+                <option value="IN_PROGRESS">In Progress</option>
+                <option value="RESOLVED">Resolved</option>
               </select>
             </div>
           </div>
@@ -233,10 +295,6 @@ export const EditTicketModal: React.FC<EditTicketModalProps> = ({
           {/* Metadata Info Box */}
           <div className="bg-slate-950/80 p-3 rounded-xl border border-slate-800 text-[11px] font-mono space-y-1 text-slate-400">
             <div className="flex justify-between">
-              <span>Subscriber:</span>
-              <span className="text-slate-200">@{ticket.customerName || ticket.customerId}</span>
-            </div>
-            <div className="flex justify-between">
               <span>Node / Area:</span>
               <span className="text-cyan-400">{ticket.areaNode || 'Main Distribution Node'}</span>
             </div>
@@ -261,7 +319,7 @@ export const EditTicketModal: React.FC<EditTicketModalProps> = ({
               className="px-5 py-2 bg-cyan-600 hover:bg-cyan-500 text-slate-950 font-bold rounded-xl transition shadow-lg shadow-cyan-950/40 flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
             >
               <CheckCircle2 className="w-4 h-4" />
-              <span>{isSubmitting ? 'Saving...' : 'Save Ticket Changes'}</span>
+              <span>{isSubmitting ? 'Saving...' : 'Save Changes'}</span>
             </button>
           </div>
         </form>

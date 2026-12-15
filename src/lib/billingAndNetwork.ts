@@ -1081,8 +1081,56 @@ export async function fetchLiveMikrotikProfilesAndSecrets(
 }
 
 /**
- * Updates an invoice row in Supabase, automatically stripping optional `package_profile` / `package_name`
- * columns if the live PostgreSQL `invoices` table has not run the migration yet.
+ * Extracts a missing column name from PostgREST (PGRST204) or PostgreSQL (42703) error messages.
+ */
+function extractMissingInvoiceCol(error: any): string | null {
+  const msg = String(error?.message || error?.details || error?.hint || '');
+  const match =
+    msg.match(/Could not find the ['"]([a-zA-Z0-9_]+)['"] column/i) ||
+    msg.match(/column\s+["']?([a-zA-Z0-9_]+)["']?\s+of\s+relation/i) ||
+    msg.match(/column\s+[a-zA-Z0-9_]+\.["']?([a-zA-Z0-9_]+)["']?\s+does not exist/i) ||
+    msg.match(/column\s+["']?([a-zA-Z0-9_]+)["']?\s+does not exist/i);
+  return match?.[1] || null;
+}
+
+const CORE_INVOICE_COLS = new Set([
+  'invoice_no',
+  'subscriber_username',
+  'amount',
+  'status',
+  'due_date',
+]);
+
+const OPTIONAL_INVOICE_COLS = new Set([
+  'billing_month',
+  'notes',
+  'package_profile',
+  'package_name',
+  'shifted_to_next_month',
+  'sub_dealer_id',
+  'dealer_id',
+  'created_by_id',
+  'subscriber_id',
+  'tenant_id',
+  'base_amount',
+  'discount_amount',
+  'net_amount',
+  'auto_generated',
+  'payment_date',
+  'paid_at',
+  'paid_amount',
+  'payment_method',
+  'cycle_day',
+  'billing_cycle_day',
+  'assigned_agent',
+  'assigned_agent_id',
+  'assigned_agent_name',
+]);
+
+/**
+ * Updates an invoice row in Supabase, automatically stripping any missing optional columns
+ * (such as `billing_month`, `notes`, `package_profile`, `payment_date`, etc.) if the live
+ * PostgreSQL `invoices` table schema cache has not applied all migrations yet.
  */
 export async function safeUpdateInvoiceInSupabase(
   matcher: { id?: string; invoiceNo?: string },
@@ -1101,39 +1149,35 @@ export async function safeUpdateInvoiceInSupabase(
     return q;
   };
 
-  const working: Record<string, any> = { ...payload };
-  const optionalCols = new Set([
-    'notes',
-    'package_profile',
-    'package_name',
-    'shifted_to_next_month',
-    'sub_dealer_id',
-    'dealer_id',
-    'created_by_id',
-  ]);
+  const working: Record<string, any> = {};
+  for (const [k, v] of Object.entries(payload)) {
+    if (v !== undefined) working[k] = v;
+  }
   const strippedColumns: string[] = [];
+  let lastError: any = null;
 
-  for (let attempt = 0; attempt < 8; attempt++) {
+  for (let attempt = 0; attempt < 20; attempt++) {
+    if (Object.keys(working).length === 0) {
+      return { error: null, strippedColumns };
+    }
     const { error } = await applyMatcher(supabase.from('invoices').update(working as any));
     if (!error) return { error: null, strippedColumns };
+    lastError = error;
 
-    if (!isMissingTableOrColumnError(error)) {
+    const missingCol = extractMissingInvoiceCol(error);
+    const isSchemaErr = isMissingTableOrColumnError(error) || Boolean(missingCol);
+    if (!isSchemaErr) {
       return { error, strippedColumns };
     }
 
-    const msg = String(error.message || '');
-    const colMatch =
-      msg.match(/Could not find the ['"]([a-zA-Z0-9_]+)['"] column/i) ||
-      msg.match(/column\s+["']?([a-zA-Z0-9_]+)["']?\s+(?:of relation|does not exist)/i);
-
-    if (colMatch?.[1] && colMatch[1] in working && optionalCols.has(colMatch[1])) {
-      strippedColumns.push(colMatch[1]);
-      delete working[colMatch[1]];
+    if (missingCol && missingCol in working && (OPTIONAL_INVOICE_COLS.has(missingCol) || !CORE_INVOICE_COLS.has(missingCol))) {
+      strippedColumns.push(missingCol);
+      delete working[missingCol];
       continue;
     }
 
     let removedAny = false;
-    for (const col of optionalCols) {
+    for (const col of OPTIONAL_INVOICE_COLS) {
       if (col in working) {
         strippedColumns.push(col);
         delete working[col];
@@ -1145,33 +1189,25 @@ export async function safeUpdateInvoiceInSupabase(
     }
   }
 
-  return { error: null, strippedColumns };
+  return { error: lastError, strippedColumns };
 }
 
 /**
- * Inserts an invoice row into Supabase, automatically stripping optional `package_profile` / `package_name`
- * columns if the live PostgreSQL `invoices` table lacks them.
+ * Inserts an invoice row into Supabase, automatically stripping any missing optional columns
+ * (`billing_month`, `notes`, `package_profile`, `base_amount`, `discount_amount`, `net_amount`, etc.)
+ * if the live PostgreSQL `invoices` schema cache lacks them.
  */
 export async function safeInsertInvoiceInSupabase(
   payload: Record<string, any>
 ): Promise<{ data: any; error: any }> {
-  const working: Record<string, any> = { ...payload };
-  const optionalCols = new Set([
-    'package_profile',
-    'package_name',
-    'shifted_to_next_month',
-    'sub_dealer_id',
-    'created_by_id',
-    'dealer_id',
-    'base_amount',
-    'discount_amount',
-    'net_amount',
-    'auto_generated',
-  ]);
+  const working: Record<string, any> = {};
+  for (const [k, v] of Object.entries(payload)) {
+    if (v !== undefined) working[k] = v;
+  }
 
   let lastResult: { data: any; error: any } = { data: null, error: null };
 
-  for (let attempt = 0; attempt < 12; attempt++) {
+  for (let attempt = 0; attempt < 20; attempt++) {
     const { data, error } = await supabase
       .from('invoices')
       .insert([working as any])
@@ -1181,14 +1217,13 @@ export async function safeInsertInvoiceInSupabase(
     if (!error) return { data, error: null };
     lastResult = { data, error };
 
-    const msg = String(error.message || error.details || '');
-    const match =
-      msg.match(/Could not find the ['"]([a-zA-Z0-9_]+)['"] column/i) ||
-      msg.match(/column\s+["']?([a-zA-Z0-9_]+)["']?\s+of\s+relation/i) ||
-      msg.match(/column\s+[a-zA-Z0-9_]+\.["']?([a-zA-Z0-9_]+)["']?\s+does not exist/i);
-    const missingCol = match?.[1] || null;
+    const missingCol = extractMissingInvoiceCol(error);
+    const isSchemaErr = isMissingTableOrColumnError(error) || Boolean(missingCol);
+    if (!isSchemaErr) {
+      break;
+    }
 
-    if (missingCol && missingCol in working && optionalCols.has(missingCol)) {
+    if (missingCol && missingCol in working && (OPTIONAL_INVOICE_COLS.has(missingCol) || !CORE_INVOICE_COLS.has(missingCol))) {
       if (missingCol === 'sub_dealer_id' && working.sub_dealer_id && 'dealer_id' in working) {
         working.dealer_id = working.sub_dealer_id;
       }
@@ -1196,16 +1231,14 @@ export async function safeInsertInvoiceInSupabase(
       continue;
     }
 
-    if (isMissingTableOrColumnError(error)) {
-      let strippedAny = false;
-      for (const col of optionalCols) {
-        if (col in working) {
-          delete working[col];
-          strippedAny = true;
-        }
+    let strippedAny = false;
+    for (const col of OPTIONAL_INVOICE_COLS) {
+      if (col in working) {
+        delete working[col];
+        strippedAny = true;
       }
-      if (strippedAny) continue;
     }
+    if (strippedAny) continue;
 
     break;
   }

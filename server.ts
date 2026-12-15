@@ -90,6 +90,7 @@ import {
   safeUpdateInvoiceRowAdaptive,
   syncLinkedPaymentTransactionsDate,
 } from './src/server/invoicesPaymentApi.ts';
+import { registerComplaintsApi } from './src/server/complaintsApi.ts';
 import {
   getTodayPktDateKey,
   isValidYmdDate,
@@ -4625,6 +4626,11 @@ const handleUpdateInvoice = async (req: Request, res: Response) => {
     if (req.body?.notes !== undefined) {
       updatePayload.notes = req.body.notes ? String(req.body.notes).trim().slice(0, 500) : null;
     }
+    if (req.body?.billing_month !== undefined) {
+      updatePayload.billing_month = req.body.billing_month
+        ? String(req.body.billing_month).trim().slice(0, 40)
+        : null;
+    }
     const requestedPkg = req.body?.package_profile || req.body?.package_name;
     if (requestedPkg) {
       const pkg = String(requestedPkg).trim().slice(0, 100);
@@ -4802,6 +4808,8 @@ app.patch('/api/invoices/:id', handleUpdateInvoice);
 app.post('/api/invoices/:id/update', handleUpdateInvoice);
 app.delete('/api/invoices/:id', handleDeleteInvoice);
 app.post('/api/invoices/:id/delete', handleDeleteInvoice);
+
+registerComplaintsApi(app, serverSupabase);
 
 // ============================================================================
 // API ROUTE JSON GUARANTEE & ERROR MIDDLEWARE

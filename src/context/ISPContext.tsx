@@ -111,11 +111,17 @@ import {
   upsertSupabaseRouter,
 } from '../services/routerSyncService';
 import {
+  deleteTicketSafe,
   fetchLiveFieldStaffWithBalances,
   insertTicketSafe,
   normalizeTicketPriority,
   runAnniversaryInvoicingCron,
+  updateTicketSafe,
 } from '../lib/anniversaryBilling';
+import {
+  deleteComplaintViaApi,
+  updateComplaintViaApi,
+} from '../lib/complaintsClient';
 import {
   createExpenseViaApi,
   fetchExpensesFromApi,
@@ -291,6 +297,21 @@ interface ISPContextType {
   autoAssignTicket: (ticketId: string, reason?: string) => Promise<{ agent: FieldAgent; ticket: ComplaintTicket } | null>;
   run5MinComplaintAutoAssignEngine: (forceAllOpen?: boolean) => Promise<{ assignedCount: number; message: string }>;
   resolveTicket: (ticketId: string, resolutionNotes: string, proofImageUrl?: string) => void;
+  updateComplaintTicket: (
+    ticketId: string,
+    updates: {
+      ticketNumber?: string;
+      title?: string;
+      description?: string;
+      category?: ComplaintTicket['category'];
+      priority?: ComplaintTicket['priority'];
+      status?: ComplaintTicket['status'];
+      subscriberUsername?: string;
+      assignedAgentId?: string | null;
+      assignedAgentName?: string | null;
+    }
+  ) => Promise<ComplaintTicket | null>;
+  deleteComplaintTicket: (ticketId: string, ticketNumberHint?: string) => Promise<void>;
   broadcastAreaOutage: (areaNode: string, title: string, cause: string, severity: 'minor' | 'major' | 'critical', estimatedHours: number, ponPort?: string, linkedTicketIds?: string[]) => void;
   updateOutage: (outageId: string, updates: Partial<AreaOutage>, broadcastWhatsApp?: boolean, customMessage?: string) => void;
   resolveOutage: (outageId: string, resolutionNotes?: string, broadcastWhatsApp?: boolean) => void;
@@ -840,32 +861,57 @@ export const ISPProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       }
     };
 
-    const mapSupabaseTicketRow = (t: any): ComplaintTicket => ({
-      id: t.id,
-      ticketNumber: t.ticket_no,
-      customerId: t.subscriber_username,
-      customerName: t.subscriber_username,
-      customerPhone: '+92 300 0000000',
-      customerAddress: 'Islamabad Federal Division',
-      areaNode: 'Sector G-11',
-      category: 'router_issue',
-      priority: (t.priority || 'medium').toLowerCase() as any,
-      status: (() => {
-        const st = (t.status || 'OPEN').toUpperCase();
-        if (st === 'RESOLVED') return 'resolved';
-        if (st === 'IN_PROGRESS') return 'in_progress';
-        if (st === 'ASSIGNED') return 'assigned';
-        return 'open';
-      })(),
-      title: t.issue?.split(':')[0] || 'Technical SLA Ticket',
-      description: t.issue || 'Broadband maintenance issue',
-      assignedAgentId: t.assigned_agent_id || undefined,
-      assignedAgentName: t.assigned_agent_name || undefined,
-      slaTargetHours: 4,
-      createdAt: t.created_at || new Date().toISOString(),
-      slaDeadline: new Date(new Date(t.created_at || Date.now()).getTime() + 4 * 3600 * 1000).toISOString(),
-      routerId: 'router-ccr2004-core',
-    });
+    const mapSupabaseTicketRow = (t: any): ComplaintTicket => {
+      const rawIssue = String(t.issue || '').trim();
+      const catMatch = rawIssue.match(/^\[([A-Z0-9_]+)\]\s*(.*)$/i);
+      const parsedCatRaw = catMatch?.[1]?.toLowerCase() || '';
+      const validCats = new Set(['fiber_cut', 'no_internet', 'slow_speed', 'router_issue', 'billing_issue']);
+      const parsedCategory = (
+        t.category && validCats.has(String(t.category).toLowerCase())
+          ? String(t.category).toLowerCase()
+          : validCats.has(parsedCatRaw)
+            ? parsedCatRaw
+            : 'router_issue'
+      ) as ComplaintTicket['category'];
+      const issueBody = catMatch ? catMatch[2] : rawIssue;
+      const colonIdx = issueBody.indexOf(':');
+      const parsedTitle =
+        colonIdx > 0
+          ? issueBody.slice(0, colonIdx).trim()
+          : issueBody || 'Technical SLA Ticket';
+      const parsedDesc =
+        t.description ||
+        t.notes ||
+        (colonIdx > 0 ? issueBody.slice(colonIdx + 1).trim() : issueBody || 'Broadband maintenance issue');
+
+      return {
+        id: t.id,
+        ticketNumber: t.ticket_no,
+        customerId: t.subscriber_username,
+        customerName: t.subscriber_username,
+        pppoeUsername: t.subscriber_username,
+        customerPhone: '+92 300 0000000',
+        customerAddress: 'Islamabad Federal Division',
+        areaNode: 'Sector G-11',
+        category: parsedCategory,
+        priority: (t.priority || 'medium').toLowerCase() as any,
+        status: (() => {
+          const st = (t.status || 'OPEN').toUpperCase();
+          if (st === 'RESOLVED') return 'resolved';
+          if (st === 'IN_PROGRESS') return 'in_progress';
+          if (st === 'ASSIGNED') return 'assigned';
+          return 'open';
+        })(),
+        title: parsedTitle,
+        description: parsedDesc,
+        assignedAgentId: t.assigned_agent_id || undefined,
+        assignedAgentName: t.assigned_agent_name || undefined,
+        slaTargetHours: 4,
+        createdAt: t.created_at || new Date().toISOString(),
+        slaDeadline: new Date(new Date(t.created_at || Date.now()).getTime() + 4 * 3600 * 1000).toISOString(),
+        routerId: 'router-ccr2004-core',
+      };
+    };
 
     const fetchSupabaseTickets = async () => {
       try {
@@ -5020,17 +5066,160 @@ export const ISPProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         .catch((err) => console.warn('WhatsApp Ticket resolved alert error:', err));
     }
 
-    // Direct UPDATE to Supabase PostgreSQL tickets table
+    // Direct UPDATE to Supabase PostgreSQL tickets table safely
     try {
-      supabase
-        .from('tickets')
-        .update({ status: 'RESOLVED' })
-        .or(`id.eq.${ticketId},ticket_no.eq.${targetTkt?.ticketNumber || ticketId}`)
-        .then(({ error }) => {
-          if (error) console.warn('Supabase resolve ticket notice:', error);
-        });
+      void updateTicketSafe(
+        supabase,
+        ticketId,
+        { status: 'RESOLVED' },
+        targetTkt?.ticketNumber || ticketId
+      ).then(({ error }) => {
+        if (error) console.warn('Supabase resolve ticket notice:', error);
+      });
     } catch (e) {
       console.warn('Supabase resolve ticket error:', e);
+    }
+  };
+
+  const updateComplaintTicket = async (
+    ticketId: string,
+    updates: {
+      ticketNumber?: string;
+      title?: string;
+      description?: string;
+      category?: ComplaintTicket['category'];
+      priority?: ComplaintTicket['priority'];
+      status?: ComplaintTicket['status'];
+      subscriberUsername?: string;
+      assignedAgentId?: string | null;
+      assignedAgentName?: string | null;
+    }
+  ): Promise<ComplaintTicket | null> => {
+    const existing = complaints.find(
+      (t) =>
+        t.id === ticketId ||
+        (updates.ticketNumber && t.ticketNumber === updates.ticketNumber)
+    );
+    const ticketNoHint = updates.ticketNumber || existing?.ticketNumber || ticketId;
+    const nextCategory = updates.category || existing?.category || 'router_issue';
+    const nextTitle = (updates.title ?? existing?.title ?? '').trim();
+    const nextDesc = (updates.description ?? existing?.description ?? '').trim();
+    const nextPriority = updates.priority || existing?.priority || 'medium';
+    const nextStatus = updates.status || existing?.status || 'open';
+    const nextSubscriber =
+      updates.subscriberUsername !== undefined
+        ? updates.subscriberUsername.replace(/^@+/, '').trim().toLowerCase()
+        : undefined;
+    const nextAgentId =
+      updates.assignedAgentId !== undefined ? updates.assignedAgentId : existing?.assignedAgentId ?? null;
+    const nextAgentName =
+      updates.assignedAgentName !== undefined ? updates.assignedAgentName : existing?.assignedAgentName ?? null;
+
+    const apiStatus =
+      nextStatus === 'resolved' || nextStatus === 'closed'
+        ? 'RESOLVED'
+        : nextStatus === 'in_progress' || nextStatus === 'assigned'
+          ? 'IN_PROGRESS'
+          : 'OPEN';
+
+    const composedIssue = `[${String(nextCategory).toUpperCase()}] ${nextTitle}${
+      nextDesc && !nextDesc.toLowerCase().startsWith(nextTitle.toLowerCase()) ? `: ${nextDesc}` : ''
+    }`.trim();
+
+    const apiRes = await updateComplaintViaApi(ticketId, {
+      ticket_no: ticketNoHint,
+      title: nextTitle,
+      description: nextDesc,
+      notes: nextDesc,
+      issue: composedIssue,
+      category: nextCategory,
+      priority: normalizeTicketPriority(nextPriority),
+      status: apiStatus,
+      subscriber_username: nextSubscriber,
+      assigned_agent_id: nextAgentId,
+      assigned_agent_name: nextAgentName,
+    });
+
+    if (!apiRes.ok) {
+      if (apiRes.statusCode === 401 || apiRes.statusCode === 403) {
+        throw new Error(apiRes.error || 'Permission denied updating complaint.');
+      }
+      // Fallback to direct Supabase update (e.g. if API unreachable or local/UUID sync)
+      const { error: sbErr } = await updateTicketSafe(
+        supabase,
+        ticketId,
+        {
+          issue: composedIssue,
+          priority: normalizeTicketPriority(nextPriority),
+          status: apiStatus,
+          ...(nextSubscriber ? { subscriber_username: nextSubscriber } : {}),
+          assigned_agent_id: nextAgentId || null,
+          assigned_agent_name: nextAgentName || null,
+        },
+        ticketNoHint
+      );
+      if (sbErr && apiRes.statusCode !== 404) {
+        throw new Error(sbErr.message || apiRes.error || 'Failed to update complaint.');
+      }
+    }
+
+    let updatedTicket: ComplaintTicket | null = null;
+    setComplaints((prev) =>
+      prev.map((t) => {
+        if (t.id !== ticketId && t.ticketNumber !== ticketNoHint) return t;
+        updatedTicket = {
+          ...t,
+          title: nextTitle || t.title,
+          description: nextDesc !== undefined ? nextDesc : t.description,
+          category: nextCategory,
+          priority: nextPriority,
+          status: nextStatus,
+          ...(nextSubscriber
+            ? {
+                customerName: nextSubscriber,
+                pppoeUsername: nextSubscriber,
+              }
+            : {}),
+          assignedAgentId: nextAgentId || undefined,
+          assignedAgentName: nextAgentName || undefined,
+          ...(apiStatus === 'RESOLVED' ? { resolvedAt: t.resolvedAt || new Date().toISOString() } : {}),
+        };
+        return updatedTicket;
+      })
+    );
+
+    return updatedTicket;
+  };
+
+  const deleteComplaintTicket = async (ticketId: string, ticketNumberHint?: string): Promise<void> => {
+    const existing = complaints.find(
+      (t) => t.id === ticketId || (ticketNumberHint && t.ticketNumber === ticketNumberHint)
+    );
+    const ticketNo = ticketNumberHint || existing?.ticketNumber;
+
+    const apiRes = await deleteComplaintViaApi(ticketId, ticketNo);
+    if (!apiRes.ok) {
+      if (apiRes.statusCode === 401 || apiRes.statusCode === 403) {
+        throw new Error(apiRes.error || 'Permission denied deleting complaint.');
+      }
+      const { error: sbErr } = await deleteTicketSafe(supabase, ticketId, ticketNo);
+      if (sbErr && apiRes.statusCode !== 404) {
+        throw new Error(sbErr.message || apiRes.error || 'Failed to delete complaint.');
+      }
+    }
+
+    setComplaints((prev) =>
+      prev.filter((t) => t.id !== ticketId && (!ticketNo || t.ticketNumber !== ticketNo))
+    );
+
+    if (existing?.assignedAgentId && existing.status !== 'resolved') {
+      setAgents((prev) =>
+        prev.map((a) =>
+          a.id === existing.assignedAgentId
+            ? { ...a, activeTicketsAssigned: Math.max(0, a.activeTicketsAssigned - 1) }
+            : a
+        )
+      );
     }
   };
 
@@ -5350,6 +5539,8 @@ export const ISPProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         autoAssignTicket,
         run5MinComplaintAutoAssignEngine,
         resolveTicket,
+        updateComplaintTicket,
+        deleteComplaintTicket,
         broadcastAreaOutage,
         updateOutage,
         resolveOutage,

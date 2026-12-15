@@ -15,6 +15,8 @@ import {
   Send,
   Users,
   Edit,
+  Trash2,
+  X,
   Bot,
 } from 'lucide-react';
 import { useISP } from '../context/ISPContext';
@@ -65,6 +67,7 @@ export const ComplaintsStudio: React.FC<ComplaintsStudioProps> = ({
     autoAssignTicket,
     run5MinComplaintAutoAssignEngine,
     resolveTicket,
+    deleteComplaintTicket,
   } = useISP();
 
   const [activeSubTab, setActiveSubTab] = useState<'tickets' | 'whatsapp_bot'>('tickets');
@@ -73,6 +76,9 @@ export const ComplaintsStudio: React.FC<ComplaintsStudioProps> = ({
   const [dateFilter, setDateFilter] = useState<DateFilterState>(() => createDefaultDateFilter('month'));
   const [selectedTicketForResolve, setSelectedTicketForResolve] = useState<ComplaintTicket | null>(null);
   const [selectedTicketForEdit, setSelectedTicketForEdit] = useState<ComplaintTicket | null>(null);
+  const [selectedTicketForDelete, setSelectedTicketForDelete] = useState<ComplaintTicket | null>(null);
+  const [isDeletingTicket, setIsDeletingTicket] = useState<boolean>(false);
+  const [deleteTicketError, setDeleteTicketError] = useState<string | null>(null);
   const [isEditModalOpen, setIsEditModalOpen] = useState<boolean>(false);
   const [resolutionText, setResolutionText] = useState('');
   const [now, setNow] = useState<number>(Date.now());
@@ -247,6 +253,24 @@ export const ComplaintsStudio: React.FC<ComplaintsStudioProps> = ({
 
     setSelectedTicketForResolve(null);
     setResolutionText('');
+  };
+
+  const handleConfirmDeleteTicket = async () => {
+    if (!selectedTicketForDelete || isDeletingTicket) return;
+    setIsDeletingTicket(true);
+    setDeleteTicketError(null);
+    try {
+      const deletedNo = selectedTicketForDelete.ticketNumber;
+      await deleteComplaintTicket(selectedTicketForDelete.id, deletedNo);
+      setSelectedTicketForDelete(null);
+      setEngineStatusMsg(`Deleted complaint ${deletedNo} cleanly.`);
+      setTimeout(() => setEngineStatusMsg(null), 5000);
+      fetchRealAgents();
+    } catch (err: any) {
+      setDeleteTicketError(err?.message || 'Failed to delete complaint ticket.');
+    } finally {
+      setIsDeletingTicket(false);
+    }
   };
 
   return (
@@ -816,6 +840,19 @@ export const ComplaintsStudio: React.FC<ComplaintsStudioProps> = ({
                     <span>Edit</span>
                   </button>
 
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDeleteTicketError(null);
+                      setSelectedTicketForDelete(ticket);
+                    }}
+                    className="flex items-center gap-1 bg-rose-950/70 hover:bg-rose-900/80 text-rose-300 border border-rose-800/80 text-xs px-2.5 py-1.5 rounded transition cursor-pointer"
+                    title="Delete Complaint Ticket"
+                  >
+                    <Trash2 className="w-3.5 h-3.5 text-rose-400" />
+                    <span>Delete</span>
+                  </button>
+
                   {!isResolved ? (
                     <button
                       onClick={() => setSelectedTicketForResolve(ticket)}
@@ -905,9 +942,73 @@ export const ComplaintsStudio: React.FC<ComplaintsStudioProps> = ({
           setSelectedTicketForEdit(null);
         }}
         onTicketUpdated={() => {
+          setEngineStatusMsg('Complaint updated and synced.');
+          setTimeout(() => setEngineStatusMsg(null), 4000);
           fetchRealAgents();
         }}
       />
+
+      {/* Delete Confirmation Modal */}
+      {selectedTicketForDelete && (
+        <div className="fixed inset-0 z-[9999] flex items-center justify-center bg-black/75 backdrop-blur-sm p-3 overflow-y-auto animate-fade-in">
+          <div className="w-[95vw] sm:w-full max-w-md mx-auto my-auto rounded-2xl box-border bg-slate-900 border border-rose-800/80 p-5 space-y-4 shadow-2xl">
+            <div className="flex items-center justify-between border-b border-slate-800 pb-3">
+              <div className="flex items-center gap-2 text-rose-400">
+                <Trash2 className="w-5 h-5" />
+                <h3 className="text-base font-bold text-white">Delete Complaint Ticket?</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSelectedTicketForDelete(null)}
+                disabled={isDeletingTicket}
+                className="text-slate-400 hover:text-white p-1 rounded-lg hover:bg-slate-800 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="space-y-2 text-xs text-slate-300">
+              <p>
+                Are you sure you want to permanently delete complaint{' '}
+                <strong className="font-mono text-white">{selectedTicketForDelete.ticketNumber}</strong>?
+              </p>
+              <div className="p-3 rounded-xl bg-slate-950 border border-slate-800 space-y-1 font-mono text-[11px]">
+                <div className="text-cyan-400">
+                  Subscriber: @{selectedTicketForDelete.pppoeUsername || selectedTicketForDelete.customerName}
+                </div>
+                <div className="text-slate-200 font-sans font-semibold">
+                  {selectedTicketForDelete.title}
+                </div>
+              </div>
+              {deleteTicketError && (
+                <div className="p-2.5 rounded-lg bg-rose-950 border border-rose-700 text-rose-300">
+                  {deleteTicketError}
+                </div>
+              )}
+            </div>
+
+            <div className="flex items-center justify-end gap-2.5 pt-2">
+              <button
+                type="button"
+                onClick={() => setSelectedTicketForDelete(null)}
+                disabled={isDeletingTicket}
+                className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-medium cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmDeleteTicket}
+                disabled={isDeletingTicket}
+                className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>{isDeletingTicket ? 'Deleting...' : 'Delete Complaint'}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };
