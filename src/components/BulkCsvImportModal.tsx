@@ -44,6 +44,8 @@ import { getStoredUser } from '../lib/auth';
 import { getPortalUrlForRole } from '../services/authUtils';
 import { emitGlobalToast, sendWhatsAppCredentialsViaGateway } from '../lib/whatsappRouting';
 import { checkTenantSubscriberLimit } from '../lib/tenantContext';
+import { addOneCalendarMonth } from '../lib/calendarMonth';
+import { getTodayPktDateKey } from '../lib/dateFilter';
 import { UserAccount } from '../types/auth';
 
 export interface BulkCsvImportModalProps {
@@ -51,15 +53,6 @@ export interface BulkCsvImportModalProps {
   onClose: () => void;
   currentUser?: UserAccount | null;
   onImportComplete?: (summary: { created: number; autoLinked: number; failed: number }) => void;
-}
-
-function addDaysYmd(days: number): string {
-  const d = new Date();
-  d.setDate(d.getDate() + days);
-  const y = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, '0');
-  const day = String(d.getDate()).padStart(2, '0');
-  return `${y}-${m}-${day}`;
 }
 
 export const BulkCsvImportModal: React.FC<BulkCsvImportModalProps> = ({
@@ -242,7 +235,10 @@ export const BulkCsvImportModal: React.FC<BulkCsvImportModalProps> = ({
     finalStatus: 'ACTIVE' | 'EXPIRED' | 'SUSPENDED'
   ): Promise<{ ok: boolean; error?: string; userId?: string }> => {
     const nowIso = new Date().toISOString();
-    const expiryYmd = finalStatus === 'ACTIVE' ? addDaysYmd(31) : addDaysYmd(0);
+    const expiryYmd =
+      finalStatus === 'ACTIVE'
+        ? addOneCalendarMonth(new Date(), row.billing_cycle_day || undefined)
+        : getTodayPktDateKey();
     const derivedDealerId = isResellerSession
       ? actorTier === 'DEALER'
         ? actor?.id || null

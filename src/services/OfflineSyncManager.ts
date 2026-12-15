@@ -551,7 +551,7 @@ class OfflineSyncManager {
 
             if (invUpdErr) throw invUpdErr;
 
-            // 2. Extend +31 days and restore ACTIVE status on portal_users + MikroTik when PAID
+            // 2. Extend +1 calendar month and restore ACTIVE status on portal_users + MikroTik when PAID
             if (newStatus === 'PAID') {
               await restoreSubscriberOnInvoicePaid(p.subscriberUsername);
             }

@@ -359,7 +359,7 @@ export function buildInstantPaymentReceiptMessage(params: {
   const accountsBlock = formatPaymentAccountsBulletList(params.activePaymentAccounts);
 
   const renewalOrBalanceSection = isSettled
-    ? `*Next 31-Day Expiry:* ${params.nextExpiryDate || 'Extended +31 Days'}`
+    ? `*Next Expiry (+1 Month):* ${params.nextExpiryDate || 'Extended +1 Calendar Month'}`
     : `*Remaining Balance:* Rs. ${Number(params.remainingBalance || 0).toLocaleString()}
 
 *Online Payment Accounts (For Remaining Balance):*

@@ -113,6 +113,7 @@ import {
   normalizeTicketPriority,
   resolveSubscriberBillingCycle,
 } from '../lib/anniversaryBilling';
+import { computeCalendarMonthRenewalExpiry } from '../lib/calendarMonth';
 import { isMissingTableOrColumnError } from '../lib/expiryUtils';
 import { getStoredToken, getStoredUser } from '../lib/auth';
 import {
@@ -1294,7 +1295,7 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
 
       const cycleDesc =
         selectedCycleMode === 'rolling_31'
-          ? 'Rolling 31-Day Cycle'
+          ? 'Calendar Month Cycle (+1M)'
           : `Fixed Day (${formatOrdinalDay(anchorDay)} of every month)`;
       showToast(
         `Subscriber @${cleanUsername} updated! Billing Cycle: ${cycleDesc} • Next Due: ${nextBillingDate}.`
@@ -1463,14 +1464,26 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
       showToast('Permission required: Receive Cash / Manual Recharge is disabled for your account.', 'error');
       return;
     }
-    const defaultExpiry = compute31DayRechargeExpiry(user?.expiry_date, new Date(), 31).expiryYmd;
+    const cycle = resolveSubscriberBillingCycle(user || {});
+    const defaultExpiry = computeCalendarMonthRenewalExpiry({
+      currentExpiryRaw: user?.expiry_date,
+      anchorDay: cycle.mode === 'fixed_day' ? cycle.cycleDay : undefined,
+      months: 1,
+    }).expiryYmd;
     setManualRechargeCustomDate(defaultExpiry);
     setManualRechargeError(null);
     setIsManualRechargeModalOpen(true);
   };
 
-  const applyManualRechargePreset = (days: number) => {
-    const presetYmd = compute31DayRechargeExpiry(user?.expiry_date, new Date(), days).expiryYmd;
+  const applyManualRechargePreset = (opts: { days?: number; months?: number }) => {
+    const cycle = resolveSubscriberBillingCycle(user || {});
+    const presetYmd = opts.months
+      ? computeCalendarMonthRenewalExpiry({
+          currentExpiryRaw: user?.expiry_date,
+          anchorDay: cycle.mode === 'fixed_day' ? cycle.cycleDay : undefined,
+          months: opts.months,
+        }).expiryYmd
+      : compute31DayRechargeExpiry(user?.expiry_date, new Date(), opts.days || 15).expiryYmd;
     setManualRechargeCustomDate(presetYmd);
     setManualRechargeError(null);
   };
@@ -1559,7 +1572,7 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
       const finalPaidAmount = remaining <= 0 ? totalAmount : newPaidTotal;
       const cleanPayYmd = paymentDateInput.trim();
 
-      // 1. Recharge +31 days & switch MikroTik from Expiry Pool to active package ONLY on PAID
+      // 1. Recharge +1 calendar month & switch MikroTik from Expiry Pool to active package ONLY on PAID
       const anchorDay = user ? computeBillingAnchorDay(user) : (inv.cycle_day || new Date().getDate());
       setPaymentWalletError(null);
       let rechargedExpiryYmd: string | null = null;
@@ -1583,6 +1596,7 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
           amountPaid: enteredVal,
           invoiceNo: inv.invoice_no,
           invoiceDueDate: inv.due_date || null,
+          paymentDate: cleanPayYmd,
           paymentMethod: paymentModeInput,
           skipAutoWhatsapp: true,
         });
@@ -2202,7 +2216,7 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
                   const cycle = resolveSubscriberBillingCycle(user || {});
                   const cycleTag =
                     cycle.mode === 'rolling_31'
-                      ? 'Rolling 31-Day'
+                      ? 'Calendar Month (+1M)'
                       : `Fixed ${formatOrdinalDay(cycle.cycleDay)}`;
                   const nextDue =
                     extractYmdString(user?.next_billing_date || user?.expiry_date) ||
@@ -3810,8 +3824,8 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
                           : 'bg-slate-950 border-slate-800 text-slate-400 hover:border-slate-700'
                       }`}
                     >
-                      <div className="text-[11px]">Rolling 31-Day Cycle</div>
-                      <div className="text-[10px] text-slate-400 font-normal">+31 days per renewal</div>
+                      <div className="text-[11px]">Calendar Month Cycle</div>
+                      <div className="text-[10px] text-slate-400 font-normal">+1 calendar month per renewal</div>
                     </button>
                   </div>
 
@@ -3857,7 +3871,7 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
                   <div className="text-[11px] font-mono text-cyan-400 pt-0.5">
                     {editForm.billingCycleMode === 'rolling_31' ? (
                       <>
-                        Mode: <strong className="text-white">Rolling 31-Day Cycle</strong> &bull; Projected Next Due:{' '}
+                        Mode: <strong className="text-white">Calendar Month Cycle</strong> &bull; Projected Next Due:{' '}
                         <strong className="text-emerald-400">{editNextBillingPreview}</strong>
                       </>
                     ) : (
@@ -5198,19 +5212,24 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
 
                   <div className="flex flex-wrap items-center gap-1.5 pt-1">
                     <span className="text-[10px] text-slate-400 mr-1">Quick Presets:</span>
-                    {[15, 31, 60, 90].map((days) => (
+                    {[
+                      { label: '+15 Days', opts: { days: 15 } },
+                      { label: '+1 Month', opts: { months: 1 } },
+                      { label: '+2 Months', opts: { months: 2 } },
+                      { label: '+3 Months', opts: { months: 3 } },
+                    ].map((preset) => (
                       <button
-                        key={days}
+                        key={preset.label}
                         type="button"
-                        onClick={() => applyManualRechargePreset(days)}
+                        onClick={() => applyManualRechargePreset(preset.opts)}
                         className="px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-emerald-950 border border-slate-700 hover:border-emerald-500 text-slate-200 hover:text-emerald-300 font-mono text-[11px] transition cursor-pointer"
                       >
-                        +{days} Days
+                        {preset.label}
                       </button>
                     ))}
                   </div>
                   <p className="text-[11px] text-slate-400 leading-relaxed">
-                    Defaults to <code className="text-emerald-400">max(Today, Current Expiry) + 31 days</code>. Selecting any custom date saves immediately to PostgreSQL and switches MikroTik PPPoE from Expiry Pool to the active package until that date.
+                    Defaults to <code className="text-emerald-400">max(Today, Current Expiry) + 1 Calendar Month</code>. Selecting any custom date saves immediately to PostgreSQL and switches MikroTik PPPoE from Expiry Pool to the active package until that date.
                   </p>
                 </div>
 

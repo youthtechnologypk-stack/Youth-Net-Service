@@ -11,6 +11,7 @@ import {
   pktYmdToIsoTimestamp,
   toPktDateKey,
 } from '../lib/dateFilter.ts';
+import { addOneCalendarMonth } from '../lib/calendarMonth.ts';
 
 let cachedWorkingDb: SupabaseClient | null = null;
 
@@ -742,14 +743,10 @@ export function registerInvoicesPaymentApi(app: Express, primaryDb: SupabaseClie
       }
 
       const baseDue = String(sourceInv.due_date || getTodayPktDateKey()).slice(0, 10);
-      const [by, bm, bd] = baseDue.split('-').map(Number);
+      const [, , bd] = baseDue.split('-').map(Number);
       const anchorDay = Math.max(1, Math.min(31, Number(sourceInv.cycle_day || bd || 1)));
-      const nextMonthAnchor = new Date(Date.UTC(by || new Date().getUTCFullYear(), (bm || 1), 1));
-      const ny = nextMonthAnchor.getUTCFullYear();
-      const nm = nextMonthAnchor.getUTCMonth() + 1;
-      const daysInTarget = new Date(Date.UTC(ny, nm, 0)).getUTCDate();
-      const clampedDay = Math.min(anchorDay, daysInTarget);
-      const newDueDate = `${ny}-${String(nm).padStart(2, '0')}-${String(clampedDay).padStart(2, '0')}`;
+      const newDueDate = addOneCalendarMonth(baseDue, anchorDay);
+      const [ny, nm] = newDueDate.split('-').map(Number);
       const billingMonthLabel = new Date(Date.UTC(ny, nm - 1, 15)).toLocaleString('en-US', {
         month: 'short',
         year: 'numeric',

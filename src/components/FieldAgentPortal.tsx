@@ -624,6 +624,7 @@ export const FieldAgentPortal: React.FC<FieldAgentPortalProps> = ({
           amountPaid: enteredVal,
           invoiceNo: inv.invoice_no,
           invoiceDueDate: inv.due_date || null,
+          paymentDate: cleanPayYmd,
           paymentMethod: 'Cash Handover',
           skipAutoWhatsapp: true,
         });
@@ -1194,7 +1195,9 @@ export const FieldAgentPortal: React.FC<FieldAgentPortalProps> = ({
                         <span>{subAddress}</span>
                       </span>
                     )}
-                    <span className="text-[10px] text-slate-500 block">Cycle: {inv.cycle_day || 31} Days</span>
+                    <span className="text-[10px] text-slate-500 block">
+                      {inv.cycle_day ? `Bill Day: ${inv.cycle_day} (Monthly)` : 'Cycle: 1 Calendar Month'}
+                    </span>
                   </div>
                   <div className="text-right">
                     <span className={`font-bold font-mono text-sm block ${balanceDue > 0 ? 'text-rose-400' : 'text-emerald-400'}`}>

@@ -62,6 +62,7 @@ import {
   computeSubscriberPreviousArrears,
   type ArrearsInvoiceLike,
 } from '../lib/billingArrears';
+import { addOneCalendarMonth } from '../lib/calendarMonth';
 
 export interface PPPoESecretOption {
   name: string;
@@ -107,12 +108,12 @@ function addDaysYmd(base: Date | string, days: number): string {
   return d.toISOString().slice(0, 10);
 }
 
-function computeRecharged31DayExpiry(currentExpiryRaw?: string | null): string {
-  const todayYmd = new Date().toISOString().slice(0, 10);
+function computeRechargedCalendarMonthExpiry(currentExpiryRaw?: string | null): string {
+  const todayYmd = getTodayPktDateKey();
   const currentYmd = currentExpiryRaw ? String(currentExpiryRaw).trim().slice(0, 10) : '';
   const baseYmd =
     /^\d{4}-\d{2}-\d{2}$/.test(currentYmd) && currentYmd > todayYmd ? currentYmd : todayYmd;
-  return addDaysYmd(baseYmd, 31);
+  return addOneCalendarMonth(baseYmd);
 }
 
 export const CreateInvoiceModal: React.FC<CreateInvoiceModalProps> = ({
@@ -769,7 +770,7 @@ export const CreateInvoiceModal: React.FC<CreateInvoiceModalProps> = ({
       setToastMessage(
         isInitiallyPaid
           ? `PAID invoice #${generatedInvoiceNo} recorded (${cleanPayYmd}) & confirmed via WhatsApp`
-          : `DUE invoice #${generatedInvoiceNo} created & sent via WhatsApp (validity recharges +31 days when marked PAID)`
+          : `DUE invoice #${generatedInvoiceNo} created & sent via WhatsApp (validity recharges +1 calendar month when marked PAID)`
       );
 
       if (onSuccess) {
@@ -1172,7 +1173,7 @@ export const CreateInvoiceModal: React.FC<CreateInvoiceModalProps> = ({
               <span className="text-[10px] text-amber-400 font-mono block mt-1">
                 {initialStatus === 'PAID'
                   ? `Received ${paymentReceivedDate} • Auto WA`
-                  : 'Recharges +31 Days on PAID • Auto WA'}
+                  : 'Recharges +1 Calendar Month on PAID • Auto WA'}
               </span>
             </div>
           </div>

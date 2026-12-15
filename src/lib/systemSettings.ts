@@ -190,7 +190,9 @@ export function sanitizeSystemSettings(
     .trim()
     .toLowerCase();
   const billingCycleMode: 'fixed_day' | 'rolling_31' =
-    rawCycleMode === 'rolling_31' || rawCycleMode === 'rolling' ? 'rolling_31' : 'fixed_day';
+    rawCycleMode === 'rolling_31' || rawCycleMode === 'rolling' || rawCycleMode === 'calendar_month'
+      ? 'rolling_31'
+      : 'fixed_day';
 
   return {
     companyDisplayName: companyName,

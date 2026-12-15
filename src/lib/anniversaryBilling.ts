@@ -5,6 +5,7 @@ import { isMissingTableOrColumnError, parseExpiryDateWithCutoffMs } from './expi
 import { resolvePackageRate } from '../components/CreateInvoiceModal';
 export { resolvePackageRate };
 import { triggerAutoWhatsAppNotification } from './whatsappRouting';
+import { addCalendarMonths, addOneCalendarMonth } from './calendarMonth';
 
 export type NormalizedTicketPriority = 'LOW' | 'MEDIUM' | 'HIGH' | 'CRITICAL';
 
@@ -455,37 +456,7 @@ export function addCalendarMonthsYmd(
   monthsToAdd: number = 1,
   anchorDayOverride?: number
 ): string {
-  let year: number;
-  let month0: number;
-  let day: number;
-
-  if (typeof baseDate === 'string') {
-    const ymd = extractYmdString(baseDate);
-    if (ymd) {
-      const [yStr, mStr, dStr] = ymd.split('-');
-      year = parseInt(yStr, 10);
-      month0 = parseInt(mStr, 10) - 1;
-      day = parseInt(dStr, 10);
-    } else {
-      const d = new Date();
-      year = d.getFullYear();
-      month0 = d.getMonth();
-      day = d.getDate();
-    }
-  } else {
-    year = baseDate.getFullYear();
-    month0 = baseDate.getMonth();
-    day = baseDate.getDate();
-  }
-
-  const anchorDay =
-    anchorDayOverride && anchorDayOverride >= 1 && anchorDayOverride <= 31
-      ? Math.floor(anchorDayOverride)
-      : day;
-  const totalMonths = year * 12 + month0 + monthsToAdd;
-  const targetYear = Math.floor(totalMonths / 12);
-  const targetMonth0 = ((totalMonths % 12) + 12) % 12;
-  return buildCycleDateString(targetYear, targetMonth0, anchorDay);
+  return addCalendarMonths(baseDate, monthsToAdd, anchorDayOverride);
 }
 
 /**
@@ -552,7 +523,7 @@ export function resolveSubscriberBillingCycle(
     .trim()
     .toLowerCase();
 
-  if (rawMode === 'rolling_31' || rawMode === 'rolling') {
+  if (rawMode === 'rolling_31' || rawMode === 'rolling' || rawMode === 'calendar_month') {
     const day =
       Number(sub?.billing_anchor_day) >= 1 && Number(sub?.billing_anchor_day) <= 31
         ? Math.floor(Number(sub?.billing_anchor_day))
@@ -597,8 +568,8 @@ export function resolveSubscriberBillingCycle(
 }
 
 /**
- * Computes the next billing due date for Shift +1M or 5-day pre-expiry auto-billing
- * aligned to the subscriber's configured Monthly Billing Cycle (Fixed Day 1-31 or Rolling +31 Days).
+ * Computes the next billing due date for Shift +1M or pre-expiry auto-billing
+ * aligned to the subscriber's configured Monthly Billing Cycle (Fixed Day 1-31 or +1 Calendar Month).
  */
 export function computeNextCycleDueDate(
   baseDueYmd: string,
@@ -608,7 +579,7 @@ export function computeNextCycleDueDate(
   const cleanBase = extractYmdString(baseDueYmd) || new Date().toISOString().slice(0, 10);
   const { mode, cycleDay } = resolveSubscriberBillingCycle(sub, globalDefaults);
   if (mode === 'rolling_31') {
-    const nextDueDate = addDaysToYmd(cleanBase, 31);
+    const nextDueDate = addOneCalendarMonth(cleanBase);
     return { nextDueDate, mode, cycleDay: Number(nextDueDate.slice(8, 10)) || cycleDay };
   }
   const nextDueDate = addCalendarMonthsYmd(cleanBase, 1, cycleDay);

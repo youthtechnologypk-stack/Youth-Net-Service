@@ -706,7 +706,7 @@ export const SettingsStudio: React.FC = () => {
                       : 'text-slate-300 hover:text-white'
                   }`}
                 >
-                  Rolling 31-Day Cycle
+                  Calendar Month Cycle
                 </button>
               </div>
             </div>
@@ -767,7 +767,7 @@ export const SettingsStudio: React.FC = () => {
             ) : (
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1 items-center">
                 <p className="text-[11px] text-indigo-300 font-sans bg-indigo-950/40 border border-indigo-800/60 rounded-lg p-2.5">
-                  Rolling 31-Day Cycle active: each renewal and Shift +1M advances due dates by exactly +31 days from the prior cycle date.
+                  Calendar Month Cycle active: each renewal and Shift +1M advances due dates by exactly +1 calendar month from the prior cycle date (e.g., Dec 05 → Jan 05, Apr 05 → May 05).
                 </p>
                 <div>
                   <label className="block text-slate-400 mb-1 font-semibold">

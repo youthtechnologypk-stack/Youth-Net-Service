@@ -606,7 +606,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
           ? selectedInvoice.due_date
           : new Date();
 
-      // STRICT PREPAID WALLET PAYMENT GATE + 31-DAY DUE-DATE-ANCHORED RECHARGE BEFORE MARKING INVOICE PAID
+      // STRICT PREPAID WALLET PAYMENT GATE + CALENDAR MONTH DUE-DATE-ANCHORED RECHARGE BEFORE MARKING INVOICE PAID
       let rechargedExpiryYmd: string | null = null;
       let restoredProfileName: string | null = null;
       let anchoredDueDateYmd: string | null = null;
@@ -629,6 +629,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
           amountPaid: enteredVal,
           invoiceNo: selectedInvoice.invoice_no,
           invoiceDueDate: selectedInvoice.due_date || null,
+          paymentDate: cleanPaymentYmd,
           paymentMethod: paidPaymentMethod,
           skipAutoWhatsapp: true,
         });
@@ -721,7 +722,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
         newStatus === 'PAID' && rechargedExpiryYmd
           ? anchoredDueDateYmd
             ? `Recharged from Due Date ${anchoredDueDateYmd} -> Valid till ${rechargedExpiryYmd}`
-            : `Recharged +31 days -> Valid till ${rechargedExpiryYmd}`
+            : `Recharged +1 Calendar Month -> Valid till ${rechargedExpiryYmd}`
           : '';
 
       setActionNotice(

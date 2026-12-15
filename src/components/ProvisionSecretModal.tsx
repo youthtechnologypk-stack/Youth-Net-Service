@@ -22,6 +22,7 @@ import {
 import { supabase, SupabasePortalUser, SupabaseResellerTariff } from '../services/supabaseClient';
 import { createAgentCommission } from '../services/erpInventoryService';
 import { addCalendarMonthsYmd, extractYmdString } from '../lib/anniversaryBilling';
+import { addOneCalendarMonth } from '../lib/calendarMonth';
 import { getStoredUser } from '../lib/auth';
 import {
   buildOwnershipStamp,
@@ -217,13 +218,11 @@ export const ProvisionSecretModal: React.FC<ProvisionSecretModalProps> = ({ isOp
   // Package Validity section states
   const [validityPreset, setValidityPreset] = useState<ValidityPreset>('1_month');
   const [customDateTime, setCustomDateTime] = useState<string>(() => {
-    const d = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000);
-    const yyyy = d.getFullYear();
-    const mm = String(d.getMonth() + 1).padStart(2, '0');
-    const dd = String(d.getDate()).padStart(2, '0');
-    const hh = String(d.getHours()).padStart(2, '0');
-    const min = String(d.getMinutes()).padStart(2, '0');
-    return `${yyyy}-${mm}-${dd}T${hh}:${min}`;
+    const now = new Date();
+    const nextYmd = addOneCalendarMonth(now);
+    const hh = String(now.getHours()).padStart(2, '0');
+    const min = String(now.getMinutes()).padStart(2, '0');
+    return `${nextYmd}T${hh}:${min}`;
   });
 
   // Calculate target expiration Date object based on preset or custom date
@@ -506,7 +505,7 @@ export const ProvisionSecretModal: React.FC<ProvisionSecretModalProps> = ({ isOp
         {/* Form */}
         <form onSubmit={handleSubmit} className="p-5 space-y-4 text-xs">
           <div className="rounded-xl border border-amber-500/40 bg-amber-950/35 px-3.5 py-2.5 text-[11px] text-amber-200 leading-relaxed">
-            New subscribers are provisioned onto the <span className="font-bold text-amber-300">Expiry Pool</span> (<span className="font-mono">PENDING_RECHARGE</span>) by default. Their selected monthly package activates for <span className="font-bold text-emerald-300">+31 days</span> once their invoice is marked <span className="font-bold">PAID</span> or manually recharged.
+            New subscribers are provisioned onto the <span className="font-bold text-amber-300">Expiry Pool</span> (<span className="font-mono">PENDING_RECHARGE</span>) by default. Their selected monthly package activates for <span className="font-bold text-emerald-300">+1 calendar month</span> once their invoice is marked <span className="font-bold">PAID</span> or manually recharged.
           </div>
           {walletError && (
             <div className="rounded-xl border border-rose-500/60 bg-rose-950/80 px-3.5 py-3 text-rose-200 flex items-start gap-2.5">

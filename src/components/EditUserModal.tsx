@@ -544,8 +544,8 @@ export const EditUserModal: React.FC<EditUserModalProps> = ({
                         : 'bg-slate-900 border-slate-800 text-slate-400 hover:border-slate-700'
                     }`}
                   >
-                    <div className="text-[11px]">Rolling 31-Day Cycle</div>
-                    <div className="text-[10px] text-slate-400 font-normal">+31 days per renewal</div>
+                    <div className="text-[11px]">Calendar Month Cycle</div>
+                    <div className="text-[10px] text-slate-400 font-normal">+1 calendar month per renewal</div>
                   </button>
                 </div>
                 {billingCycleMode === 'fixed_day' && (

@@ -841,7 +841,7 @@ export async function processIncomingWhatsAppMessage(
       `Apka account verify ho gaya hai ✅\n` +
       `• *Package:* ${packageLabel}\n` +
       `• *Status:* ${isExpired ? '⚠️ EXPIRED' : accountStatusUpper}\n` +
-      `• *Expiry Date:* ${expiryDateStr || '31-Day Cycle'}\n` +
+      `• *Expiry Date:* ${expiryDateStr || 'Monthly Cycle'}\n` +
       `• *Payable Dues:* ${formatCurrencyRs(payableAmount)}\n\n` +
       `Apna masla likhein (maslan *"Net nahi chal raha red light aa rahi hai"* ya *"Mera bill kitna hai?"*) — hum foran madad karenge.\n` +
       `— Youth Net Service NOC (${supportWhatsapp})`;
@@ -861,7 +861,7 @@ export async function processIncomingWhatsAppMessage(
         latestUnpaid?.invoice_no ? ` (Invoice: ${latestUnpaid.invoice_no})` : ''
       }\n\n` +
       (payableAmount > 0 || isExpired
-        ? `*Online Payment Accounts:*\n${accountsBlock}\n\nPayment transfer karne ke baad screenshot *${supportWhatsapp}* par send karein taake apka 31-day cycle foran renew kiya jaye.`
+        ? `*Online Payment Accounts:*\n${accountsBlock}\n\nPayment transfer karne ke baad screenshot *${supportWhatsapp}* par send karein taake apka package 1 calendar month ke liye foran renew kiya jaye.`
         : `Apka billing account clear hai (Rs. 0 dues). Shukriya!`) +
       `\n— Youth Net Service NOC (${supportWhatsapp})`;
   }
@@ -901,7 +901,7 @@ export async function processIncomingWhatsAppMessage(
             }`;
       reply =
         `${greetingHeader}\n` +
-        `⚠️ *Service Notice — 31-Day Cycle Expired*\n` +
+        `⚠️ *Service Notice — Monthly Cycle Expired*\n` +
         `Apka *${packageLabel}* internet package ${expiryDetail}, is liye line fault ticket register nahi kiya gaya.\n\n` +
         `• *Payable Amount:* *${formatCurrencyRs(payableAmount || 2500)}*\n\n` +
         `*Online Payment Accounts:*\n${accountsBlock}\n\n` +

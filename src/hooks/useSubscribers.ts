@@ -1,6 +1,7 @@
 import { useMemo, useCallback } from 'react';
 import { useISP } from '../context/ISPContext';
 import { useCurrency } from '../context/CurrencyContext';
+import { addOneCalendarMonth } from '../lib/calendarMonth';
 import {
   Customer,
   Invoice,
@@ -417,16 +418,23 @@ export const useSubscribers = () => {
       } else if (params.validityPreset === '7_days') {
         targetExpiryDateObj = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
       } else if (params.validityPreset === '1_month') {
-        targetExpiryDateObj = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000);
+        const nextYmd = addOneCalendarMonth(today);
+        targetExpiryDateObj = new Date(`${nextYmd}T14:00:00+05:00`);
       } else if (params.expiryDate) {
         targetExpiryDateObj = new Date(params.expiryDate);
       } else {
-        const days = Number(params.validityDays) || 30;
-        targetExpiryDateObj = new Date(Date.now() + days * 24 * 60 * 60 * 1000);
+        const days = Number(params.validityDays);
+        if (!days || days === 30 || days === 31) {
+          const nextYmd = addOneCalendarMonth(today);
+          targetExpiryDateObj = new Date(`${nextYmd}T14:00:00+05:00`);
+        } else {
+          targetExpiryDateObj = new Date(Date.now() + days * 24 * 60 * 60 * 1000);
+        }
       }
 
       if (isNaN(targetExpiryDateObj.getTime())) {
-        targetExpiryDateObj = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000);
+        const nextYmd = addOneCalendarMonth(today);
+        targetExpiryDateObj = new Date(`${nextYmd}T14:00:00+05:00`);
       }
 
       const now = new Date();

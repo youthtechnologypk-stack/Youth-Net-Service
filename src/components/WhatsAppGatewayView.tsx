@@ -98,7 +98,7 @@ const EVENT_LABELS: Record<string, { label: string; color: string }> = {
     color: 'bg-cyan-500/15 text-cyan-300 border-cyan-500/30',
   },
   INVOICE_GENERATED: {
-    label: 'Monthly Invoice (+31d)',
+    label: 'Monthly Invoice (+1M)',
     color: 'bg-indigo-500/15 text-indigo-300 border-indigo-500/30',
   },
   PRE_EXPIRY_3D: {
@@ -1776,7 +1776,7 @@ export const WhatsAppGatewayView: React.FC<WhatsAppGatewayViewProps> = ({
               <option value="ALL">All Events</option>
               <option value="PROVISION_WELCOME">Welcome / Provisioned</option>
               <option value="PORTAL_CREDENTIALS">Account Credentials</option>
-              <option value="INVOICE_GENERATED">Monthly Invoice (+31d)</option>
+              <option value="INVOICE_GENERATED">Monthly Invoice (+1M)</option>
               <option value="PRE_EXPIRY_3D">3-Day Pre-Expiry</option>
               <option value="GRACE_PERIOD_3D">3-Day Grace Notice</option>
               <option value="AUTO_SUSPENSION">Auto-Suspension</option>

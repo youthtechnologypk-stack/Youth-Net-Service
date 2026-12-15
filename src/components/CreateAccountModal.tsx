@@ -754,7 +754,7 @@ export const CreateAccountModal: React.FC<CreateAccountModalProps> = ({
                 </div>
 
                 <div className="rounded-lg border border-amber-500/35 bg-amber-950/30 px-3 py-2 text-[11px] text-amber-200 leading-relaxed">
-                  New client accounts are assigned to the <span className="font-bold text-amber-300">Expiry Pool</span> (<span className="font-mono">PENDING_RECHARGE</span>) by default. Their active monthly speed profile activates for <span className="font-bold text-emerald-300">+31 days</span> once an invoice is marked <span className="font-bold">PAID</span> or manually recharged.
+                  New client accounts are assigned to the <span className="font-bold text-amber-300">Expiry Pool</span> (<span className="font-mono">PENDING_RECHARGE</span>) by default. Their active monthly speed profile activates for <span className="font-bold text-emerald-300">+1 calendar month</span> once an invoice is marked <span className="font-bold">PAID</span> or manually recharged.
                 </div>
 
                 <div className="relative">

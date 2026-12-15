@@ -68,6 +68,7 @@ import {
   isInternalSystemMikrotikProfile,
   resolvePkrTariffForProfile,
 } from '../lib/mikrotikProfileSync';
+import { addOneCalendarMonth } from '../lib/calendarMonth';
 
 export type ValidityPreset = '2_hours' | '1_day' | '3_days' | '7_days' | '1_month' | 'custom';
 
@@ -210,39 +211,45 @@ export const AddUserModal: React.FC<AddUserModalProps> = ({ isOpen, onClose, onS
   const [creationDate, setCreationDate] = useState<string>(getTodayFormatted());
   const [validityPreset, setValidityPreset] = useState<ValidityPreset>('1_month');
   const [customDateTime, setCustomDateTime] = useState<string>(() => {
-    const d = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000);
-    const yyyy = d.getFullYear();
-    const mm = String(d.getMonth() + 1).padStart(2, '0');
-    const dd = String(d.getDate()).padStart(2, '0');
-    const hh = String(d.getHours()).padStart(2, '0');
-    const min = String(d.getMinutes()).padStart(2, '0');
-    return `${yyyy}-${mm}-${dd}T${hh}:${min}`;
+    const now = new Date();
+    const nextYmd = addOneCalendarMonth(now);
+    const hh = String(now.getHours()).padStart(2, '0');
+    const min = String(now.getMinutes()).padStart(2, '0');
+    return `${nextYmd}T${hh}:${min}`;
   });
   const [expiredPool, setExpiredPool] = useState<string>('EXPIRED-POOL');
   const [schedulerWarning, setSchedulerWarning] = useState<string | null>(null);
 
   // Compute exact target expiry Date object based on selected preset or custom datetime
   const targetExpiryDateObj = React.useMemo(() => {
+    const now = new Date();
+    const buildCalendarMonthDate = () => {
+      const nextYmd = addOneCalendarMonth(now);
+      const hh = String(now.getHours()).padStart(2, '0');
+      const min = String(now.getMinutes()).padStart(2, '0');
+      const parsed = new Date(`${nextYmd}T${hh}:${min}:00`);
+      return isNaN(parsed.getTime()) ? new Date(now.getFullYear(), now.getMonth() + 1, now.getDate()) : parsed;
+    };
     if (validityPreset === '2_hours') {
-      return new Date(Date.now() + 2 * 60 * 60 * 1000);
+      return new Date(now.getTime() + 2 * 60 * 60 * 1000);
     }
     if (validityPreset === '1_day') {
-      return new Date(Date.now() + 24 * 60 * 60 * 1000);
+      return new Date(now.getTime() + 24 * 60 * 60 * 1000);
     }
     if (validityPreset === '3_days') {
-      return new Date(Date.now() + 3 * 24 * 60 * 60 * 1000);
+      return new Date(now.getTime() + 3 * 24 * 60 * 60 * 1000);
     }
     if (validityPreset === '7_days') {
-      return new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
+      return new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000);
     }
     if (validityPreset === '1_month') {
-      return new Date(Date.now() + 30 * 24 * 60 * 60 * 1000);
+      return buildCalendarMonthDate();
     }
     if (validityPreset === 'custom') {
       const parsed = new Date(customDateTime);
-      return isNaN(parsed.getTime()) ? new Date(Date.now() + 30 * 24 * 60 * 60 * 1000) : parsed;
+      return isNaN(parsed.getTime()) ? buildCalendarMonthDate() : parsed;
     }
-    return new Date(Date.now() + 30 * 24 * 60 * 60 * 1000);
+    return buildCalendarMonthDate();
   }, [validityPreset, customDateTime]);
 
   // Accurate RouterOS v7 scheduler timing
@@ -262,18 +269,17 @@ export const AddUserModal: React.FC<AddUserModalProps> = ({ isOpen, onClose, onS
       case '1_day': return '1 Day';
       case '3_days': return '3 Days';
       case '7_days': return '7 Days';
-      case '1_month': return '1 Month (30 Days)';
+      case '1_month': return '1 Calendar Month';
       case 'custom': return `Custom (${scheduleInfo.readable})`;
-      default: return '1 Month';
+      default: return '1 Calendar Month';
     }
   }, [validityPreset, scheduleInfo]);
 
-  // Computed validity days for legacy compatibility
+  // Computed validity days aligned with exact target expiry date
   const validityDays = React.useMemo(() => {
-    if (validityPreset === '1_month') return 30;
     const diffDays = Math.round((targetExpiryDateObj.getTime() - Date.now()) / (1000 * 60 * 60 * 24));
     return Math.max(1, diffDays);
-  }, [validityPreset, targetExpiryDateObj]);
+  }, [targetExpiryDateObj]);
 
   const expiryDate = scheduleInfo.readable.split(' ')[0];
 
@@ -377,7 +383,7 @@ export const AddUserModal: React.FC<AddUserModalProps> = ({ isOpen, onClose, onS
     setSchedulerWarning(null);
 
     // New subscribers start on the Expiry Pool (PENDING_RECHARGE) by default.
-    // Reseller wallet deduction runs atomically on Mark Paid or Manual Recharge (+31 days).
+    // Reseller wallet deduction runs atomically on Mark Paid or Manual Recharge (+1 calendar month).
     const chargedAmount = 0;
     const chargedResellerId: string | null = null;
     const loggedInUser = getStoredUser();
@@ -882,7 +888,7 @@ export const AddUserModal: React.FC<AddUserModalProps> = ({ isOpen, onClose, onS
                     { key: '1_day', label: '1 Day', hint: '+24 Hours' },
                     { key: '3_days', label: '3 Days', hint: '+3 Days' },
                     { key: '7_days', label: '7 Days', hint: '+7 Days' },
-                    { key: '1_month', label: '1 Month', hint: '+30 Days (Standard)' },
+                    { key: '1_month', label: '1 Month', hint: '+1 Calendar Month' },
                     { key: 'custom', label: 'Custom Date & Time', hint: 'Pick exact date/time' },
                   ].map((preset) => {
                     const isSelected = validityPreset === preset.key;

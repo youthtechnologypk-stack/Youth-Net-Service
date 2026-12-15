@@ -101,7 +101,7 @@ Support Helpline: {helpline}`,
     recipientLabel: 'Client',
     category: 'BILLING',
     eventTypes: ['INVOICE_GENERATED'],
-    description: 'Sent automatically 3 days before expiry or when a monthly DUE invoice is generated (package recharges for 31 days once Paid).',
+    description: 'Sent automatically 3 days before expiry or when a monthly DUE invoice is generated (package recharges +1 calendar month once Paid).',
     defaultBody: `*{company_name} — Monthly Bill Issued*
 
 Dear *{client_name}* ({username}),
@@ -112,7 +112,7 @@ Your monthly broadband invoice has been generated.
 • *Amount Due:* {amount}
 • *Due Date:* {due_date}
 
-Kindly settle your bill on or before *{due_date}* to recharge your connection for *31 days* and avoid automatic movement to the Expiry Pool.
+Kindly settle your bill on or before *{due_date}* to recharge your connection for *1 calendar month* and avoid automatic movement to the Expiry Pool.
 — *{company_name}*
 Support Helpline: {helpline}`,
   },
@@ -184,23 +184,23 @@ Support Helpline: {helpline}`,
   {
     key: 'PAYMENT_RECEIPT_CLIENT',
     index: 6,
-    title: '6. Paid Receipt & 31-Day Recharge Confirmation (Client)',
-    shortTitle: 'Paid Receipt (+31d)',
+    title: '6. Paid Receipt & Monthly Recharge Confirmation (Client)',
+    shortTitle: 'Paid Receipt (+1 Month)',
     recipientLabel: 'Client',
     category: 'BILLING',
     eventTypes: ['PAYMENT_RESTORED'],
-    description: 'Sent automatically to the client whenever an invoice is marked PAID or a Manual Recharge extends validity by 31 days.',
-    defaultBody: `*{company_name} — Paid Receipt & 31-Day Recharge Confirmed ✅*
+    description: 'Sent automatically to the client whenever an invoice is marked PAID or a Manual Recharge extends validity by 1 calendar month.',
+    defaultBody: `*{company_name} — Paid Receipt & Monthly Recharge Confirmed ✅*
 
 Dear *{client_name}* ({username}),
-Thank you! Your payment has been verified and your broadband package has been recharged for *31 days* on your active speed profile.
+Thank you! Your payment has been verified and your broadband package has been recharged for *1 calendar month* on your active speed profile.
 
 • *Receipt / Invoice #:* {invoice_no}
 • *Active Package:* {package}
 • *Amount Paid:* {amount}
 • *Payment Method:* {payment_method}
 • *Remaining Balance:* {remaining_balance}
-• *Valid Until (+31 Days):* {expiry_date}
+• *Valid Until (+1 Month):* {expiry_date}
 
 Thank you for staying connected with *{company_name}*!
 Support Helpline: {helpline}`,

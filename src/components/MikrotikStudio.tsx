@@ -960,7 +960,7 @@ export const MikrotikStudio: React.FC<MikrotikStudioProps> = ({
                                 onClick={async () => {
                                   setIsRenewing(username);
                                   try {
-                                    const res = await renewSubscriberPackage(username, 31);
+                                    const res = await renewSubscriberPackage(username);
                                     setSyncToast({
                                       type: res.success ? 'success' : 'error',
                                       message: res.message,
@@ -973,10 +973,10 @@ export const MikrotikStudio: React.FC<MikrotikStudioProps> = ({
                                 }}
                                 disabled={isRenewing === username}
                                 className="bg-cyan-950/90 hover:bg-cyan-900 border border-cyan-700 text-cyan-300 px-2 py-1 rounded text-[11px] transition flex items-center gap-1 cursor-pointer font-bold shadow-sm disabled:opacity-50"
-                                title="Manual Recharge: Extend validity by +31 Days, activate package & send WhatsApp receipt"
+                                title="Manual Recharge: Extend validity by +1 Calendar Month, activate package & send WhatsApp receipt"
                               >
                                 <RefreshCw className={`w-3 h-3 text-cyan-400 ${isRenewing === username ? 'animate-spin' : ''}`} />
-                                <span>+ Recharge 31d</span>
+                                <span>+ Recharge 1M</span>
                               </button>
 
                               <button

@@ -531,7 +531,7 @@ export async function runExpirySweep(
     // STAGE 0: Auto-Restore Paid Subscribers (dueAmount <= 0 yet still suspended)
     // NEVER auto-restore newly created PENDING_RECHARGE accounts or accounts
     // whose expiry_date is not in the future (they must remain on Expiry Pool
-    // until an invoice is marked PAID or a Manual Recharge extends +31 days).
+    // until an invoice is marked PAID or a Manual Recharge extends +1 calendar month).
     // -----------------------------------------------------------------------
     const isPendingInitialRecharge =
       billingStatus === 'PENDING_RECHARGE' || accountStatus === 'PENDING_RECHARGE';

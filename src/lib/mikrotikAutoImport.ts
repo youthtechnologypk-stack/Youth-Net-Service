@@ -7,6 +7,8 @@ import { lookupPackageTariffPrice } from './packageTariffs';
 import { sanitizeSpreadsheetCell } from './settlementLedgerExport';
 import { MikrotikPppSecret } from '../types/isp';
 import { SupabasePortalUser } from '../services/supabaseClient';
+import { addOneCalendarMonth } from './calendarMonth';
+import { getTodayPktDateKey } from './dateFilter';
 
 export interface ParsedMikrotikComment {
   fullName: string;
@@ -291,11 +293,21 @@ export function classifyMikrotikSecretsForImport(params: {
 
 export function computeDefaultExpiryYmd(
   status: 'ACTIVE' | 'EXPIRED',
-  validityDays = 31,
-  baseDate = new Date()
+  validityDays?: number | null,
+  baseDate: Date | string = new Date(),
+  anchorDay?: number
 ): string {
-  const d = new Date(baseDate.getTime());
-  const days = status === 'ACTIVE' ? Math.max(1, Math.min(365, Math.round(validityDays || 31))) : 0;
+  if (status !== 'ACTIVE') {
+    return typeof baseDate === 'string' && /^\d{4}-\d{2}-\d{2}/.test(baseDate)
+      ? baseDate.slice(0, 10)
+      : getTodayPktDateKey();
+  }
+  const numDays = validityDays !== undefined && validityDays !== null ? Math.round(Number(validityDays)) : null;
+  if (!numDays || numDays === 31 || numDays === 30) {
+    return addOneCalendarMonth(baseDate, anchorDay);
+  }
+  const d = baseDate instanceof Date ? new Date(baseDate.getTime()) : new Date(baseDate);
+  const days = Math.max(1, Math.min(365, numDays));
   d.setDate(d.getDate() + days);
   const y = d.getFullYear();
   const m = String(d.getMonth() + 1).padStart(2, '0');
@@ -323,7 +335,7 @@ export function buildAutoImportPayloads(
 
   const nowIso = options.nowIso || new Date().toISOString();
   const anchorDay = Math.max(1, Math.min(31, Math.round(options.billingCycleDay || 1)));
-  const expiryYmd = computeDefaultExpiryYmd(candidate.status, options.validityDays);
+  const expiryYmd = computeDefaultExpiryYmd(candidate.status, options.validityDays, new Date(), anchorDay);
   const isExpired = candidate.status === 'EXPIRED';
 
   const fullPayload: Record<string, any> = {

@@ -1238,19 +1238,22 @@ export const ExpiryAutomationView: React.FC<ExpiryAutomationViewProps> = ({
     void handleCollectAndRestore(sub);
   };
 
-  // 1-Click Collect & Restore (Marks open invoices PAID + DB +30d + MikroTik profile restore + kick 16.16.16.x)
+  // 1-Click Collect & Restore (Marks open invoices PAID + DB +1 calendar month + MikroTik profile restore + kick 16.16.16.x)
   const handleCollectAndRestore = async (
     sub: SupabasePortalUser & { amountDue: number }
   ): Promise<boolean> => {
     if (!perms.collect_fee) return false;
     const uname = String(sub.username || '').trim().toLowerCase();
     setBusyUsernames((p) => ({ ...p, [uname]: true }));
-    const nowIso = new Date().toISOString();
+    const cleanPayYmd = isValidYmdDate(collectPaymentDate)
+      ? collectPaymentDate.trim()
+      : getTodayPktDateKey();
+    const payIso = pktYmdToIsoTimestamp(cleanPayYmd);
     const anchorDay = computeBillingAnchorDay(sub);
     const nextDueDate = addCalendarMonthDateString(new Date(), anchorDay);
 
     try {
-      // 1. Atomic DB +30d + Reseller Wallet Deduction + MikroTik exact profile restore + active 16.16.16.x kick
+      // 1. Atomic DB +1 calendar month + Reseller Wallet Deduction + MikroTik exact profile restore + active 16.16.16.x kick
       const restoreRes = await restoreSubscriberOnInvoicePaid(uname, {
         triggeredBy: 'ADMIN',
         performedBy:
@@ -1262,6 +1265,7 @@ export const ExpiryAutomationView: React.FC<ExpiryAutomationViewProps> = ({
         preloadedSecrets: mkSecrets,
         preloadedProfiles: mikrotikProfiles,
         preloadedActive: mkActive,
+        paymentDate: cleanPayYmd,
         notes: `1-Click Collect & Restore (${formatCurrency(sub.amountDue, 0)} settled)`,
       });
 
@@ -1274,10 +1278,6 @@ export const ExpiryAutomationView: React.FC<ExpiryAutomationViewProps> = ({
       }
 
       // 2. Settle any open invoices in Supabase for this subscriber after wallet & restore check succeeds
-      const cleanPayYmd = isValidYmdDate(collectPaymentDate)
-        ? collectPaymentDate.trim()
-        : getTodayPktDateKey();
-      const payIso = pktYmdToIsoTimestamp(cleanPayYmd);
       const userOpenInvoices = openInvoices.filter(
         (inv) => String(inv.subscriber_username || '').trim().toLowerCase() === uname
       );

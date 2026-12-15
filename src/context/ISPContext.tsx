@@ -2416,7 +2416,7 @@ export const ISPProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       actionTitle: 'PPPoE Provisioned on Expiry Pool',
       target: username,
       severity: 'SUCCESS',
-      details: `Provisioned subscriber ${fullName} (@${username}) on Expiry Pool (${expiryPoolProfile}); assigned package ${selectedProfile} activates +31d on Paid / Manual Recharge.`,
+      details: `Provisioned subscriber ${fullName} (@${username}) on Expiry Pool (${expiryPoolProfile}); assigned package ${selectedProfile} activates +1 calendar month on Paid / Manual Recharge.`,
       metadata: { profile: selectedProfile, expiryPoolProfile, invoice: invoiceNum, agent: assignedAgentName },
     });
 
@@ -4400,10 +4400,10 @@ export const ISPProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     return { checked, expiredCount };
   };
 
-  // Manual Recharge / Extend Subscriber Package (+31 Days prepaid default or Custom Expiry Date)
+  // Manual Recharge / Extend Subscriber Package (+1 Calendar Month prepaid default or Custom Expiry Date)
   const renewSubscriberPackage = async (
     username: string,
-    additionalDays: number = 31,
+    additionalDays?: number,
     customExpiryDate?: string
   ): Promise<{ success: boolean; message: string; expiryDate: string }> => {
     const targetRouter = routers.find((r) => r.id === selectedRouterId) || routers[0];
@@ -4421,20 +4421,29 @@ export const ISPProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       : undefined;
 
     const cleanCustomDate = String(customExpiryDate || '').trim() || undefined;
+    const isCustomDayOverride = Boolean(
+      additionalDays !== undefined &&
+        additionalDays !== null &&
+        Math.round(Number(additionalDays)) !== 31 &&
+        Math.round(Number(additionalDays)) !== 30
+    );
 
     // Atomic prepaid recharge or Custom Expiry Date activation:
     // Switches MikroTik from Expiry Pool to active package -> kicks stale PPPoE session
     // -> updates Supabase -> auto-dispatches Paid Receipt & Recharge WhatsApp
     const restoreRes = await restoreSubscriberOnInvoicePaid(cleanUsername, {
       triggeredBy: 'ADMIN',
-      rechargeDays: additionalDays,
+      rechargeDays: isCustomDayOverride ? additionalDays : undefined,
+      rechargeMonths: 1,
       customExpiryDate: cleanCustomDate,
       selectedProfile: targetProfile,
       activeRouter: routerAuth,
       paymentMethod: cleanCustomDate ? 'Manual Custom Activation' : 'Manual Recharge',
       notes: cleanCustomDate
         ? `Manual Custom Activation until ${cleanCustomDate} via NOC Console`
-        : `Manual Recharge (+${additionalDays} days) via NOC Console`,
+        : isCustomDayOverride
+        ? `Manual Recharge (+${additionalDays} days) via NOC Console`
+        : `Manual Recharge (+1 Calendar Month) via NOC Console`,
     });
 
     if (!restoreRes.success && restoreRes.error) {
@@ -4456,7 +4465,7 @@ export const ISPProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
               ...c,
               status: 'active',
               expiryDate: newExpDate,
-              validityDays: additionalDays,
+              validityDays: isCustomDayOverride ? Number(additionalDays) : 30,
             }
           : c
       )
@@ -4468,20 +4477,32 @@ export const ISPProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       actionType: 'SUBSCRIBER_RENEW',
       actionTitle: cleanCustomDate
         ? `Manual Activate (Custom Expiry: ${newExpDate})`
-        : `Manual Recharge (+${additionalDays} Days)`,
+        : isCustomDayOverride
+        ? `Manual Recharge (+${additionalDays} Days)`
+        : 'Manual Recharge (+1 Calendar Month)',
       target: username,
       severity: 'SUCCESS',
       details: cleanCustomDate
         ? `Manually activated @${username} with custom expiry date ${newExpDate}. Active profile "${appliedProfile}" restored (kicked ${restoreRes.kickedSessions} session(s)).`
-        : `Recharged @${username} by +${additionalDays} days until ${newExpDate}. Active profile "${appliedProfile}" restored (kicked ${restoreRes.kickedSessions} session(s)).`,
-      metadata: { username, additionalDays, customExpiryDate: cleanCustomDate, newExpiry: newExpDate, profile: appliedProfile },
+        : isCustomDayOverride
+        ? `Recharged @${username} by +${additionalDays} days until ${newExpDate}. Active profile "${appliedProfile}" restored (kicked ${restoreRes.kickedSessions} session(s)).`
+        : `Recharged @${username} by +1 calendar month until ${newExpDate}. Active profile "${appliedProfile}" restored (kicked ${restoreRes.kickedSessions} session(s)).`,
+      metadata: {
+        username,
+        additionalDays: isCustomDayOverride ? additionalDays : '1_calendar_month',
+        customExpiryDate: cleanCustomDate,
+        newExpiry: newExpDate,
+        profile: appliedProfile,
+      },
     });
 
     return {
       success: true,
       message: cleanCustomDate
         ? `Subscriber @${username} manually activated until ${newExpDate} on "${appliedProfile}". Receipt sent via WhatsApp.`
-        : `Subscriber @${username} recharged for +${additionalDays} days until ${newExpDate} on "${appliedProfile}". Receipt sent via WhatsApp.`,
+        : isCustomDayOverride
+        ? `Subscriber @${username} recharged for +${additionalDays} days until ${newExpDate} on "${appliedProfile}". Receipt sent via WhatsApp.`
+        : `Subscriber @${username} recharged for +1 calendar month until ${newExpDate} on "${appliedProfile}". Receipt sent via WhatsApp.`,
       expiryDate: newExpDate,
     };
   };

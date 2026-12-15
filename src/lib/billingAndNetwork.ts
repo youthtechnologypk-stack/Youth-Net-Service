@@ -37,6 +37,12 @@ import { normalizePaymentTransactionMode } from './ledgerCanonical';
 import { getCachedGlobalSystemSettings } from './systemSettings';
 import { getTodayPktDateKey, isValidYmdDate, pktYmdToIsoTimestamp } from './dateFilter';
 import { computeSubscriberPreviousArrears } from './billingArrears';
+import {
+  addCalendarMonths,
+  addOneCalendarMonth,
+  computeCalendarMonthRenewalExpiry,
+  computeInvoiceAnchoredCalendarMonthExpiry,
+} from './calendarMonth';
 
 export const PARENT_FLEET_ROUTER = 'SADDAR FLEET ROUTER';
 
@@ -594,27 +600,52 @@ export async function syncProfilesFromMikrotikToSupabase(
 }
 
 /**
- * Computes exact +31 days (or custom days) prepaid recharge expiry:
- *   new_expiry = max(today, current_expiry) + rechargeDays
- * Uses YYYY-MM-DD calendar arithmetic to prevent DST off-by-one shifts.
+ * Computes exact +1 calendar month (or custom months/days) prepaid recharge expiry:
+ * - Active subscriber whose current_expiry >= today: extends +1 calendar month from current_expiry (preserving billing_day if set)
+ * - Expired subscriber or new activation: extends +1 calendar month from referenceDate (payment/activation date)
+ */
+export function computeCalendarMonthRechargeExpiry(
+  currentExpiryRaw?: string | null,
+  refDate: Date | string = new Date(),
+  anchorDay?: number | null,
+  months = 1
+): { expiryYmd: string; expiryIso: string; baseYmd: string } {
+  return computeCalendarMonthRenewalExpiry({
+    currentExpiryRaw,
+    referenceDate: refDate,
+    anchorDay,
+    months,
+  });
+}
+
+/**
+ * Legacy helper name retained for compatibility: now computes exact +1 calendar month
+ * whenever rechargeDays is omitted, 30, or 31 (or explicit custom days if e.g. 15 days).
  */
 export function compute31DayRechargeExpiry(
   currentExpiryRaw?: string | null,
   refDate: Date = new Date(),
-  rechargeDays = 31
+  rechargeDays?: number | null,
+  anchorDay?: number | null
 ): { expiryYmd: string; expiryIso: string; baseYmd: string } {
-  const days = Math.max(1, Math.round(Number(rechargeDays) || 31));
-  const todayYmd =
-    extractYmdString(refDate.toISOString()) ||
-    `${refDate.getUTCFullYear()}-${String(refDate.getUTCMonth() + 1).padStart(2, '0')}-${String(
-      refDate.getUTCDate()
-    ).padStart(2, '0')}`;
+  const numericDays = rechargeDays !== undefined && rechargeDays !== null ? Math.round(Number(rechargeDays)) : null;
+  if (!numericDays || numericDays === 31 || numericDays === 30) {
+    return computeCalendarMonthRenewalExpiry({
+      currentExpiryRaw,
+      referenceDate: refDate,
+      anchorDay,
+      months: 1,
+    });
+  }
+  const todayYmd = getTodayPktDateKey();
+  const refYmd =
+    extractYmdString(refDate instanceof Date ? refDate.toISOString() : String(refDate)) || todayYmd;
   const currentYmd = extractYmdString(currentExpiryRaw || undefined);
-  const baseYmd = currentYmd && currentYmd > todayYmd ? currentYmd : todayYmd;
+  const baseYmd = currentYmd && currentYmd >= refYmd ? currentYmd : refYmd;
 
   const [y, m, d] = baseYmd.split('-').map((n) => Number(n));
   const dt = new Date(Date.UTC(y, (m || 1) - 1, d || 1));
-  dt.setUTCDate(dt.getUTCDate() + days);
+  dt.setUTCDate(dt.getUTCDate() + Math.max(1, numericDays));
 
   const expiryYmd = `${dt.getUTCFullYear()}-${String(dt.getUTCMonth() + 1).padStart(2, '0')}-${String(
     dt.getUTCDate()
@@ -624,17 +655,29 @@ export function compute31DayRechargeExpiry(
 }
 
 /**
- * Computes late-payment-safe +31-day recharge expiry strictly anchored to the invoice's `due_date`:
- *   new_expiry = invoice.due_date + rechargeDays
- * Even if the client pays several days late (e.g., Due 25 Nov, Paid 30 Nov), validity still
- * extends from 25 Nov + 31 days = 26 Dec, preserving their original monthly billing cycle.
+ * Computes late-payment-safe +1 calendar month recharge expiry anchored to the invoice's `due_date`:
+ * e.g., Due 25 Nov, Paid 30 Nov -> Next Expiry = 25 Dec (preserving exact billing day).
+ * If the invoice was multi-month overdue such that due_date + 1 month is still in the past,
+ * falls back to +1 calendar month from payment/reference date so service activates immediately.
  */
 export function computeAnchoredDueDateRechargeExpiry(
   invoiceDueDateRaw?: string | null,
-  rechargeDays = 31,
-  fallbackRefDate: Date = new Date()
+  rechargeDays?: number | null,
+  fallbackRefDate: Date | string = new Date(),
+  currentExpiryRaw?: string | null,
+  anchorDay?: number | null
 ): { expiryYmd: string; expiryIso: string; anchoredDueYmd: string | null } {
-  const days = Math.max(1, Math.round(Number(rechargeDays) || 31));
+  const numericDays = rechargeDays !== undefined && rechargeDays !== null ? Math.round(Number(rechargeDays)) : null;
+  if (!numericDays || numericDays === 31 || numericDays === 30) {
+    return computeInvoiceAnchoredCalendarMonthExpiry({
+      invoiceDueDateRaw,
+      currentExpiryRaw,
+      referenceDate: fallbackRefDate,
+      anchorDay,
+      months: 1,
+    });
+  }
+  const days = Math.max(1, numericDays);
   const dueYmd = extractYmdString(invoiceDueDateRaw || undefined);
   if (dueYmd) {
     const [y, m, d] = dueYmd.split('-').map((n) => Number(n));
@@ -649,7 +692,12 @@ export function computeAnchoredDueDateRechargeExpiry(
       anchoredDueYmd: dueYmd,
     };
   }
-  const fallback = compute31DayRechargeExpiry(null, fallbackRefDate, days);
+  const fallback = compute31DayRechargeExpiry(
+    currentExpiryRaw,
+    fallbackRefDate instanceof Date ? fallbackRefDate : new Date(),
+    days,
+    anchorDay
+  );
   return {
     expiryYmd: fallback.expiryYmd,
     expiryIso: fallback.expiryIso,
@@ -681,14 +729,14 @@ export async function fetchConfiguredExpiryProfileName(
 }
 
 /**
- * Instant 31-Day Prepaid Recharge & MikroTik Restore Hook (DB + MikroTik Atomic Sync):
+ * Instant Monthly Prepaid Recharge & MikroTik Restore Hook (DB + MikroTik Atomic Sync):
  * Executed ONLY when an invoice is marked PAID or an Admin/Dealer executes a Manual Recharge:
- * 1. Computes `max(today, current_expiry) + 31 days`
+ * 1. Computes exact +1 calendar month from `current_expiry` (if active/future) or payment/activation date
  * 2. Switches MikroTik `/ppp/secret/{id}` from Expiry Pool back to exact Active Monthly Package Profile (`disabled='false'`)
  * 3. Kicks any stale / Expiry-Pool active PPPoE session so CPE reconnects immediately on active speed pool
  * 4. Updates Supabase (`account_status='ACTIVE'`, `billing_status='ACTIVE'`, `is_suspended=false`, `expiry_date`, `next_billing_date`)
  * 5. Inserts 'RESTORED_ON_PAYMENT' into `expiry_audit_logs`
- * 6. Dispatches Paid Receipt & 31-Day Recharge Confirmation via Baileys WhatsApp Gateway
+ * 6. Dispatches Paid Receipt & Monthly Recharge Confirmation via Baileys WhatsApp Gateway
  */
 export async function restoreSubscriberOnInvoicePaid(
   subscriberUsername: string,
@@ -698,7 +746,9 @@ export async function restoreSubscriberOnInvoicePaid(
     expiryProfileName?: string;
     selectedProfile?: string;
     rechargeDays?: number;
-    /** Anchors +31-day recharge strictly to the invoice's due_date (preserving billing cycle on late payments). */
+    rechargeMonths?: number;
+    paymentDate?: string | Date | null;
+    /** Anchors +1 calendar month recharge strictly to the invoice's due_date (preserving billing cycle on late payments). */
     invoiceDueDate?: string | null;
     /** Explicit calendar YYYY-MM-DD expiry chosen via the Manual Activate / Recharge custom date picker. */
     customExpiryDate?: string | null;
@@ -727,10 +777,18 @@ export async function restoreSubscriberOnInvoicePaid(
   const cleanUser = (subscriberUsername || '').trim().toLowerCase();
   const nowIso = new Date().toISOString();
   const triggeredBy = options?.triggeredBy || 'AGENT_PAYMENT_SYNC';
-  const rechargeDays = Math.max(1, Math.round(Number(options?.rechargeDays ?? 31)));
+  const rawDaysParam =
+    options?.rechargeDays !== undefined && options?.rechargeDays !== null
+      ? Math.round(Number(options.rechargeDays))
+      : null;
+  const isCustomNonMonthlyDays = Boolean(rawDaysParam && rawDaysParam !== 31 && rawDaysParam !== 30);
+  const rechargeMonths = Math.max(1, Math.round(Number(options?.rechargeMonths ?? 1)));
+  const rechargeRefDate = options?.paymentDate || new Date();
 
   if (!cleanUser) {
-    const fallback = compute31DayRechargeExpiry(null, new Date(), rechargeDays);
+    const fallback = isCustomNonMonthlyDays
+      ? compute31DayRechargeExpiry(null, new Date(), rawDaysParam)
+      : computeCalendarMonthRechargeExpiry(null, rechargeRefDate, undefined, rechargeMonths);
     return {
       success: false,
       restoredProfile: 'default',
@@ -744,7 +802,9 @@ export async function restoreSubscriberOnInvoicePaid(
   let previousProfile: string | null = null;
   let subscriberId: string | null = null;
   let anchorDay = new Date().getDate();
-  const initialRecharge = compute31DayRechargeExpiry(null, new Date(), rechargeDays);
+  const initialRecharge = isCustomNonMonthlyDays
+    ? compute31DayRechargeExpiry(null, new Date(), rawDaysParam)
+    : computeCalendarMonthRechargeExpiry(null, rechargeRefDate, undefined, rechargeMonths);
   let rechargedExpiryYmd = initialRecharge.expiryYmd;
   let anchoredFromDueDate: string | null = null;
   let validitySummary = `Valid till ${rechargedExpiryYmd}`;
@@ -794,18 +854,22 @@ export async function restoreSubscriberOnInvoicePaid(
     }
 
     subscriberId = userRecord?.id || null;
+    let fixedAnchorForCalendar: number | undefined = undefined;
     if (userRecord) {
       const cycleInfo = resolveSubscriberBillingCycle(
         userRecord as any,
         getCachedGlobalSystemSettings()
       );
       anchorDay = cycleInfo.cycleDay;
+      if (cycleInfo.mode === 'fixed_day') {
+        fixedAnchorForCalendar = cycleInfo.cycleDay;
+      }
     }
 
     // Determine exact new expiry date:
     // Priority 1: Explicit Custom Expiry Date from Manual Activate / Recharge date picker
-    // Priority 2: Invoice Due Date anchored recharge (`invoice.due_date + 31 days`) to preserve billing cycle even on late payments
-    // Priority 3: Standard manual +31-day recharge (`max(today, current_expiry) + rechargeDays`)
+    // Priority 2: Invoice Due Date anchored recharge (+1 exact calendar month preserving billing cycle)
+    // Priority 3: Standard +1 calendar month renewal (`current_expiry` if active/future else payment date)
     const explicitCustomYmd = extractYmdString(options?.customExpiryDate || undefined);
     const invoiceDueYmd = extractYmdString(options?.invoiceDueDate || undefined);
     const currentExpiryRaw =
@@ -818,17 +882,45 @@ export async function restoreSubscriberOnInvoicePaid(
       anchoredFromDueDate = null;
       validitySummary = `Custom Expiry -> Valid till ${rechargedExpiryYmd}`;
     } else if (invoiceDueYmd) {
-      const anchored = computeAnchoredDueDateRechargeExpiry(invoiceDueYmd, rechargeDays);
+      const anchored = isCustomNonMonthlyDays
+        ? computeAnchoredDueDateRechargeExpiry(
+            invoiceDueYmd,
+            rawDaysParam,
+            rechargeRefDate,
+            currentExpiryRaw,
+            fixedAnchorForCalendar
+          )
+        : computeInvoiceAnchoredCalendarMonthExpiry({
+            invoiceDueDateRaw: invoiceDueYmd,
+            currentExpiryRaw,
+            referenceDate: rechargeRefDate,
+            anchorDay: fixedAnchorForCalendar,
+            months: rechargeMonths,
+          });
       rechargedExpiryYmd = anchored.expiryYmd;
       finalExpiryIso = anchored.expiryIso;
       anchoredFromDueDate = anchored.anchoredDueYmd;
       validitySummary = `Recharged from Due Date ${anchoredFromDueDate} -> Valid till ${rechargedExpiryYmd}`;
     } else {
-      const computed = compute31DayRechargeExpiry(currentExpiryRaw, new Date(), rechargeDays);
+      const computed = isCustomNonMonthlyDays
+        ? compute31DayRechargeExpiry(
+            currentExpiryRaw,
+            rechargeRefDate instanceof Date ? rechargeRefDate : new Date(),
+            rawDaysParam,
+            fixedAnchorForCalendar
+          )
+        : computeCalendarMonthRenewalExpiry({
+            currentExpiryRaw,
+            referenceDate: rechargeRefDate,
+            anchorDay: fixedAnchorForCalendar,
+            months: rechargeMonths,
+          });
       rechargedExpiryYmd = computed.expiryYmd;
       finalExpiryIso = computed.expiryIso;
       anchoredFromDueDate = null;
-      validitySummary = `Recharged +${rechargeDays}d -> Valid till ${rechargedExpiryYmd}`;
+      validitySummary = isCustomNonMonthlyDays
+        ? `Recharged +${rawDaysParam}d -> Valid till ${rechargedExpiryYmd}`
+        : `Recharged +${rechargeMonths} Calendar Month${rechargeMonths === 1 ? '' : 's'} -> Valid till ${rechargedExpiryYmd}`;
     }
 
     // Resolve exact Active Monthly Package Profile:
@@ -877,7 +969,11 @@ export async function restoreSubscriberOnInvoicePaid(
         subscriberUsername: cleanUser,
         txType: 'RENEWAL_DEDUCTION',
         performedBy: options?.performedBy || triggeredBy,
-        notes: options?.notes || `31-day recharge / restore for @${cleanUser} (${restoredProfile})`,
+        notes:
+          options?.notes ||
+          `${
+            isCustomNonMonthlyDays ? `${rawDaysParam}-day` : `${rechargeMonths}-month`
+          } recharge / restore for @${cleanUser} (${restoredProfile})`,
       });
       if (!walletRes.ok) {
         return {
@@ -932,7 +1028,7 @@ export async function restoreSubscriberOnInvoicePaid(
         ? options?.expiryProfileName || 'EXPIRED-16-POOL'
         : null);
 
-    // 3. Update Supabase (+31 days prepaid expiry, ACTIVE status, clear grace/suspension, persist active profile)
+    // 3. Update Supabase (+1 calendar month prepaid expiry, ACTIVE status, clear grace/suspension, persist active profile)
     if (userRecord?.id) {
       await safeUpdatePortalUserFields(
         userRecord.id,
@@ -987,13 +1083,17 @@ export async function restoreSubscriberOnInvoicePaid(
           triggered_by: triggeredBy,
           notes:
             options?.notes ||
-            `Atomic ${rechargeDays}-day prepaid recharge: valid until ${rechargedExpiryYmd}, profile=${restoredProfile}, kicked=${kickedSessions}`,
+            `Atomic ${
+              isCustomNonMonthlyDays
+                ? `${rawDaysParam}-day`
+                : `+${rechargeMonths} calendar month`
+            } prepaid recharge: valid until ${rechargedExpiryYmd}, profile=${restoredProfile}, kicked=${kickedSessions}`,
           created_at: nowIso,
         },
       ]);
     } catch {}
 
-    // 6. Zero-click background WhatsApp Paid Receipt & 31-Day Recharge Confirmation
+    // 6. Zero-click background WhatsApp Paid Receipt & Monthly Recharge Confirmation
     if (!options?.skipAutoWhatsapp && typeof window !== 'undefined') {
       const subData = userRes?.data as any;
       void triggerAutoWhatsAppNotification({
@@ -1367,10 +1467,16 @@ export async function syncSubscriberPackageAndRestoreIfPaid(params: {
         };
       }
 
-      // Compute exact +31 day recharge validity: max(today, current_expiry) + 31 days
-      const recharged = compute31DayRechargeExpiry(
-        (userRow as any)?.expiry_date || (userRow as any)?.next_billing_date || null
+      // Compute exact +1 calendar month recharge validity (preserving billing day if fixed_day)
+      const cycleInfo = resolveSubscriberBillingCycle(
+        userRow as any,
+        getCachedGlobalSystemSettings()
       );
+      const recharged = computeCalendarMonthRenewalExpiry({
+        currentExpiryRaw:
+          (userRow as any)?.expiry_date || (userRow as any)?.next_billing_date || null,
+        anchorDay: cycleInfo.mode === 'fixed_day' ? cycleInfo.cycleDay : undefined,
+      });
       newExpiryIso = recharged.expiryYmd;
 
       if (userRow?.id) {
@@ -1425,7 +1531,7 @@ export async function syncSubscriberPackageAndRestoreIfPaid(params: {
             previous_profile: mkRes.previousProfile || null,
             applied_profile: cleanProfile,
             triggered_by: params.triggeredBy || 'ADMIN',
-            notes: `Invoice ${params.invoiceNo ? `#${params.invoiceNo} ` : ''}saved as PAID -> +31d expiry (${recharged.expiryYmd}), MikroTik set to "${cleanProfile}" (kicked ${kickedSessions} session(s)).`,
+            notes: `Invoice ${params.invoiceNo ? `#${params.invoiceNo} ` : ''}saved as PAID -> +1M expiry (${recharged.expiryYmd}), MikroTik set to "${cleanProfile}" (kicked ${kickedSessions} session(s)).`,
             created_at: nowIso,
           },
         ]);
@@ -1828,7 +1934,7 @@ export async function bulkReceivePayments(params: {
         : invoice.cycle_day || new Date().getDate();
 
       // Preserve the paid invoice's original due_date for historical audit accuracy;
-      // the subscriber's +31 day validity is updated on portal_users by restoreSubscriberOnInvoicePaid.
+      // the subscriber's +1 calendar month validity is updated on portal_users by restoreSubscriberOnInvoicePaid.
       let { error: invErr } = await supabase
         .from('invoices')
         .update({
@@ -1952,7 +2058,7 @@ export async function bulkReceivePayments(params: {
     }
   }
 
-  // Automatically recharge +31 days, restore active MikroTik profile, kick stale session & dispatch Baileys receipt
+  // Automatically recharge +1 calendar month, restore active MikroTik profile, kick stale session & dispatch Baileys receipt
   let restoredSubscribersCount = 0;
   let kickedSessions = 0;
   for (const uname of affectedUsers) {
@@ -1962,7 +2068,7 @@ export async function bulkReceivePayments(params: {
 
     const restoreRes = await restoreSubscriberOnInvoicePaid(uname, {
       triggeredBy: agentId ? 'AGENT_PAYMENT_SYNC' : 'ADMIN',
-      notes: `Auto-recharged +31 days on Bulk Receive (${paymentMethod})`,
+      notes: `Auto-recharged +1 calendar month on Bulk Receive (${paymentMethod})`,
       expiryProfileName,
       activeRouter,
       preloadedSecrets,
@@ -1971,6 +2077,7 @@ export async function bulkReceivePayments(params: {
       amountPaid: payMeta?.amount,
       invoiceNo: payMeta?.invoiceNo,
       invoiceDueDate: payMeta?.dueDate || null,
+      paymentDate: cleanPaymentYmd,
       paymentMethod,
     });
     if (restoreRes.success) {
@@ -1995,14 +2102,14 @@ export function addCalendarMonthDateString(
   baseDate: Date | string = new Date(),
   anchorDay?: number
 ): string {
-  return addCalendarMonthsYmd(baseDate, 1, anchorDay);
+  return addOneCalendarMonth(baseDate, anchorDay);
 }
 
 /**
- * Legacy helper name preserved for compatibility; now computes +1 true calendar month.
+ * Legacy helper name preserved for compatibility; computes +1 true calendar month.
  */
 export function add31DaysDateString(baseDate: Date = new Date(), anchorDay?: number): string {
-  return addCalendarMonthsYmd(baseDate, 1, anchorDay);
+  return addOneCalendarMonth(baseDate, anchorDay);
 }
 
 /**

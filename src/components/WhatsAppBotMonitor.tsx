@@ -311,7 +311,7 @@ export const WhatsAppBotMonitor: React.FC = () => {
                 </span>
               </div>
               <p className="text-xs text-slate-400 mt-0.5">
-                Supports Meta WhatsApp Cloud API, UltraMsg &amp; Twilio payloads • Auto-checks 31-day expiry, Roman Urdu/English replies &amp; deduplicated ticket dispatch.
+                Supports Meta WhatsApp Cloud API, UltraMsg &amp; Twilio payloads • Auto-checks monthly expiry, Roman Urdu/English replies &amp; deduplicated ticket dispatch.
               </p>
             </div>
           </div>

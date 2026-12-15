@@ -78,7 +78,7 @@ export const MikrotikAutoImportModal: React.FC<MikrotikAutoImportModalProps> = (
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<'ALL' | 'ACTIVE' | 'EXPIRED'>('ALL');
   const [billingCycleDay, setBillingCycleDay] = useState<number>(() => new Date().getDate());
-  const [validityDays, setValidityDays] = useState<number>(31);
+  const [validityDays, setValidityDays] = useState<number>(0);
   const [defaultArea, setDefaultArea] = useState<string>('Baza Mohallah');
 
   // Batch Import Execution State
@@ -634,20 +634,17 @@ export const MikrotikAutoImportModal: React.FC<MikrotikAutoImportModalProps> = (
 
                       <label className="flex items-center gap-1.5 text-slate-300 font-mono">
                         <span>Active Validity:</span>
-                        <input
-                          type="number"
-                          min={1}
-                          max={365}
+                        <select
                           value={validityDays}
                           disabled={isImporting}
-                          onChange={(e) =>
-                            setValidityDays(
-                              Math.max(1, Math.min(365, Number(e.target.value) || 31))
-                            )
-                          }
-                          className="w-16 px-2 py-1 rounded-lg bg-slate-900 border border-slate-700 text-emerald-300 text-center font-bold focus:outline-none focus:border-cyan-500"
-                        />
-                        <span className="text-slate-500">days</span>
+                          onChange={(e) => setValidityDays(Number(e.target.value) || 0)}
+                          className="px-2 py-1 rounded-lg bg-slate-900 border border-slate-700 text-emerald-300 font-bold focus:outline-none focus:border-cyan-500"
+                        >
+                          <option value={0}>+1 Calendar Month (Exact)</option>
+                          <option value={15}>+15 Days</option>
+                          <option value={60}>+60 Days</option>
+                          <option value={90}>+90 Days</option>
+                        </select>
                       </label>
 
                       <label className="flex items-center gap-1.5 text-slate-300 font-mono">
