@@ -49,7 +49,7 @@ export const DEFAULT_GLOBAL_SYSTEM_SETTINGS: GlobalSystemSettings = {
   whatsAppGatewayEnabled: true,
   teamWhatsAppGroupJid: '',
   teamWhatsAppGroupName: '',
-  billingCycleMode: 'fixed_day',
+  billingCycleMode: 'rolling_31',
   billingCycleDay: 1,
   autoInvoiceDaysBeforeExpiry: 5,
   gracePeriodDays: 3,
@@ -190,9 +190,9 @@ export function sanitizeSystemSettings(
     .trim()
     .toLowerCase();
   const billingCycleMode: 'fixed_day' | 'rolling_31' =
-    rawCycleMode === 'rolling_31' || rawCycleMode === 'rolling' || rawCycleMode === 'calendar_month'
-      ? 'rolling_31'
-      : 'fixed_day';
+    rawCycleMode === 'fixed_day' || rawCycleMode === 'fixed'
+      ? 'fixed_day'
+      : 'rolling_31';
 
   return {
     companyDisplayName: companyName,

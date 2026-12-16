@@ -91,6 +91,7 @@ import {
   syncLinkedPaymentTransactionsDate,
 } from './src/server/invoicesPaymentApi.ts';
 import { registerComplaintsApi } from './src/server/complaintsApi.ts';
+import { registerSubscriberPlanApi } from './src/server/subscriberPlanApi.ts';
 import {
   getTodayPktDateKey,
   isValidYmdDate,
@@ -1575,6 +1576,7 @@ app.get('/api/settings', async (req: Request, res: Response) => {
       currencySymbol: settings.currency_symbol || 'Rs.',
       ispName: settings.isp_name || 'Youth Net Service',
       companyDisplayName: settings.isp_name || 'Youth Net Service',
+      billingCycleMode: settings.billing_cycle_mode || 'rolling_31',
       billingCycleDay: Number(settings.billing_cycle_day || 1),
       gracePeriodDays: Number(settings.grace_period_days || 3),
       autoWalledGarden: settings.auto_walled_garden !== 'false',
@@ -4663,11 +4665,21 @@ const handleUpdateInvoice = async (req: Request, res: Response) => {
       }
     }
 
+    const rawNextDue = req.body?.next_due_date ? String(req.body.next_due_date).trim().slice(0, 10) : '';
+    if (rawNextDue && isValidYmdDate(rawNextDue)) {
+      updatePayload.next_due_date = rawNextDue;
+      updatePayload.due_date = rawNextDue;
+    }
+
     if (rawStatus === 'PAID') {
       updatePayload.paid_amount =
         req.body?.paid_amount !== undefined && Number.isFinite(Number(req.body.paid_amount))
           ? Math.max(amount, Number(req.body.paid_amount))
           : amount;
+      if (rawNextDue && isValidYmdDate(rawNextDue)) {
+        updatePayload.next_due_date = rawNextDue;
+        updatePayload.due_date = rawNextDue;
+      }
       if (explicitPaymentDateYmd && explicitPaymentDateIso) {
         updatePayload.payment_date = explicitPaymentDateYmd;
         updatePayload.paid_at = explicitPaymentDateIso;
@@ -4810,6 +4822,16 @@ app.delete('/api/invoices/:id', handleDeleteInvoice);
 app.post('/api/invoices/:id/delete', handleDeleteInvoice);
 
 registerComplaintsApi(app, serverSupabase);
+registerSubscriberPlanApi(app, {
+  serverSupabase,
+  resolveServerResellerScope,
+  isSubscriberAllowedInScope,
+  getAllRouters,
+  getRouterCredentials,
+  updatePppoeSecretInMikrotik,
+  kickPppoeSessionByUsername,
+  routerOSPool,
+});
 
 // ============================================================================
 // API ROUTE JSON GUARANTEE & ERROR MIDDLEWARE

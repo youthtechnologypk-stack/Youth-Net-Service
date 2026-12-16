@@ -27,6 +27,7 @@ import { safeMikrotikFetch } from '../services/mikrotikRestClient';
 import {
   addCalendarMonthDateString,
   fetchLiveMikrotikProfilesAndSecrets,
+  restoreSubscriberOnInvoicePaid,
   safeInsertInvoiceInSupabase,
   syncSubscriberPackageAndRestoreIfPaid,
 } from '../lib/billingAndNetwork';
@@ -62,7 +63,18 @@ import {
   computeSubscriberPreviousArrears,
   type ArrearsInvoiceLike,
 } from '../lib/billingArrears';
-import { addOneCalendarMonth } from '../lib/calendarMonth';
+import {
+  addOneCalendarMonth,
+  computeExactCalendarMonthRechargeExpiry,
+  previewNextCalendarMonthExpiry,
+} from '../lib/calendarMonth';
+import {
+  buildScheduledAndCreditPermissionsPatch,
+  computeCreditAppliedBilling,
+  readSubscriberCreditBalance,
+  readSubscriberScheduledPlan,
+  readSubscriberScheduledPlanRate,
+} from '../lib/planChange';
 
 export interface PPPoESecretOption {
   name: string;
@@ -108,12 +120,15 @@ function addDaysYmd(base: Date | string, days: number): string {
   return d.toISOString().slice(0, 10);
 }
 
-function computeRechargedCalendarMonthExpiry(currentExpiryRaw?: string | null): string {
-  const todayYmd = getTodayPktDateKey();
-  const currentYmd = currentExpiryRaw ? String(currentExpiryRaw).trim().slice(0, 10) : '';
-  const baseYmd =
-    /^\d{4}-\d{2}-\d{2}$/.test(currentYmd) && currentYmd > todayYmd ? currentYmd : todayYmd;
-  return addOneCalendarMonth(baseYmd);
+function computeRechargedCalendarMonthExpiry(
+  currentExpiryRaw?: string | null,
+  paymentDateRaw?: string | null
+): string {
+  return computeExactCalendarMonthRechargeExpiry({
+    currentExpiryRaw,
+    referenceDate: paymentDateRaw || getTodayPktDateKey(),
+    months: 1,
+  }).expiryYmd;
 }
 
 export const CreateInvoiceModal: React.FC<CreateInvoiceModalProps> = ({
@@ -146,10 +161,22 @@ export const CreateInvoiceModal: React.FC<CreateInvoiceModalProps> = ({
   const [paymentReceivedDate, setPaymentReceivedDate] = useState<string>(() => getTodayPktDateKey());
   const [paymentMethod, setPaymentMethod] = useState<string>('Cash');
   const [selectedAgentId, setSelectedAgentId] = useState<string>('');
+  const [scheduledPlanHint, setScheduledPlanHint] = useState<string | null>(null);
+  const [availableCreditBalance, setAvailableCreditBalance] = useState<number>(0);
+  const [applyCreditBalance, setApplyCreditBalance] = useState<boolean>(true);
 
   const billingSummary = useMemo(
     () => computeNetBillingAmounts(Number(baseRate) || 0, Math.max(0, Number(discountAmount) || 0)),
     [baseRate, discountAmount]
+  );
+
+  const creditBilling = useMemo(
+    () =>
+      computeCreditAppliedBilling({
+        netBillAmount: billingSummary.netAmount,
+        creditBalance: applyCreditBalance ? availableCreditBalance : 0,
+      }),
+    [billingSummary.netAmount, applyCreditBalance, availableCreditBalance]
   );
 
   // Dropdown & Search states for MikroTik PPPoE secrets & live profiles
@@ -415,40 +442,70 @@ export const CreateInvoiceModal: React.FC<CreateInvoiceModalProps> = ({
         .eq('username', clean)
         .maybeSingle();
 
+      let schedPlan: string | null = null;
+      let schedRate: number | null = null;
       if (data) {
         const subAnchor = computeBillingAnchorDay(data as any);
         setAnchorDay(subAnchor);
         setDiscountAmount(resolveSubscriberDiscountAmount(data as any));
+        schedPlan = readSubscriberScheduledPlan(data as any);
+        schedRate = readSubscriberScheduledPlanRate(data as any);
+        const credBal = readSubscriberCreditBalance(data as any);
+        setScheduledPlanHint(schedPlan);
+        setAvailableCreditBalance(credBal);
+        setApplyCreditBalance(credBal > 0);
       } else {
         setDiscountAmount(0);
+        setScheduledPlanHint(null);
+        setAvailableCreditBalance(0);
+        setApplyCreditBalance(false);
       }
 
       const resolved = resolvePreselectedInvoiceProfile({
         username: clean,
-        invoicePackage: fallbackProfile,
+        invoicePackage: schedPlan || fallbackProfile,
         secrets: liveMikrotikSecrets,
         subscriber: (data as any) || null,
         mikrotikProfiles: liveMikrotikProfiles,
       });
 
-      if (resolved.selectedProfile) {
-        setSelectedPackageProfile(resolved.selectedProfile);
+      const preferredProfile = schedPlan || resolved.selectedProfile;
+      if (preferredProfile) {
+        setSelectedPackageProfile(preferredProfile);
+      }
+
+      if (schedPlan) {
+        if (schedRate && schedRate > 0) {
+          setBaseRate(schedRate);
+          return;
+        }
+        const tariff = resolvePkrTariffForProfile(schedPlan, {
+          profilePriceMap,
+          packages,
+          portalClients,
+        });
+        if (tariff.pricePkr > 0) {
+          setBaseRate(tariff.pricePkr);
+          return;
+        }
       }
 
       const explicitRate =
-        Number((data as any)?.commercial_rate) > 0
-          ? Number((data as any).commercial_rate)
-          : Number((data as any)?.monthly_fee) > 0
-            ? Number((data as any).monthly_fee)
-            : 0;
+        Number((data as any)?.package_rate) > 0
+          ? Number((data as any).package_rate)
+          : Number((data as any)?.commercial_rate) > 0
+            ? Number((data as any).commercial_rate)
+            : Number((data as any)?.monthly_fee) > 0
+              ? Number((data as any).monthly_fee)
+              : 0;
 
       if (explicitRate > 0) {
         setBaseRate(explicitRate);
         return;
       }
 
-      if (resolved.selectedProfile) {
-        const tariff = resolvePkrTariffForProfile(resolved.selectedProfile, {
+      if (preferredProfile) {
+        const tariff = resolvePkrTariffForProfile(preferredProfile, {
           profilePriceMap,
           packages,
           portalClients,
@@ -461,6 +518,9 @@ export const CreateInvoiceModal: React.FC<CreateInvoiceModalProps> = ({
       setBaseRate(rate);
     } catch {
       setDiscountAmount(0);
+      setScheduledPlanHint(null);
+      setAvailableCreditBalance(0);
+      setApplyCreditBalance(false);
       setBaseRate(resolvePackageRate(fallbackProfile));
     }
   };
@@ -580,13 +640,19 @@ export const CreateInvoiceModal: React.FC<CreateInvoiceModalProps> = ({
     const {
       baseAmount: numBaseAmount,
       discountAmount: numDiscountAmount,
-      netAmount: numNetAmount,
+      netAmount: netBeforeCredit,
     } = computeNetBillingAmounts(rawBaseRate, rawDiscount);
 
-    if (numNetAmount <= 0) {
+    if (netBeforeCredit <= 0) {
       setErrorMessage('Net payable amount must be greater than 0 after discount.');
       return;
     }
+
+    const appliedCreditInfo = computeCreditAppliedBilling({
+      netBillAmount: netBeforeCredit,
+      creditBalance: applyCreditBalance ? availableCreditBalance : 0,
+    });
+    const numNetAmount = appliedCreditInfo.finalPayable;
 
     if (!dueDate) {
       setErrorMessage('Please select an invoice due date.');
@@ -621,11 +687,29 @@ export const CreateInvoiceModal: React.FC<CreateInvoiceModalProps> = ({
             created_by_id: loggedInUser?.id || null,
           };
 
-      const isInitiallyPaid = initialStatus === 'PAID';
+      const isInitiallyPaid = initialStatus === 'PAID' || numNetAmount === 0;
       const cleanPayYmd = isValidYmdDate(paymentReceivedDate)
         ? paymentReceivedDate.trim()
         : getTodayPktDateKey();
       const paidIso = pktYmdToIsoTimestamp(cleanPayYmd);
+
+      const noteSegments: string[] = [];
+      if (scheduledPlanHint) {
+        noteSegments.push(`Scheduled plan applied: ${scheduledPlanHint}.`);
+      }
+      if (appliedCreditInfo.creditApplied > 0) {
+        noteSegments.push(`Credit Balance Applied: -Rs. ${appliedCreditInfo.creditApplied.toLocaleString()}.`);
+      }
+      if (priorArrearsInfo.previousArrears > 0 && !isInitiallyPaid) {
+        noteSegments.push(
+          `Previous unpaid balance: Rs. ${priorArrearsInfo.previousArrears.toLocaleString()}. Total combined payable: Rs. ${(numNetAmount + priorArrearsInfo.previousArrears).toLocaleString()}.`
+        );
+      }
+
+      let paidComputedExpiry = computeRechargedCalendarMonthExpiry(
+        matchedClient?.expiry_date || (matchedClient as any)?.next_billing_date || null,
+        cleanPayYmd
+      );
 
       // 3. Exact database schema payload - net payable + base/discount breakdown
       const invoicePayload: Record<string, any> = {
@@ -635,23 +719,20 @@ export const CreateInvoiceModal: React.FC<CreateInvoiceModalProps> = ({
         assigned_agent_name: selectedAgent ? selectedAgent.full_name : null,
         amount: numNetAmount,
         base_amount: numBaseAmount,
-        discount_amount: numDiscountAmount,
+        discount_amount: numDiscountAmount + appliedCreditInfo.creditApplied,
         net_amount: numNetAmount,
         auto_generated: false,
         paid_amount: isInitiallyPaid ? numNetAmount : 0,
         status: isInitiallyPaid ? 'PAID' : 'DUE',
-        due_date: dueDate, // YYYY-MM-DD
-        cycle_day: anchorDay,
+        due_date: isInitiallyPaid ? paidComputedExpiry : dueDate, // YYYY-MM-DD
+        ...(isInitiallyPaid ? { next_due_date: paidComputedExpiry } : {}),
+        cycle_day: isInitiallyPaid ? Number(paidComputedExpiry.slice(8, 10)) || anchorDay : anchorDay,
         ...(isInitiallyPaid ? { payment_date: cleanPayYmd, paid_at: paidIso } : {}),
         ...(ownershipStamp.dealer_id ? { dealer_id: ownershipStamp.dealer_id } : {}),
         ...(ownershipStamp.sub_dealer_id ? { sub_dealer_id: ownershipStamp.sub_dealer_id } : {}),
         ...(ownershipStamp.created_by_id ? { created_by_id: ownershipStamp.created_by_id } : {}),
         ...(cleanProfile ? { package_profile: cleanProfile, package_name: cleanProfile } : {}),
-        ...(priorArrearsInfo.previousArrears > 0 && !isInitiallyPaid
-          ? {
-              notes: `Previous unpaid balance: Rs. ${priorArrearsInfo.previousArrears.toLocaleString()}. Total combined payable: Rs. ${(numNetAmount + priorArrearsInfo.previousArrears).toLocaleString()}.`,
-            }
-          : {}),
+        ...(noteSegments.length > 0 ? { notes: noteSegments.join(' ') } : {}),
       };
 
       // 4. Supabase Insert (safely strips optional columns if migration isn't applied yet)
@@ -679,29 +760,81 @@ export const CreateInvoiceModal: React.FC<CreateInvoiceModalProps> = ({
         } catch {}
       }
 
-      // 5. Sync package profile (and restore MikroTik secret immediately if generated as PAID)
+      // 5. Sync package profile (and restore MikroTik secret + expiry_date immediately if generated as PAID)
       if (cleanProfile) {
-        syncSubscriberPackageAndRestoreIfPaid({
-          username: subUsername,
-          selectedProfile: cleanProfile,
-          isPaid: isInitiallyPaid,
-          invoiceNo: generatedInvoiceNo,
-          triggeredBy: 'ADMIN',
-          activeRouter,
-          preloadedSecrets: liveMikrotikSecrets,
-        }).catch(() => {});
+        try {
+          const syncRes = await syncSubscriberPackageAndRestoreIfPaid({
+            username: subUsername,
+            selectedProfile: cleanProfile,
+            isPaid: isInitiallyPaid,
+            invoiceNo: generatedInvoiceNo,
+            paymentDate: cleanPayYmd,
+            triggeredBy: 'ADMIN',
+            activeRouter,
+            preloadedSecrets: liveMikrotikSecrets,
+          });
+          if (syncRes.newExpiryIso) {
+            paidComputedExpiry = syncRes.newExpiryIso;
+          }
+        } catch {}
+      } else if (isInitiallyPaid) {
+        try {
+          const restoreRes = await restoreSubscriberOnInvoicePaid(subUsername, {
+            triggeredBy: 'ADMIN',
+            performedBy: loggedInUser?.fullName || loggedInUser?.username || 'Billing Desk',
+            invoiceNo: generatedInvoiceNo,
+            invoiceDueDate: dueDate || null,
+            paymentDate: cleanPayYmd,
+            paymentMethod,
+            amountPaid: numNetAmount,
+            activeRouter,
+            skipAutoWhatsapp: true,
+          });
+          if (restoreRes.newExpiryIso) {
+            paidComputedExpiry = restoreRes.newExpiryIso;
+          }
+        } catch {}
       }
 
-      // Sync subscriber base monthly_fee, discount_amount, assigned_package_profile & net_balance in Supabase
+      // Sync subscriber base monthly_fee, discount_amount, assigned_package_profile, credit_balance, net_balance & PAID validity in Supabase
       try {
+        const updatedPermissions =
+          appliedCreditInfo.creditApplied > 0 || (isInitiallyPaid && scheduledPlanHint)
+            ? buildScheduledAndCreditPermissionsPatch((matchedClient as any)?.permissions, {
+                ...(appliedCreditInfo.creditApplied > 0
+                  ? { creditBalance: appliedCreditInfo.remainingCredit }
+                  : {}),
+                ...(isInitiallyPaid && scheduledPlanHint
+                  ? { scheduledPlan: null, scheduledPlanRate: null }
+                  : {}),
+              })
+            : undefined;
+
+        const paidAnchorDay = Number(paidComputedExpiry.slice(8, 10)) || anchorDay;
         const subPatch: Record<string, any> = {
           monthly_fee: numBaseAmount,
+          package_rate: numBaseAmount,
           discount_amount: numDiscountAmount,
           net_balance: numNetAmount,
           ...(cleanProfile ? { assigned_package_profile: cleanProfile } : {}),
+          ...(appliedCreditInfo.creditApplied > 0
+            ? { credit_balance: appliedCreditInfo.remainingCredit }
+            : {}),
+          ...(isInitiallyPaid
+            ? {
+                expiry_date: `${paidComputedExpiry}T14:00:00+05:00`,
+                next_billing_date: paidComputedExpiry,
+                billing_anchor_day: paidAnchorDay,
+                account_status: 'ACTIVE',
+                billing_status: 'ACTIVE',
+                is_suspended: false,
+              }
+            : {}),
+          ...(isInitiallyPaid && scheduledPlanHint ? { scheduled_plan: null } : {}),
+          ...(updatedPermissions ? { permissions: updatedPermissions } : {}),
         };
         const workingPatch = { ...subPatch };
-        for (let attempt = 0; attempt < 6; attempt++) {
+        for (let attempt = 0; attempt < 10; attempt++) {
           const { error: patchErr } = await supabase
             .from('portal_users')
             .update(workingPatch)
@@ -735,7 +868,7 @@ export const CreateInvoiceModal: React.FC<CreateInvoiceModalProps> = ({
           discountAmount: numDiscountAmount,
           taxAmount: 0,
           status: isInitiallyPaid ? 'paid' : 'unpaid',
-          dueDate: dueDate,
+          dueDate: isInitiallyPaid ? paidComputedExpiry : dueDate,
           ...(isInitiallyPaid ? { paidAt: paidIso } : {}),
           issuedAt: new Date().toISOString(),
         });
@@ -758,10 +891,11 @@ export const CreateInvoiceModal: React.FC<CreateInvoiceModalProps> = ({
           baseAmount: numBaseAmount,
           discountAmount: numDiscountAmount,
           previousUnpaidBalance: isInitiallyPaid ? 0 : priorArrearsInfo.previousArrears,
-          dueDate,
-          expiryDate:
-            (matchedClient?.expiry_date ? String(matchedClient.expiry_date).slice(0, 10) : '') ||
-            dueDate,
+          dueDate: isInitiallyPaid ? paidComputedExpiry : dueDate,
+          expiryDate: isInitiallyPaid
+            ? paidComputedExpiry
+            : (matchedClient?.expiry_date ? String(matchedClient.expiry_date).slice(0, 10) : '') ||
+              dueDate,
           packageName: cleanProfile || matchedClient?.package_speed || 'Fiber Broadband',
         },
       });
@@ -985,6 +1119,11 @@ export const CreateInvoiceModal: React.FC<CreateInvoiceModalProps> = ({
             <span className="text-[10px] text-slate-500 font-mono mt-0.5 block">
               Loaded directly from MikroTik <code className="text-cyan-400">/ppp/profile</code> &amp; auto-preselected from subscriber secret.
             </span>
+            {scheduledPlanHint && (
+              <div className="mt-1.5 px-2.5 py-1.5 rounded-lg bg-amber-950/60 border border-amber-700/70 text-[11px] font-mono text-amber-200">
+                Scheduled next-cycle plan <strong>{scheduledPlanHint}</strong> auto-selected for this bill.
+              </div>
+            )}
           </div>
 
           {/* STEP 2: PACKAGE RATE, USER DISCOUNT & DUE DATE */}
@@ -1049,6 +1188,25 @@ export const CreateInvoiceModal: React.FC<CreateInvoiceModalProps> = ({
               </span>
             </div>
           </div>
+
+          {availableCreditBalance > 0 && (
+            <label className="flex items-center justify-between gap-2 p-3 rounded-xl bg-emerald-950/35 border border-emerald-700/60 cursor-pointer">
+              <div className="flex items-center gap-2">
+                <input
+                  type="checkbox"
+                  checked={applyCreditBalance}
+                  onChange={(e) => setApplyCreditBalance(e.target.checked)}
+                  className="rounded border-emerald-600 bg-slate-950 text-emerald-500 cursor-pointer"
+                />
+                <span className="text-xs font-semibold text-emerald-200">
+                  Apply Carry-Forward Credit Balance (Available: {formatCurrency(availableCreditBalance, 0)})
+                </span>
+              </div>
+              <span className="font-mono font-bold text-xs text-emerald-400">
+                -{formatCurrency(creditBilling.creditApplied, 0)}
+              </span>
+            </label>
+          )}
 
           {/* STEP 3: ASSIGNED FIELD RECOVERY AGENT */}
           <div>
@@ -1129,6 +1287,33 @@ export const CreateInvoiceModal: React.FC<CreateInvoiceModalProps> = ({
                     </button>
                   ))}
                 </div>
+                {(() => {
+                  const activeSub = (selectedSubscriberUsername || searchQuery || lockedSubscriber || '')
+                    .trim()
+                    .toLowerCase();
+                  const subObj = portalClients.find(
+                    (c) => String(c.username || '').trim().toLowerCase() === activeSub
+                  );
+                  const previewExp = previewNextCalendarMonthExpiry({
+                    currentExpiryRaw:
+                      subObj?.expiry_date || (subObj as any)?.next_billing_date || null,
+                    referenceDate: paymentReceivedDate,
+                    months: 1,
+                  });
+                  return (
+                    <div className="mt-2.5 rounded-xl border border-cyan-500/40 bg-cyan-950/35 px-3 py-2 flex items-center justify-between gap-2 flex-wrap">
+                      <span className="inline-flex items-center gap-1.5 text-xs font-bold font-mono text-cyan-200">
+                        <Calendar className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+                        <span>New Expiry Date: {previewExp.expiryYmd} (+1 Calendar Month)</span>
+                      </span>
+                      <span className="text-[10px] font-mono text-slate-300">
+                        {previewExp.anchorSource === 'current_expiry'
+                          ? `From active expiry ${previewExp.baseYmd}`
+                          : `From payment date ${previewExp.baseYmd}`}
+                      </span>
+                    </div>
+                  );
+                })()}
               </div>
             )}
           </div>
@@ -1137,16 +1322,21 @@ export const CreateInvoiceModal: React.FC<CreateInvoiceModalProps> = ({
           <div className="p-3.5 rounded-xl bg-slate-950 border border-slate-800 flex items-center justify-between gap-3">
             <div>
               <span className="text-[11px] text-slate-400 font-mono uppercase block">
-                Net Payable Bill (Rate − Discount)
+                Net Payable Bill {creditBilling.creditApplied > 0 ? '(After Credit)' : '(Rate − Discount)'}
               </span>
               <span className="text-xl font-bold font-mono text-cyan-300">
-                {formatCurrency(billingSummary.netAmount)}
+                {formatCurrency(creditBilling.finalPayable)}
               </span>
-              {billingSummary.discountAmount > 0 && (
+              {(billingSummary.discountAmount > 0 || creditBilling.creditApplied > 0) && (
                 <span className="text-[11px] text-emerald-400 font-mono block mt-0.5">
-                  Package: Rs. {billingSummary.baseAmount.toLocaleString()} | Discount: -Rs.{' '}
-                  {billingSummary.discountAmount.toLocaleString()} | Net: Rs.{' '}
-                  {billingSummary.netAmount.toLocaleString()}
+                  Package: Rs. {billingSummary.baseAmount.toLocaleString()}
+                  {billingSummary.discountAmount > 0
+                    ? ` | Disc: -Rs. ${billingSummary.discountAmount.toLocaleString()}`
+                    : ''}
+                  {creditBilling.creditApplied > 0
+                    ? ` | Credit: -Rs. ${creditBilling.creditApplied.toLocaleString()}`
+                    : ''}{' '}
+                  | Final: Rs. {creditBilling.finalPayable.toLocaleString()}
                 </span>
               )}
               {priorArrearsInfo.previousArrears > 0 && initialStatus !== 'PAID' && (
@@ -1155,7 +1345,7 @@ export const CreateInvoiceModal: React.FC<CreateInvoiceModalProps> = ({
                   {priorArrearsInfo.previousArrears.toLocaleString()} |{' '}
                   <strong className="text-rose-300">
                     Total Payable: Rs.{' '}
-                    {(billingSummary.netAmount + priorArrearsInfo.previousArrears).toLocaleString()}
+                    {(creditBilling.finalPayable + priorArrearsInfo.previousArrears).toLocaleString()}
                   </strong>
                 </span>
               )}

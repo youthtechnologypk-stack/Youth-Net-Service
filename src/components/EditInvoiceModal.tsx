@@ -19,6 +19,7 @@ import {
   isValidYmdDate,
   pktYmdToIsoTimestamp,
 } from '../lib/dateFilter';
+import { computeExactCalendarMonthRechargeExpiry } from '../lib/calendarMonth';
 import { updatePaymentReceivedDateViaApi } from '../lib/invoicePaymentClient';
 
 interface EditInvoiceModalProps {
@@ -200,6 +201,36 @@ export const EditInvoiceModal: React.FC<EditInvoiceModalProps> = ({
         : getTodayPktDateKey();
       const paidTimestamp =
         status === 'paid' ? pktYmdToIsoTimestamp(cleanPaymentYmd) : invoice.paidAt;
+      const targetUser = (resolvedUsername || customerName || '').trim();
+      const becomingPaid = status === 'paid' && invoice.status !== 'paid';
+
+      let effectiveDueDate = dueDate;
+      if (becomingPaid && targetUser) {
+        const custMatch = customers.find(
+          (c) => (c.pppoeUsername || '').trim().toLowerCase() === targetUser.toLowerCase()
+        );
+        effectiveDueDate = computeExactCalendarMonthRechargeExpiry({
+          currentExpiryRaw: custMatch?.expiryDate || null,
+          referenceDate: cleanPaymentYmd,
+          months: 1,
+        }).expiryYmd;
+      }
+
+      if (cleanProfile && targetUser) {
+        const syncRes = await syncSubscriberPackageAndRestoreIfPaid({
+          username: targetUser,
+          selectedProfile: cleanProfile,
+          isPaid: status === 'paid',
+          invoiceNo: invoiceNumber || invoice.invoiceNumber,
+          paymentDate: cleanPaymentYmd,
+          triggeredBy: 'ADMIN',
+          activeRouter,
+          preloadedSecrets: liveMikrotikSecrets,
+        });
+        if (becomingPaid && syncRes.newExpiryIso) {
+          effectiveDueDate = syncRes.newExpiryIso;
+        }
+      }
 
       updateInvoice(invoice.id, {
         invoiceNumber,
@@ -213,7 +244,7 @@ export const EditInvoiceModal: React.FC<EditInvoiceModalProps> = ({
         discountAmount,
         totalAmount,
         status,
-        dueDate,
+        dueDate: effectiveDueDate,
         receiptNumber: receiptNumber || undefined,
         paidAt: paidTimestamp,
       });
@@ -222,7 +253,8 @@ export const EditInvoiceModal: React.FC<EditInvoiceModalProps> = ({
         { id: invoice.id, invoiceNo: invoiceNumber || invoice.invoiceNumber },
         {
           amount: totalAmount,
-          due_date: dueDate,
+          due_date: effectiveDueDate,
+          ...(becomingPaid ? { next_due_date: effectiveDueDate } : {}),
           status: status === 'paid' ? 'PAID' : status === 'overdue' ? 'OVERDUE' : 'DUE',
           ...(cleanProfile ? { package_profile: cleanProfile, package_name: cleanProfile } : {}),
           ...(status === 'paid'
@@ -240,19 +272,6 @@ export const EditInvoiceModal: React.FC<EditInvoiceModalProps> = ({
           invoiceId: invoice.id,
           paymentDateYmd: cleanPaymentYmd,
         }).catch(() => {});
-      }
-
-      const targetUser = (resolvedUsername || customerName || '').trim();
-      if (cleanProfile && targetUser) {
-        await syncSubscriberPackageAndRestoreIfPaid({
-          username: targetUser,
-          selectedProfile: cleanProfile,
-          isPaid: status === 'paid',
-          invoiceNo: invoiceNumber || invoice.invoiceNumber,
-          triggeredBy: 'ADMIN',
-          activeRouter,
-          preloadedSecrets: liveMikrotikSecrets,
-        });
       }
 
       onClose();

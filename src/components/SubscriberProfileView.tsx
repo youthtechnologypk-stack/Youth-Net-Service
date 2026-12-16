@@ -40,6 +40,7 @@ import {
   ChevronRight,
   Info,
   Trash2,
+  Sliders,
 } from 'lucide-react';
 import {
   supabase,
@@ -113,7 +114,11 @@ import {
   normalizeTicketPriority,
   resolveSubscriberBillingCycle,
 } from '../lib/anniversaryBilling';
-import { computeCalendarMonthRenewalExpiry } from '../lib/calendarMonth';
+import {
+  computeCalendarMonthRenewalExpiry,
+  computeExactCalendarMonthRechargeExpiry,
+  previewNextCalendarMonthExpiry,
+} from '../lib/calendarMonth';
 import { isMissingTableOrColumnError } from '../lib/expiryUtils';
 import { getStoredToken, getStoredUser } from '../lib/auth';
 import {
@@ -155,6 +160,8 @@ import {
   updateInventoryLogApi,
   updateInvoiceApi,
 } from '../lib/inventoryInvoiceSync';
+import { ChangePlanModal } from './ChangePlanModal';
+import { readSubscriberCreditBalance, readSubscriberScheduledPlan } from '../lib/planChange';
 
 export interface SubscriberProfileViewProps {
   username: string;
@@ -241,6 +248,8 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
   const [isAddMaterialModalOpen, setIsAddMaterialModalOpen] = useState<boolean>(false);
   const [isNewTicketModalOpen, setIsNewTicketModalOpen] = useState<boolean>(false);
   const [isRecordPaymentModalOpen, setIsRecordPaymentModalOpen] = useState<boolean>(false);
+  const [isChangePlanModalOpen, setIsChangePlanModalOpen] = useState<boolean>(false);
+  const [planAuditLogs, setPlanAuditLogs] = useState<Array<Record<string, any>>>([]);
   const [selectedInvoiceForPayment, setSelectedInvoiceForPayment] = useState<SupabaseInvoice | null>(null);
   const [paymentAmountInput, setPaymentAmountInput] = useState<number | string>('');
   const [paymentDateInput, setPaymentDateInput] = useState<string>(() => getTodayPktDateKey());
@@ -260,7 +269,7 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
     address: '',
     area: '',
     installationDate: new Date().toISOString().slice(0, 10),
-    billingCycleMode: 'fixed_day' as BillingCycleMode,
+    billingCycleMode: 'rolling_31' as BillingCycleMode,
     billingCycleDay: new Date().getDate(),
     accountStatus: 'ACTIVE' as 'ACTIVE' | 'EXPIRED' | 'SUSPENDED',
     packageSpeed: '',
@@ -610,6 +619,21 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
           return true;
         });
         setTickets(uniqueTickets);
+      }
+
+      // 1.6b Fetch Subscriber Activity / Plan Change Audit Logs
+      try {
+        const { data: auditRows } = await supabase
+          .from('expiry_audit_logs')
+          .select('*')
+          .ilike('username', cleanUsername)
+          .order('created_at', { ascending: false })
+          .limit(30);
+        if (Array.isArray(auditRows)) {
+          setPlanAuditLogs(auditRows as Array<Record<string, any>>);
+        }
+      } catch {
+        // Table or column may be optional in early schemas
       }
 
       // 1.7 Fetch Portal Agents strictly scoped to the logged-in Master ISP / Dealer / Sub-Dealer
@@ -1348,8 +1372,13 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
           const newAmount = Number(unpaidInv.amount) + totalCharge;
           await supabase.from('invoices').update({ amount: newAmount }).eq('id', unpaidInv.id);
         } else {
-          const anchorDay = user ? computeBillingAnchorDay(user) : new Date().getDate();
-          const nextDue = addCalendarMonthDateString(new Date(), anchorDay);
+          const exactMatDue = computeExactCalendarMonthRechargeExpiry({
+            currentExpiryRaw: user?.expiry_date || (user as any)?.next_billing_date || null,
+            referenceDate: getTodayPktDateKey(),
+            months: 1,
+          });
+          const anchorDay = exactMatDue.billingDay;
+          const nextDue = exactMatDue.expiryYmd;
           const loggedInActor = getStoredUser();
           const matStamp = isResellerUser(loggedInActor)
             ? buildOwnershipStamp(loggedInActor)
@@ -1464,10 +1493,9 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
       showToast('Permission required: Receive Cash / Manual Recharge is disabled for your account.', 'error');
       return;
     }
-    const cycle = resolveSubscriberBillingCycle(user || {});
-    const defaultExpiry = computeCalendarMonthRenewalExpiry({
-      currentExpiryRaw: user?.expiry_date,
-      anchorDay: cycle.mode === 'fixed_day' ? cycle.cycleDay : undefined,
+    const defaultExpiry = computeExactCalendarMonthRechargeExpiry({
+      currentExpiryRaw: user?.expiry_date || (user as any)?.next_billing_date || null,
+      referenceDate: getTodayPktDateKey(),
       months: 1,
     }).expiryYmd;
     setManualRechargeCustomDate(defaultExpiry);
@@ -1476,14 +1504,21 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
   };
 
   const applyManualRechargePreset = (opts: { days?: number; months?: number }) => {
-    const cycle = resolveSubscriberBillingCycle(user || {});
-    const presetYmd = opts.months
-      ? computeCalendarMonthRenewalExpiry({
-          currentExpiryRaw: user?.expiry_date,
-          anchorDay: cycle.mode === 'fixed_day' ? cycle.cycleDay : undefined,
-          months: opts.months,
-        }).expiryYmd
-      : compute31DayRechargeExpiry(user?.expiry_date, new Date(), opts.days || 15).expiryYmd;
+    let presetYmd: string;
+    if (opts.months) {
+      presetYmd = computeExactCalendarMonthRechargeExpiry({
+        currentExpiryRaw: user?.expiry_date || (user as any)?.next_billing_date || null,
+        referenceDate: getTodayPktDateKey(),
+        months: opts.months,
+      }).expiryYmd;
+    } else {
+      const todayYmd = getTodayPktDateKey();
+      const rawCur = String(user?.expiry_date || (user as any)?.next_billing_date || '').slice(0, 10);
+      const baseYmd = isValidYmdDate(rawCur) && rawCur >= todayYmd ? rawCur : todayYmd;
+      const baseMs = Date.parse(`${baseYmd}T00:00:00Z`);
+      const nextDate = new Date(baseMs + Math.max(1, Number(opts.days || 15)) * 86_400_000);
+      presetYmd = nextDate.toISOString().slice(0, 10);
+    }
     setManualRechargeCustomDate(presetYmd);
     setManualRechargeError(null);
   };
@@ -1572,8 +1607,13 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
       const finalPaidAmount = remaining <= 0 ? totalAmount : newPaidTotal;
       const cleanPayYmd = paymentDateInput.trim();
 
-      // 1. Recharge +1 calendar month & switch MikroTik from Expiry Pool to active package ONLY on PAID
-      const anchorDay = user ? computeBillingAnchorDay(user) : (inv.cycle_day || new Date().getDate());
+      // 1. Recharge +1 exact calendar month & switch MikroTik from Expiry Pool to active package ONLY on PAID
+      const exactPayCalc = computeExactCalendarMonthRechargeExpiry({
+        currentExpiryRaw: user?.expiry_date || (user as any)?.next_billing_date || null,
+        referenceDate: cleanPayYmd,
+        months: 1,
+      });
+      const anchorDay = exactPayCalc.billingDay;
       setPaymentWalletError(null);
       let rechargedExpiryYmd: string | null = null;
       let restoredProfileName: string | null = null;
@@ -1634,6 +1674,7 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
 
       // 3. Record invoice payment & transaction atomically with selectable payment_date
       const agentObj = portalAgents.find(a => a.id === collectingAgentInput);
+      const resolvedPaidNextDue = newStatus === 'PAID' ? (rechargedExpiryYmd || exactPayCalc.expiryYmd) : null;
       await recordInvoicePaymentViaApi({
         invoiceId: inv.id,
         invoiceNo: inv.invoice_no,
@@ -1644,10 +1685,26 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
         paymentMethod: paymentModeInput,
         paymentDateYmd: cleanPayYmd,
         cycleDay: anchorDay,
+        nextDueDateYmd: resolvedPaidNextDue,
         collectorId: collectingAgentInput || null,
         collectorName: agentObj?.full_name || agentFullName || 'NOC Billing Desk',
         notes: `Recorded via Subscriber 360 Profile (${newStatus})`,
       });
+      if (newStatus === 'PAID' && resolvedPaidNextDue) {
+        setUser((prev) =>
+          prev
+            ? {
+                ...prev,
+                expiry_date: `${resolvedPaidNextDue}T14:00:00+05:00`,
+                next_billing_date: resolvedPaidNextDue,
+                billing_anchor_day: anchorDay,
+                account_status: 'ACTIVE',
+                billing_status: 'ACTIVE',
+                is_suspended: false,
+              }
+            : prev
+        );
+      }
 
       // 4. Dual Payment Receipt Automation (Client + Recovery Agent via Baileys)
       void dispatchDualPaymentReceiptWhatsApp({
@@ -1841,7 +1898,11 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
 
     setIsUpdatingInvoice(true);
     try {
+      const cleanEditPayYmd = isValidYmdDate(editInvoiceForm.paymentDate)
+        ? editInvoiceForm.paymentDate.trim()
+        : getInvoicePaymentDateKey(invoiceToEdit) || getTodayPktDateKey();
       let restoreNote = '';
+      let paidDueYmd: string | null = null;
       if (becomingPaid) {
         const restoreRes = await restoreSubscriberOnInvoicePaid(cleanUsername, {
           triggeredBy: 'ADMIN',
@@ -1850,11 +1911,19 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
           activeRouter,
           invoiceNo: invoiceToEdit.invoice_no,
           invoiceDueDate: editInvoiceForm.dueDate || invoiceToEdit.due_date || null,
+          paymentDate: cleanEditPayYmd,
           amountPaid: amountNum,
         });
         if (restoreRes.insufficientWalletFunds || (!restoreRes.success && restoreRes.error)) {
           throw new Error(restoreRes.error || 'Insufficient Dealer Wallet Balance. Renewal blocked.');
         }
+        paidDueYmd =
+          restoreRes.newExpiryIso ||
+          computeExactCalendarMonthRechargeExpiry({
+            currentExpiryRaw: user?.expiry_date || (user as any)?.next_billing_date || null,
+            referenceDate: cleanEditPayYmd,
+            months: 1,
+          }).expiryYmd;
         if (restoreRes.validitySummary) {
           restoreNote = ` ${restoreRes.validitySummary}.`;
         } else if (restoreRes.restoredProfile) {
@@ -1872,13 +1941,12 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
 
       const isSettledOrPartial =
         editInvoiceForm.status === 'PAID' || editInvoiceForm.status === 'PARTIAL';
-      const cleanEditPayYmd = isValidYmdDate(editInvoiceForm.paymentDate)
-        ? editInvoiceForm.paymentDate.trim()
-        : getInvoicePaymentDateKey(invoiceToEdit) || getTodayPktDateKey();
+      const effectiveDueDate = paidDueYmd || editInvoiceForm.dueDate;
 
       const res = await updateInvoiceApi(invoiceToEdit.id, {
         amount: amountNum,
-        due_date: editInvoiceForm.dueDate,
+        due_date: effectiveDueDate,
+        ...(paidDueYmd ? { next_due_date: paidDueYmd } : {}),
         status: editInvoiceForm.status,
         assigned_agent_id: editInvoiceForm.assignedAgentId || null,
         assigned_agent_name: selectedAgent ? selectedAgent.full_name : null,
@@ -1892,6 +1960,21 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
       if (res.data) {
         setInvoices((prev) =>
           prev.map((row) => (row.id === invoiceToEdit.id ? { ...row, ...res.data } : row))
+        );
+      }
+      if (paidDueYmd) {
+        setUser((prev) =>
+          prev
+            ? {
+                ...prev,
+                expiry_date: `${paidDueYmd}T14:00:00+05:00`,
+                next_billing_date: paidDueYmd,
+                billing_anchor_day: Number(paidDueYmd.slice(8, 10)) || prev.billing_anchor_day,
+                account_status: 'ACTIVE',
+                billing_status: 'ACTIVE',
+                is_suspended: false,
+              }
+            : prev
         );
       }
 
@@ -2219,8 +2302,13 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
                       ? 'Calendar Month (+1M)'
                       : `Fixed ${formatOrdinalDay(cycle.cycleDay)}`;
                   const nextDue =
-                    extractYmdString(user?.next_billing_date || user?.expiry_date) ||
-                    computeNextBillingDateFromInstall(user?.installation_date || user?.created_at);
+                    extractYmdString(user?.expiry_date || user?.next_billing_date) ||
+                    computeExactCalendarMonthRechargeExpiry({
+                      referenceDate:
+                        extractYmdString(user?.installation_date || user?.created_at) ||
+                        getTodayPktDateKey(),
+                      months: 1,
+                    }).expiryYmd;
                   return `${cycleTag} • Valid/Due: ${nextDue}`;
                 })()}
               </span>
@@ -2264,23 +2352,37 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
             </div>
           </div>
 
-          {/* MANUAL ACTIVATE / RECHARGE WITH CUSTOM EXPIRY DATE */}
-          {perms.collect_fee && (
-            <button
-              type="button"
-              onClick={openManualRechargeModal}
-              disabled={isManualRecharging}
-              className="w-full px-3 py-2.5 rounded-xl bg-emerald-600/90 hover:bg-emerald-500 text-slate-950 font-bold text-xs transition flex items-center justify-center gap-2 cursor-pointer shadow-md shadow-emerald-950/40 active:scale-[0.99] disabled:opacity-50"
-              title="Open Manual Activate / Recharge dialog to set custom expiry date, switch MikroTik from Expiry Pool to active monthly package & dispatch WhatsApp receipt"
-            >
-              <Zap className={`w-3.5 h-3.5 ${isManualRecharging ? 'animate-spin' : ''}`} />
-              <span>
-                {isManualRecharging
-                  ? 'Activating & Updating Expiry...'
-                  : 'Manual Activate / Recharge (Custom Expiry)'}
-              </span>
-            </button>
-          )}
+          {/* MANUAL ACTIVATE / RECHARGE WITH CUSTOM EXPIRY DATE & UPGRADE/DOWNGRADE PLAN */}
+          <div className="space-y-2">
+            {perms.collect_fee && (
+              <button
+                type="button"
+                onClick={openManualRechargeModal}
+                disabled={isManualRecharging}
+                className="w-full px-3 py-2.5 rounded-xl bg-emerald-600/90 hover:bg-emerald-500 text-slate-950 font-bold text-xs transition flex items-center justify-center gap-2 cursor-pointer shadow-md shadow-emerald-950/40 active:scale-[0.99] disabled:opacity-50"
+                title="Open Manual Activate / Recharge dialog to set custom expiry date, switch MikroTik from Expiry Pool to active monthly package & dispatch WhatsApp receipt"
+              >
+                <Zap className={`w-3.5 h-3.5 ${isManualRecharging ? 'animate-spin' : ''}`} />
+                <span>
+                  {isManualRecharging
+                    ? 'Activating & Updating Expiry...'
+                    : 'Manual Activate / Recharge (Custom Expiry)'}
+                </span>
+              </button>
+            )}
+
+            {(perms.collect_fee || perms.edit_delete_invoice || isAdminSession) && (
+              <button
+                type="button"
+                onClick={() => setIsChangePlanModalOpen(true)}
+                className="w-full px-3 py-2.5 rounded-xl bg-indigo-600/90 hover:bg-indigo-500 text-white font-bold text-xs transition flex items-center justify-center gap-2 cursor-pointer shadow-md shadow-indigo-950/40 active:scale-[0.99]"
+                title="Upgrade or Downgrade PPPoE plan mid-cycle with live MikroTik switching & automatic pro-rata calculation"
+              >
+                <Sliders className="w-3.5 h-3.5" />
+                <span>Upgrade / Downgrade Plan</span>
+              </button>
+            )}
+          </div>
 
           {/* SYNC / PUSH DB-ONLY OR EXISTING SUBSCRIBER DIRECTLY TO MIKROTIK /ppp/secret */}
           <button
@@ -2453,16 +2555,45 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
               </div>
 
               {/* Package Speed Badge bound from MikroTik /ppp/secret & portal_users */}
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center justify-end gap-2">
+                {(() => {
+                  const schedPlan = readSubscriberScheduledPlan(user as any);
+                  const credBal = readSubscriberCreditBalance(user as any);
+                  return (
+                    <>
+                      {schedPlan && (
+                        <span
+                          className="px-2.5 py-1 rounded-xl bg-amber-950/80 text-amber-300 border border-amber-700/70 text-[11px] font-mono font-bold flex items-center gap-1"
+                          title="Scheduled for automatic switch on next cycle renewal"
+                        >
+                          <Clock className="w-3 h-3" />
+                          <span>Next: {schedPlan}</span>
+                        </span>
+                      )}
+                      {credBal > 0 && (
+                        <span
+                          className="px-2.5 py-1 rounded-xl bg-emerald-950/80 text-emerald-300 border border-emerald-700/70 text-[11px] font-mono font-bold"
+                          title="Carry-forward credit balance auto-applied to next invoice"
+                        >
+                          Credit: {formatCurrency(credBal, 0)}
+                        </span>
+                      )}
+                    </>
+                  );
+                })()}
                 <span className="px-3 py-1 rounded-xl bg-indigo-950 text-indigo-300 border border-indigo-800 text-xs font-mono font-bold flex items-center gap-1.5 shadow-sm">
                   <Activity className="w-3.5 h-3.5 text-indigo-400 animate-pulse" />
                   <span>{effectivePackage}</span>
                 </span>
                 <span className="text-slate-400 text-xs font-mono">
                   {formatCurrency(
-                    user?.monthly_fee !== undefined && user?.monthly_fee !== null && Number(user.monthly_fee) > 0
-                      ? Number(user.monthly_fee)
-                      : resolvePackageRate(effectivePackage)
+                    Number((user as any)?.package_rate) > 0
+                      ? Number((user as any).package_rate)
+                      : user?.monthly_fee !== undefined &&
+                          user?.monthly_fee !== null &&
+                          Number(user.monthly_fee) > 0
+                        ? Number(user.monthly_fee)
+                        : resolvePackageRate(effectivePackage)
                   )}/mo
                 </span>
               </div>
@@ -3044,6 +3175,67 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
                           </td>
                           <td className="py-3 px-4 font-mono text-cyan-400">{tx.collected_by_name || 'NOC Billing'}</td>
                           <td className="py-3 px-4 text-slate-400 text-xs">{tx.notes || 'Settlement verified'}</td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            {/* Plan Change & Renewal Activity Audit Log */}
+            <div className="space-y-2 pt-2">
+              <h4 className="text-sm font-bold text-white flex items-center gap-2">
+                <Sliders className="w-4 h-4 text-indigo-400" />
+                <span>Plan Change &amp; Billing Activity Audit (`expiry_audit_logs`)</span>
+              </h4>
+              <div className="rounded-xl border border-slate-800 overflow-x-auto bg-slate-900/60">
+                <table className="w-full text-left text-xs text-slate-300">
+                  <thead className="bg-slate-900 text-slate-400 border-b border-slate-800 uppercase font-mono text-[11px]">
+                    <tr>
+                      <th className="py-2.5 px-4">Date (PKT)</th>
+                      <th className="py-2.5 px-4">Action</th>
+                      <th className="py-2.5 px-4">Plan Transition</th>
+                      <th className="py-2.5 px-4">By</th>
+                      <th className="py-2.5 px-4">Details</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-800/60 font-sans">
+                    {planAuditLogs.length === 0 ? (
+                      <tr>
+                        <td colSpan={5} className="py-5 text-center text-slate-500 font-mono">
+                          No plan upgrades, downgrades, or renewal audit logs recorded yet.
+                        </td>
+                      </tr>
+                    ) : (
+                      planAuditLogs.map((log, idx) => (
+                        <tr key={log.id || idx} className="hover:bg-slate-800/40 transition">
+                          <td className="py-2.5 px-4 font-mono text-slate-400 whitespace-nowrap">
+                            {log.created_at
+                              ? new Date(log.created_at).toLocaleString('en-GB', {
+                                  timeZone: 'Asia/Karachi',
+                                  day: '2-digit',
+                                  month: 'short',
+                                  year: 'numeric',
+                                  hour: '2-digit',
+                                  minute: '2-digit',
+                                })
+                              : 'N/A'}
+                          </td>
+                          <td className="py-2.5 px-4 font-mono">
+                            <span className="px-2 py-0.5 rounded bg-indigo-950/70 border border-indigo-800 text-indigo-300 text-[10px] font-bold">
+                              {log.action_type || 'AUDIT'}
+                            </span>
+                          </td>
+                          <td className="py-2.5 px-4 font-mono text-xs whitespace-nowrap">
+                            <span className="text-slate-400">{log.previous_profile || '-'}</span>
+                            <span className="mx-1.5 text-slate-600">&rarr;</span>
+                            <span className="text-cyan-300 font-semibold">{log.applied_profile || '-'}</span>
+                          </td>
+                          <td className="py-2.5 px-4 font-mono text-emerald-400 whitespace-nowrap">
+                            {log.triggered_by || 'System'}
+                          </td>
+                          <td className="py-2.5 px-4 text-slate-300 text-xs">{log.notes || '-'}</td>
                         </tr>
                       ))
                     )}
@@ -4552,6 +4744,31 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
 
                 {Number(selectedInvoiceForPayment.paid_amount || 0) +
                   (Number(paymentAmountInput) || 0) >=
+                  Number(selectedInvoiceForPayment.amount || 0) &&
+                  (() => {
+                    const previewExp = previewNextCalendarMonthExpiry({
+                      currentExpiryRaw:
+                        user?.expiry_date || (user as any)?.next_billing_date || null,
+                      referenceDate: paymentDateInput,
+                      months: 1,
+                    });
+                    return (
+                      <div className="rounded-xl border border-cyan-500/40 bg-cyan-950/35 px-3 py-2 space-y-0.5">
+                        <div className="flex items-center gap-1.5 text-xs font-bold font-mono text-cyan-200">
+                          <Calendar className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+                          <span>New Expiry Date: {previewExp.expiryYmd} (+1 Calendar Month)</span>
+                        </div>
+                        <p className="text-[11px] text-slate-300 font-mono">
+                          {previewExp.anchorSource === 'current_expiry'
+                            ? `Extended +1M from active expiry (${previewExp.baseYmd})`
+                            : `Activated +1M from payment date (${previewExp.baseYmd})`}
+                        </p>
+                      </div>
+                    );
+                  })()}
+
+                {Number(selectedInvoiceForPayment.paid_amount || 0) +
+                  (Number(paymentAmountInput) || 0) >=
                   Number(selectedInvoiceForPayment.amount || 0) && (
                   <ResellerWalletGatePreview
                     resellerId={activeOwnerResellerId}
@@ -5228,9 +5445,34 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
                       </button>
                     ))}
                   </div>
-                  <p className="text-[11px] text-slate-400 leading-relaxed">
-                    Defaults to <code className="text-emerald-400">max(Today, Current Expiry) + 1 Calendar Month</code>. Selecting any custom date saves immediately to PostgreSQL and switches MikroTik PPPoE from Expiry Pool to the active package until that date.
-                  </p>
+                  {(() => {
+                    const oneMonthPreview = previewNextCalendarMonthExpiry({
+                      currentExpiryRaw:
+                        user?.expiry_date || (user as any)?.next_billing_date || null,
+                      referenceDate: getTodayPktDateKey(),
+                      months: 1,
+                    });
+                    const displayExpiry = manualRechargeCustomDate || oneMonthPreview.expiryYmd;
+                    const suffixLabel =
+                      displayExpiry === oneMonthPreview.expiryYmd
+                        ? '(+1 Calendar Month)'
+                        : '(Custom Expiry Date)';
+                    return (
+                      <div className="rounded-xl border border-emerald-500/40 bg-emerald-950/35 px-3 py-2 space-y-0.5">
+                        <div className="flex items-center gap-1.5 text-xs font-bold font-mono text-emerald-200">
+                          <Calendar className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                          <span>
+                            New Expiry Date: {displayExpiry} {suffixLabel}
+                          </span>
+                        </div>
+                        <p className="text-[11px] text-slate-300 font-mono">
+                          {oneMonthPreview.anchorSource === 'current_expiry'
+                            ? `Active expiry (${oneMonthPreview.baseYmd}) + 1 Calendar Month = ${oneMonthPreview.expiryYmd}`
+                            : `Recharge date (${oneMonthPreview.baseYmd}) + 1 Calendar Month = ${oneMonthPreview.expiryYmd}`}
+                        </p>
+                      </div>
+                    );
+                  })()}
                 </div>
 
                 {manualRechargeError && (
@@ -5276,6 +5518,19 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
         defaultSubscriberUsername={cleanUsername}
         onSuccess={() => {
           showToast('Invoice created successfully');
+          fetchAllProfileData();
+        }}
+      />
+
+      {/* Modal: Mid-Cycle Upgrade / Downgrade Plan */}
+      <ChangePlanModal
+        isOpen={isChangePlanModalOpen}
+        onClose={() => setIsChangePlanModalOpen(false)}
+        subscriber={user}
+        liveSecretProfile={liveSecretProfile}
+        activeRouter={activeRouter}
+        onSuccess={(res) => {
+          showToast(res?.message || `Plan updated for @${cleanUsername}`);
           fetchAllProfileData();
         }}
       />

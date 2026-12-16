@@ -32,6 +32,7 @@ import {
   Check,
   Loader2,
   StopCircle,
+  Sliders,
 } from 'lucide-react';
 import {
   supabase,
@@ -46,6 +47,8 @@ import { useISP } from '../context/ISPContext';
 import { useCurrency } from '../context/CurrencyContext';
 import { SystemRole, UserAccount } from '../types/auth';
 import { CreateInvoiceModal } from './CreateInvoiceModal';
+import { ChangePlanModal } from './ChangePlanModal';
+import { readSubscriberCreditBalance, readSubscriberScheduledPlan } from '../lib/planChange';
 import { DateFilterToolbar } from './DateFilterToolbar';
 import { ReceivingVsDuesChart } from './ReceivingVsDuesChart';
 import { WhatsAppBillingCenter } from './WhatsAppBillingCenter';
@@ -79,6 +82,7 @@ import {
   fetchAutoBillingCronStatus,
   type AutoBillingCronStatus,
 } from '../lib/billingAndNetwork';
+import { previewNextCalendarMonthExpiry } from '../lib/calendarMonth';
 import {
   buildLiveMikrotikPlanOptions,
   resolvePreselectedInvoiceProfile,
@@ -228,6 +232,8 @@ export const BillingView: React.FC<BillingViewProps> = ({
   const [quickDateInput, setQuickDateInput] = useState<string>(() => getTodayPktDateKey());
   const [isSavingQuickDate, setIsSavingQuickDate] = useState<boolean>(false);
   const [quickDateError, setQuickDateError] = useState<string | null>(null);
+  const [changePlanSubscriber, setChangePlanSubscriber] = useState<SupabasePortalUser | null>(null);
+  const [changePlanSecretProfile, setChangePlanSecretProfile] = useState<string | null>(null);
 
   // Live MikroTik RouterOS Profiles & Secrets (Single Source of Truth)
   const [liveMikrotikProfiles, setLiveMikrotikProfiles] = useState<
@@ -597,14 +603,13 @@ export const BillingView: React.FC<BillingViewProps> = ({
           (c.username || '').trim().toLowerCase() ===
           (selectedInvoice.subscriber_username || '').trim().toLowerCase()
       );
-      const renewalAnchorDay = clientForRenewal
-        ? computeBillingAnchorDay(clientForRenewal)
-        : selectedInvoice.cycle_day || new Date().getDate();
-      const todayYmd = new Date().toISOString().slice(0, 10);
-      const renewalBase =
-        selectedInvoice.due_date && selectedInvoice.due_date >= todayYmd
-          ? selectedInvoice.due_date
-          : new Date();
+      const expectedExactExpiry = previewNextCalendarMonthExpiry({
+        currentExpiryRaw:
+          clientForRenewal?.expiry_date || (clientForRenewal as any)?.next_billing_date || null,
+        referenceDate: cleanPaymentYmd,
+        months: 1,
+      });
+      const renewalAnchorDay = expectedExactExpiry.billingDay;
 
       // STRICT PREPAID WALLET PAYMENT GATE + CALENDAR MONTH DUE-DATE-ANCHORED RECHARGE BEFORE MARKING INVOICE PAID
       let rechargedExpiryYmd: string | null = null;
@@ -668,6 +673,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
 
       const collectorId = currentUser?.id || targetAgentId || null;
       const collectorName = currentUser?.fullName || targetAgentName;
+      const nextExpiryStr = rechargedExpiryYmd || expectedExactExpiry.expiryYmd;
 
       await recordInvoicePaymentViaApi({
         invoiceId,
@@ -679,10 +685,48 @@ export const BillingView: React.FC<BillingViewProps> = ({
         paymentMethod: paidPaymentMethod,
         paymentDateYmd: cleanPaymentYmd,
         cycleDay: renewalAnchorDay,
+        nextDueDateYmd: newStatus === 'PAID' ? nextExpiryStr : undefined,
         collectorId,
         collectorName,
         notes: `Billing collection for Invoice #${selectedInvoice.invoice_no} (${paidPaymentMethod})`,
       });
+
+      setInvoices((prev) =>
+        prev.map((row) =>
+          row.id === invoiceId
+            ? {
+                ...row,
+                status: newStatus as any,
+                paid_amount: finalPaidAmount,
+                payment_date: cleanPaymentYmd,
+                paid_at: pktYmdToIsoTimestamp(cleanPaymentYmd),
+                cycle_day: renewalAnchorDay,
+                ...(newStatus === 'PAID'
+                  ? { due_date: nextExpiryStr, next_due_date: nextExpiryStr, shifted_to_next_month: false }
+                  : {}),
+              }
+            : row
+        )
+      );
+
+      if (newStatus === 'PAID' && nextExpiryStr) {
+        const subLower = (selectedInvoice.subscriber_username || '').trim().toLowerCase();
+        setPortalClients((prev) =>
+          prev.map((c) =>
+            (c.username || '').trim().toLowerCase() === subLower
+              ? {
+                  ...c,
+                  expiry_date: `${nextExpiryStr}T14:00:00+05:00`,
+                  next_billing_date: nextExpiryStr,
+                  billing_anchor_day: renewalAnchorDay,
+                  account_status: 'ACTIVE',
+                  billing_status: 'ACTIVE',
+                  is_suspended: false,
+                }
+              : c
+          )
+        );
+      }
 
       if (targetAgentId && agentCurrentCash !== null) {
         const updatedCash = agentCurrentCash + enteredVal;
@@ -698,10 +742,6 @@ export const BillingView: React.FC<BillingViewProps> = ({
           (c.username || '').trim().toLowerCase() ===
           (selectedInvoice.subscriber_username || '').trim().toLowerCase()
       );
-      const nextExpiryStr =
-        rechargedExpiryYmd ||
-        selectedInvoice.due_date ||
-        addCalendarMonthDateString(new Date(), renewalAnchorDay);
       const remainingAfterPay = Math.max(0, totalAmount - finalPaidAmount);
       const invoiceSnapshot = { ...selectedInvoice };
 
@@ -951,12 +991,18 @@ export const BillingView: React.FC<BillingViewProps> = ({
       }
 
       let syncNote = '';
+      let resolvedPaidExpiry: string | null = null;
+      const wasAlreadyPaid = String(invoiceToEdit.status || '').toUpperCase() === 'PAID';
+      const cleanEditPayYmd = isValidYmdDate(editPaymentDate)
+        ? editPaymentDate.trim()
+        : getInvoicePaymentDateKey(invoiceToEdit) || getTodayPktDateKey();
       if (selectedProfileClean) {
         const syncRes = await syncSubscriberPackageAndRestoreIfPaid({
           username: invoiceToEdit.subscriber_username,
           selectedProfile: selectedProfileClean,
           isPaid: editStatus === 'PAID',
           invoiceNo: invoiceToEdit.invoice_no,
+          paymentDate: cleanEditPayYmd,
           triggeredBy: 'ADMIN',
           activeRouter: activeRouterRef.current,
           preloadedSecrets: liveMikrotikSecrets,
@@ -965,7 +1011,8 @@ export const BillingView: React.FC<BillingViewProps> = ({
           throw new Error(syncRes.error || 'Insufficient Dealer Wallet Balance');
         }
         if (editStatus === 'PAID') {
-          syncNote = ` MikroTik set to "${syncRes.appliedProfile}" & kicked ${syncRes.kickedSessions} session(s).`;
+          resolvedPaidExpiry = syncRes.newExpiryIso || null;
+          syncNote = ` Valid till ${syncRes.newExpiryIso || ''} · MikroTik set to "${syncRes.appliedProfile}" & kicked ${syncRes.kickedSessions} session(s).`;
         } else {
           syncNote = ` Package profile "${syncRes.appliedProfile}" synced to subscriber.`;
         }
@@ -974,18 +1021,42 @@ export const BillingView: React.FC<BillingViewProps> = ({
           triggeredBy: 'ADMIN',
           notes: `Invoice #${invoiceToEdit.invoice_no} updated to PAID`,
           invoiceDueDate: updatedData.due_date || editDueDate || invoiceToEdit.due_date || null,
+          paymentDate: cleanEditPayYmd,
           invoiceNo: invoiceToEdit.invoice_no,
           activeRouter: activeRouterRef.current,
         });
         if (restoreRes.insufficientWalletFunds || (!restoreRes.success && restoreRes.error)) {
           throw new Error(restoreRes.error || 'Insufficient Dealer Wallet Balance');
         }
+        resolvedPaidExpiry = restoreRes.newExpiryIso || null;
         syncNote = ` ${restoreRes.validitySummary || `Valid till ${restoreRes.newExpiryIso}`} · Restored "${restoreRes.restoredProfile}" & kicked ${restoreRes.kickedSessions} session(s).`;
+      }
+
+      if (editStatus === 'PAID' && !wasAlreadyPaid) {
+        const fallbackClient = portalClients.find(
+          (c) =>
+            (c.username || '').trim().toLowerCase() ===
+            (invoiceToEdit.subscriber_username || '').trim().toLowerCase()
+        );
+        const exactDue =
+          resolvedPaidExpiry ||
+          previewNextCalendarMonthExpiry({
+            currentExpiryRaw:
+              fallbackClient?.expiry_date || (fallbackClient as any)?.next_billing_date || null,
+            referenceDate: cleanEditPayYmd,
+            months: 1,
+          }).expiryYmd;
+        resolvedPaidExpiry = exactDue;
+        updatedData.due_date = exactDue;
+        (updatedData as any).next_due_date = exactDue;
       }
 
       await updateInvoiceApi(invoiceToEdit.id, {
         amount: Number(updatedData.amount) || 0,
         due_date: updatedData.due_date || editDueDate,
+        ...((updatedData as any).next_due_date
+          ? { next_due_date: (updatedData as any).next_due_date }
+          : {}),
         cycle_day: updatedData.cycle_day,
         billing_cycle_day: updatedData.cycle_day,
         status: editStatus,
@@ -1004,6 +1075,24 @@ export const BillingView: React.FC<BillingViewProps> = ({
       setInvoices((prev) =>
         prev.map((i) => (i.id === invoiceToEdit.id ? { ...i, ...updatedData } : i))
       );
+      if (editStatus === 'PAID' && resolvedPaidExpiry) {
+        const subLower = (invoiceToEdit.subscriber_username || '').trim().toLowerCase();
+        setPortalClients((prev) =>
+          prev.map((c) =>
+            (c.username || '').trim().toLowerCase() === subLower
+              ? {
+                  ...c,
+                  expiry_date: `${resolvedPaidExpiry}T14:00:00+05:00`,
+                  next_billing_date: resolvedPaidExpiry,
+                  billing_anchor_day: Number(resolvedPaidExpiry.slice(8, 10)) || c.billing_anchor_day,
+                  account_status: 'ACTIVE',
+                  billing_status: 'ACTIVE',
+                  is_suspended: false,
+                }
+              : c
+          )
+        );
+      }
 
       setActionNotice(`Invoice ${invoiceToEdit.invoice_no} updated successfully!${syncNote}`);
       setTimeout(() => setActionNotice(null), 6000);
@@ -2633,7 +2722,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
                         </span>
                         <span className="text-slate-500">• Bill Day: {inv.cycle_day || 'Monthly'}</span>
                       </div>
-                      {(hasGrace || isShifted) && (
+                      {(hasGrace || isShifted || readSubscriberScheduledPlan(clientMatch as any) || readSubscriberCreditBalance(clientMatch as any) > 0) && (
                         <div className="flex flex-wrap items-center gap-1.5 mt-1">
                           {hasGrace && (
                             <span className="px-2 py-0.5 rounded bg-cyan-950 border border-cyan-700 text-cyan-300 font-mono text-[10px] font-bold">
@@ -2643,6 +2732,16 @@ export const BillingView: React.FC<BillingViewProps> = ({
                           {isShifted && (
                             <span className="px-2 py-0.5 rounded bg-indigo-950 border border-indigo-700 text-indigo-300 font-mono text-[10px] font-bold">
                               ⏭ Shifted Next Month
+                            </span>
+                          )}
+                          {readSubscriberScheduledPlan(clientMatch as any) && (
+                            <span className="px-2 py-0.5 rounded bg-amber-950 border border-amber-700 text-amber-300 font-mono text-[10px] font-bold">
+                              Next: {readSubscriberScheduledPlan(clientMatch as any)}
+                            </span>
+                          )}
+                          {readSubscriberCreditBalance(clientMatch as any) > 0 && (
+                            <span className="px-2 py-0.5 rounded bg-emerald-950 border border-emerald-700 text-emerald-300 font-mono text-[10px] font-bold">
+                              Credit: {formatCurrency(readSubscriberCreditBalance(clientMatch as any), 0)}
                             </span>
                           )}
                         </div>
@@ -2788,6 +2887,20 @@ export const BillingView: React.FC<BillingViewProps> = ({
                             {sendingWaInvoiceId === inv.id ? 'Sending...' : 'WA Invoice'}
                           </span>
                         </button>
+                        {clientMatch && (perms.collect_fee || perms.edit_delete_invoice) && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setChangePlanSecretProfile(inv.package_profile || inv.package_name || null);
+                              setChangePlanSubscriber(clientMatch);
+                            }}
+                            className="p-2 bg-indigo-950/70 hover:bg-indigo-900/80 text-indigo-300 border border-indigo-700/70 rounded-xl transition cursor-pointer shrink-0"
+                            title="Upgrade / Downgrade Plan (Mid-Cycle Pro-Rata)"
+                          >
+                            <Sliders className="w-4 h-4" />
+                            <span className="sr-only">Upgrade or Downgrade Plan</span>
+                          </button>
+                        )}
                         {perms.edit_delete_invoice && (
                           <>
                             <button
@@ -2858,6 +2971,20 @@ export const BillingView: React.FC<BillingViewProps> = ({
                         <Printer className="w-3.5 h-3.5 shrink-0" />
                         <span className="truncate">Receipt</span>
                       </button>
+                      {clientMatch && (perms.collect_fee || perms.edit_delete_invoice) && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setChangePlanSecretProfile(inv.package_profile || inv.package_name || null);
+                            setChangePlanSubscriber(clientMatch);
+                          }}
+                          className="p-2.5 bg-indigo-950/70 hover:bg-indigo-900/80 text-indigo-300 border border-indigo-700/70 rounded-xl transition cursor-pointer shrink-0"
+                          title="Upgrade / Downgrade Plan (Mid-Cycle Pro-Rata)"
+                        >
+                          <Sliders className="w-4 h-4" />
+                          <span className="sr-only">Upgrade or Downgrade Plan</span>
+                        </button>
+                      )}
                       {perms.edit_delete_invoice && (
                         <>
                           <button
@@ -3100,7 +3227,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
                             </span>
                           )}
                         </div>
-                        {(hasGrace || isShifted) && (
+                        {(hasGrace || isShifted || readSubscriberScheduledPlan(clientMatch as any) || readSubscriberCreditBalance(clientMatch as any) > 0) && (
                           <div className="flex flex-wrap items-center gap-1 mt-0.5">
                             {hasGrace && (
                               <span className="px-1 py-0.5 rounded bg-cyan-950 border border-cyan-700/80 text-cyan-300 font-mono text-[9px] font-bold">
@@ -3110,6 +3237,16 @@ export const BillingView: React.FC<BillingViewProps> = ({
                             {isShifted && (
                               <span className="px-1 py-0.5 rounded bg-indigo-950 border border-indigo-700/80 text-indigo-300 font-mono text-[9px] font-bold">
                                 Shifted +1M
+                              </span>
+                            )}
+                            {readSubscriberScheduledPlan(clientMatch as any) && (
+                              <span className="px-1 py-0.5 rounded bg-amber-950 border border-amber-700/80 text-amber-300 font-mono text-[9px] font-bold">
+                                Next: {readSubscriberScheduledPlan(clientMatch as any)}
+                              </span>
+                            )}
+                            {readSubscriberCreditBalance(clientMatch as any) > 0 && (
+                              <span className="px-1 py-0.5 rounded bg-emerald-950 border border-emerald-700/80 text-emerald-300 font-mono text-[9px] font-bold">
+                                Credit: {formatCurrency(readSubscriberCreditBalance(clientMatch as any), 0)}
                               </span>
                             )}
                           </div>
@@ -3292,6 +3429,22 @@ export const BillingView: React.FC<BillingViewProps> = ({
                                 <span>Receipt</span>
                               </button>
                             </>
+                          )}
+
+                          {/* Quick Upgrade / Downgrade Plan Button */}
+                          {clientMatch && (perms.collect_fee || perms.edit_delete_invoice) && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setChangePlanSecretProfile(inv.package_profile || inv.package_name || null);
+                                setChangePlanSubscriber(clientMatch);
+                              }}
+                              className="px-2 py-1 bg-indigo-950/70 hover:bg-indigo-900/90 text-indigo-300 border border-indigo-700/70 rounded-md text-[11px] font-semibold flex items-center gap-1 transition cursor-pointer"
+                              title="Upgrade / Downgrade Plan (Mid-Cycle Pro-Rata)"
+                            >
+                              <Sliders className="w-3 h-3 shrink-0" />
+                              <span>Plan</span>
+                            </button>
                           )}
 
                           {/* Edit Invoice Button (RBAC edit_delete_invoice) */}
@@ -3684,6 +3837,36 @@ export const BillingView: React.FC<BillingViewProps> = ({
                       Defaults to today (PKT). Change if payment was received on an earlier date.
                     </p>
                   </div>
+
+                  {/* Live Exact +1 Calendar Month Expiry Preview Badge */}
+                  {willBeFullyPaid &&
+                    (() => {
+                      const subKey = (selectedInvoice.subscriber_username || '')
+                        .trim()
+                        .toLowerCase();
+                      const subRec = clientByUsername[subKey];
+                      const previewExp = previewNextCalendarMonthExpiry({
+                        currentExpiryRaw:
+                          subRec?.expiry_date || (subRec as any)?.next_billing_date || null,
+                        referenceDate: paymentReceivedDate,
+                        months: 1,
+                      });
+                      return (
+                        <div className="rounded-xl border border-cyan-500/40 bg-cyan-950/35 px-3 py-2.5 space-y-1">
+                          <div className="flex items-center justify-between gap-2 flex-wrap">
+                            <span className="inline-flex items-center gap-1.5 text-xs font-bold font-mono text-cyan-200">
+                              <Calendar className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+                              <span>New Expiry Date: {previewExp.expiryYmd} (+1 Calendar Month)</span>
+                            </span>
+                          </div>
+                          <p className="text-[11px] text-slate-300 font-mono">
+                            {previewExp.anchorSource === 'current_expiry'
+                              ? `Extended +1M from active expiry (${previewExp.baseYmd})`
+                              : `Activated +1M from payment date (${previewExp.baseYmd})`}
+                          </p>
+                        </div>
+                      );
+                    })()}
 
                   {willBeFullyPaid && (
                     <ResellerWalletGatePreview
@@ -4266,6 +4449,23 @@ export const BillingView: React.FC<BillingViewProps> = ({
           </div>,
           document.body
         )}
+
+      {/* Upgrade / Downgrade Plan Modal */}
+      <ChangePlanModal
+        isOpen={Boolean(changePlanSubscriber)}
+        onClose={() => {
+          setChangePlanSubscriber(null);
+          setChangePlanSecretProfile(null);
+        }}
+        subscriber={changePlanSubscriber}
+        liveSecretProfile={changePlanSecretProfile}
+        activeRouter={activeRouter}
+        onSuccess={async (res) => {
+          setActionNotice(res?.message || 'Subscriber package plan updated.');
+          setTimeout(() => setActionNotice(null), 9000);
+          await fetchInvoices();
+        }}
+      />
 
       {/* Payment Accounts & WhatsApp Billing Center Drawer */}
       <WhatsAppBillingCenter

@@ -20,7 +20,15 @@ import {
   upsertOrigPkgComment,
 } from '../lib/mikrotikProfileSync';
 import { baileysManager } from './baileysManager';
+import { addOneCalendarMonth } from '../lib/calendarMonth';
 import { computeSubscriberPreviousArrears } from '../lib/billingArrears';
+import {
+  buildScheduledAndCreditPermissionsPatch,
+  computeCreditAppliedBilling,
+  readSubscriberCreditBalance,
+  readSubscriberScheduledPlan,
+  readSubscriberScheduledPlanRate,
+} from '../lib/planChange';
 
 export {
   DEFAULT_ISP_BILLING_SETTINGS,
@@ -1168,12 +1176,7 @@ function resolveUpcomingDueYmdForSubscriber(
     return candidateThis;
   }
 
-  const nextMonthDate = new Date(Date.UTC(ty, tm, 1));
-  const ny = nextMonthDate.getUTCFullYear();
-  const nm = nextMonthDate.getUTCMonth() + 1;
-  const daysInNextMonth = new Date(Date.UTC(ny, nm, 0)).getUTCDate();
-  const clampedNext = Math.min(Math.round(rawBillingDay), daysInNextMonth);
-  return `${ny}-${String(nm).padStart(2, '0')}-${String(clampedNext).padStart(2, '0')}`;
+  return addOneCalendarMonth(candidateThis, Math.round(rawBillingDay));
 }
 
 async function safeInsertDueInvoiceServer(
@@ -1436,26 +1439,41 @@ export async function runAutoBillingCycle(options?: {
         continue;
       }
 
+      const scheduledPlan = readSubscriberScheduledPlan(sub as any);
+      const scheduledPlanRate = readSubscriberScheduledPlanRate(sub as any);
       const pkgName =
+        scheduledPlan ||
         String(
           sub.original_package_profile ||
             sub.package_profile_name ||
             sub.package_name ||
             sub.package_speed ||
             'Fiber Broadband'
-        ).trim() || 'Fiber Broadband';
+        ).trim() ||
+        'Fiber Broadband';
 
-      const baseRate =
-        Number(sub.commercial_rate) > 0
-          ? Number(sub.commercial_rate)
-          : Number(sub.monthly_fee) > 0
-            ? Number(sub.monthly_fee)
-            : resolvePackageRate(pkgName);
+      const baseRate = scheduledPlan
+        ? scheduledPlanRate && scheduledPlanRate > 0
+          ? scheduledPlanRate
+          : resolvePackageRate(scheduledPlan)
+        : Number(sub.package_rate) > 0
+          ? Number(sub.package_rate)
+          : Number(sub.commercial_rate) > 0
+            ? Number(sub.commercial_rate)
+            : Number(sub.monthly_fee) > 0
+              ? Number(sub.monthly_fee)
+              : resolvePackageRate(pkgName);
       const rawDiscount = Number(sub.discount_amount ?? sub.permissions?.monthly_discount ?? 0);
       const discount = Number.isFinite(rawDiscount) && rawDiscount > 0 ? rawDiscount : 0;
-      const finalPayable = Math.max(0, baseRate - discount);
+      const netBeforeCredit = Math.max(0, baseRate - discount);
 
       if (baseRate <= 0) continue;
+
+      const availableCredit = readSubscriberCreditBalance(sub as any);
+      const { creditApplied, finalPayable, remainingCredit } = computeCreditAppliedBilling({
+        netBillAmount: netBeforeCredit,
+        creditBalance: availableCredit,
+      });
 
       const compactYm = expiryYmd.slice(0, 7).replace('-', '');
       const invoiceNo = `INV-${compactYm}-${Math.floor(1000 + Math.random() * 9000)}`;
@@ -1469,9 +1487,19 @@ export async function runAutoBillingCycle(options?: {
         targetDueDateYmd: expiryYmd,
       });
 
+      const noteParts: string[] = [];
+      if (scheduledPlan) {
+        noteParts.push(`Scheduled plan applied for cycle: ${scheduledPlan}.`);
+      }
+      if (creditApplied > 0) {
+        noteParts.push(`Credit Balance Applied: -Rs. ${creditApplied.toLocaleString()}.`);
+      }
+      if (previousArrears > 0) {
+        noteParts.push(`Previous unpaid balance: Rs. ${previousArrears.toLocaleString()}.`);
+      }
       const autoNotes =
-        previousArrears > 0
-          ? `Auto-generated pre-expiry cycle bill. Previous unpaid balance: Rs. ${previousArrears.toLocaleString()}.`
+        noteParts.length > 0
+          ? `Auto-generated pre-expiry cycle bill. ${noteParts.join(' ')}`
           : undefined;
 
       const { error: insertErr } = await safeInsertDueInvoiceServer(supabase, {
@@ -1482,11 +1510,14 @@ export async function runAutoBillingCycle(options?: {
         assigned_agent_name: null,
         amount: finalPayable,
         base_amount: baseRate,
-        discount_amount: discount,
+        discount_amount: discount + creditApplied,
         net_amount: finalPayable,
         auto_generated: true,
-        paid_amount: 0,
-        status: 'DUE',
+        paid_amount: finalPayable === 0 && creditApplied > 0 ? 0 : 0,
+        status: finalPayable === 0 && creditApplied > 0 ? 'PAID' : 'DUE',
+        ...(finalPayable === 0 && creditApplied > 0
+          ? { payment_date: todayYmd, paid_at: nowIso }
+          : {}),
         due_date: expiryYmd,
         cycle_day: anchorDay,
         package_profile: pkgName,
@@ -1501,6 +1532,32 @@ export async function runAutoBillingCycle(options?: {
         failed++;
         errors.push(`Invoice insert failed for @${uname}: ${insertErr.message || 'Unknown error'}`);
         continue;
+      }
+
+      if (creditApplied > 0 && sub.id) {
+        const nextPerms = buildScheduledAndCreditPermissionsPatch((sub as any).permissions, {
+          creditBalance: remainingCredit,
+        });
+        const creditPatch: Record<string, any> = {
+          credit_balance: remainingCredit,
+          permissions: nextPerms,
+        };
+        for (let attempt = 0; attempt < 4; attempt++) {
+          const { error: credErr } = await supabase
+            .from('portal_users')
+            .update(creditPatch)
+            .eq('id', sub.id);
+          if (!credErr) break;
+          const msg = String(credErr.message || '');
+          const colM =
+            msg.match(/Could not find the ['"]([a-zA-Z0-9_]+)['"] column/i) ||
+            msg.match(/column\s+["']?([a-zA-Z0-9_]+)["']?\s+/i);
+          if (colM?.[1] && colM[1] in creditPatch) {
+            delete creditPatch[colM[1]];
+            continue;
+          }
+          break;
+        }
       }
 
       invoicesGenerated++;

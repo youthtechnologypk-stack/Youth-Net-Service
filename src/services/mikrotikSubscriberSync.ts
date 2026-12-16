@@ -213,12 +213,29 @@ export function parseMikrotikComment(comment?: string, username?: string): {
     }
   }
 
+  let extractedExpiry: string | undefined;
+  let extractedPlan: string | undefined;
+  const expiryTagMatch = comment.match(/EXPIRY:\s*(\d{4}-\d{2}-\d{2})/i);
+  if (expiryTagMatch?.[1]) {
+    extractedExpiry = expiryTagMatch[1];
+  }
+  const origPkgMatch = comment.match(/ORIG_PKG:\s*([^|\r\n;]+)/i);
+  if (origPkgMatch?.[1]) {
+    extractedPlan = origPkgMatch[1].trim();
+  }
+
+  // Strip system metadata tags before name/phone parsing
+  const sanitizedComment = comment
+    .replace(/\|?\s*EXPIRY:\s*\d{4}-\d{2}-\d{2}/gi, '')
+    .replace(/\|?\s*ORIG_PKG:\s*[^|\r\n;]+/gi, '')
+    .trim();
+
   let extractedName = '';
   let extractedPhone = '';
 
   // 1. Pipe separated: "Name | Phone | Address/Notes"
-  if (comment.includes('|')) {
-    const parts = comment.split('|').map((p) => p.trim());
+  if (sanitizedComment.includes('|')) {
+    const parts = sanitizedComment.split('|').map((p) => p.trim()).filter(Boolean);
     if (parts[0] && parts[0] !== 'YouthNet-App' && !/^(\+?\d[\d\s-]{7,})$/.test(parts[0])) {
       extractedName = parts[0];
     }
@@ -232,8 +249,8 @@ export function parseMikrotikComment(comment?: string, username?: string): {
   }
 
   // 2. Dash or colon separated: "Name - Phone"
-  if (!extractedName && (comment.includes('-') || comment.includes(':'))) {
-    const parts = comment.split(/[-:]/).map((p) => p.trim());
+  if (!extractedName && (sanitizedComment.includes('-') || sanitizedComment.includes(':'))) {
+    const parts = sanitizedComment.split(/[-:]/).map((p) => p.trim()).filter(Boolean);
     if (parts[0] && !/^(\+?\d[\d\s-]{7,})$/.test(parts[0]) && parts[0] !== 'YouthNet-App') {
       extractedName = parts[0];
     }
@@ -247,7 +264,7 @@ export function parseMikrotikComment(comment?: string, username?: string): {
 
   // 3. Fallback phone regex
   if (!extractedPhone) {
-    const phoneMatch = comment.match(/(?:\+?92|0)?3\d{2}[-.\s]?\d{7}/) || comment.match(/\+?\d{10,13}/);
+    const phoneMatch = sanitizedComment.match(/(?:\+?92|0)?3\d{2}[-.\s]?\d{7}/) || sanitizedComment.match(/\+?\d{10,13}/);
     if (phoneMatch) {
       extractedPhone = phoneMatch[0];
     }
@@ -255,7 +272,7 @@ export function parseMikrotikComment(comment?: string, username?: string): {
 
   // 4. Fallback name from remaining comment or username
   if (!extractedName) {
-    const cleaned = comment
+    const cleaned = sanitizedComment
       .replace(/(?:\+?92|0)?3\d{2}[-.\s]?\d{7}/g, '')
       .replace(/\+?\d{10,13}/g, '')
       .replace(/[|:-]/g, ' ')
@@ -274,6 +291,8 @@ export function parseMikrotikComment(comment?: string, username?: string): {
   return {
     fullName: extractedName || username || 'Subscriber',
     phone: extractedPhone || '+92 ',
+    ...(extractedExpiry ? { expiryDate: extractedExpiry } : {}),
+    ...(extractedPlan ? { plan: extractedPlan } : {}),
   };
 }
 

@@ -45,8 +45,19 @@ export function extractOrigPkgFromComment(
   comment?: string | null,
   expiryProfileName?: string | null
 ): string | null {
-  const raw = String(comment || '');
+  const raw = String(comment || '').trim();
   if (!raw) return null;
+  if (raw.startsWith('{') && raw.endsWith('}')) {
+    try {
+      const obj = JSON.parse(raw);
+      const cand = String(obj?.origPkg || obj?.plan || '').trim();
+      if (cand && !isExpiryOrBlockedProfile(cand, expiryProfileName)) {
+        return cand;
+      }
+    } catch {
+      // fall through
+    }
+  }
   const match = raw.match(/ORIG_PKG:\s*([^|\r\n;]+)/i);
   if (!match || !match[1]) return null;
   const extracted = match[1].trim();
@@ -54,6 +65,25 @@ export function extractOrigPkgFromComment(
     return null;
   }
   return extracted;
+}
+
+/**
+ * Extracts `EXPIRY:YYYY-MM-DD` (or JSON `expires` / `expiryDate`) from a MikroTik secret comment.
+ */
+export function extractExpiryFromComment(comment?: string | null): string | null {
+  const raw = String(comment || '').trim();
+  if (!raw) return null;
+  if (raw.startsWith('{') && raw.endsWith('}')) {
+    try {
+      const obj = JSON.parse(raw);
+      const val = String(obj?.expires || obj?.expiryDate || '').trim();
+      if (/^\d{4}-\d{2}-\d{2}/.test(val)) return val.slice(0, 10);
+    } catch {
+      // fall through
+    }
+  }
+  const match = raw.match(/EXPIRY:\s*(\d{4}-\d{2}-\d{2})/i);
+  return match?.[1] ? match[1] : null;
 }
 
 /**
@@ -68,11 +98,74 @@ export function upsertOrigPkgComment(
   const base = String(existingComment || '').trim();
   if (!cleanProfile) return base;
 
+  if (base.startsWith('{') && base.endsWith('}')) {
+    try {
+      const obj = JSON.parse(base);
+      if (obj && typeof obj === 'object') {
+        obj.plan = cleanProfile;
+        return JSON.stringify(obj);
+      }
+    } catch {
+      // fall through
+    }
+  }
+
   const tag = `ORIG_PKG:${cleanProfile}`;
   if (/ORIG_PKG:\s*[^|\r\n;]+/i.test(base)) {
     return base.replace(/ORIG_PKG:\s*[^|\r\n;]+/i, tag).trim();
   }
   return base ? `${base} | ${tag}` : tag;
+}
+
+/**
+ * Writes or updates `EXPIRY:YYYY-MM-DD` (and JSON `expires`) inside a MikroTik `/ppp/secret` comment,
+ * preserving existing customer notes and `ORIG_PKG:` metadata.
+ */
+export function upsertExpiryComment(
+  existingComment: string | undefined | null,
+  expiryYmd?: string | null
+): string {
+  const cleanExp = String(expiryYmd || '').trim().slice(0, 10);
+  const base = String(existingComment || '').trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(cleanExp)) return base;
+
+  if (base.startsWith('{') && base.endsWith('}')) {
+    try {
+      const obj = JSON.parse(base);
+      if (obj && typeof obj === 'object') {
+        obj.expires = cleanExp;
+        return JSON.stringify(obj);
+      }
+    } catch {
+      // fall through
+    }
+  }
+
+  const tag = `EXPIRY:${cleanExp}`;
+  if (/EXPIRY:\s*\d{4}-\d{2}-\d{2}/i.test(base)) {
+    return base.replace(/EXPIRY:\s*\d{4}-\d{2}-\d{2}/i, tag).trim();
+  }
+  return base ? `${base} | ${tag}` : tag;
+}
+
+/**
+ * Atomically updates both `ORIG_PKG:<exact_profile>` and `EXPIRY:YYYY-MM-DD` inside a MikroTik
+ * `/ppp/secret` comment so MikroTik RouterOS mirrors Supabase expiry and active package state.
+ */
+export function upsertOrigPkgAndExpiryComment(
+  existingComment: string | undefined | null,
+  params: { profileName?: string | null; expiryYmd?: string | null }
+): string | undefined {
+  let next = String(existingComment || '').trim();
+  const cleanProfile = String(params.profileName || '').trim();
+  const cleanExp = String(params.expiryYmd || '').trim().slice(0, 10);
+  if (cleanProfile) {
+    next = upsertOrigPkgComment(next, cleanProfile);
+  }
+  if (/^\d{4}-\d{2}-\d{2}$/.test(cleanExp)) {
+    next = upsertExpiryComment(next, cleanExp);
+  }
+  return next || undefined;
 }
 
 /**

@@ -23,6 +23,7 @@ import {
   extractOrigPkgFromComment,
   isExpiryOrBlockedProfile,
   resolveExactSubscriberProfile,
+  upsertOrigPkgAndExpiryComment,
   upsertOrigPkgComment,
 } from './mikrotikProfileSync';
 import {
@@ -41,8 +42,17 @@ import {
   addCalendarMonths,
   addOneCalendarMonth,
   computeCalendarMonthRenewalExpiry,
+  computeExactCalendarMonthRechargeExpiry,
   computeInvoiceAnchoredCalendarMonthExpiry,
+  getDaysInCalendarMonth,
 } from './calendarMonth';
+import {
+  buildScheduledAndCreditPermissionsPatch,
+  computeCreditAppliedBilling,
+  readSubscriberCreditBalance,
+  readSubscriberScheduledPlan,
+  readSubscriberScheduledPlanRate,
+} from './planChange';
 
 export const PARENT_FLEET_ROUTER = 'SADDAR FLEET ROUTER';
 
@@ -249,26 +259,67 @@ async function safeUpdatePortalUserFields(
   safeExistingFields: Record<string, any>,
   minimalFields: Record<string, any>
 ): Promise<void> {
-  const { error } = await supabase
-    .from('portal_users')
-    .update(fullFields as any)
-    .eq('id', userId);
+  const working: Record<string, any> = {};
+  for (const [k, v] of Object.entries(fullFields)) {
+    if (v !== undefined) working[k] = v;
+  }
 
-  if (error) {
-    if (isMissingTableOrColumnError(error)) {
-      if (Object.keys(safeExistingFields).length > 0) {
-        const res2 = await supabase
-          .from('portal_users')
-          .update(safeExistingFields as any)
-          .eq('id', userId);
-        if (!res2.error) return;
-      }
-      if (Object.keys(minimalFields).length > 0) {
-        await supabase.from('portal_users').update(minimalFields as any).eq('id', userId);
-      }
-    } else {
+  let lastError: any = null;
+  for (let attempt = 0; attempt < 15; attempt++) {
+    if (Object.keys(working).length === 0) return;
+    const { error } = await supabase
+      .from('portal_users')
+      .update(working as any)
+      .eq('id', userId);
+    if (!error) return;
+    lastError = error;
+
+    const missingCol = extractMissingInvoiceCol(error);
+    if (missingCol && missingCol in working) {
+      delete working[missingCol];
+      continue;
+    }
+    if (!isMissingTableOrColumnError(error)) {
       throw new Error(error.message);
     }
+    break;
+  }
+
+  if (lastError && isMissingTableOrColumnError(lastError)) {
+    if (Object.keys(safeExistingFields).length > 0) {
+      const safeWorking = { ...safeExistingFields };
+      for (let attempt = 0; attempt < 10; attempt++) {
+        if (Object.keys(safeWorking).length === 0) break;
+        const res2 = await supabase
+          .from('portal_users')
+          .update(safeWorking as any)
+          .eq('id', userId);
+        if (!res2.error) return;
+        const missingCol2 = extractMissingInvoiceCol(res2.error);
+        if (missingCol2 && missingCol2 in safeWorking) {
+          delete safeWorking[missingCol2];
+          continue;
+        }
+        break;
+      }
+    }
+    if (Object.keys(minimalFields).length > 0) {
+      const minWithNext = {
+        ...minimalFields,
+        ...(fullFields.next_billing_date !== undefined
+          ? { next_billing_date: fullFields.next_billing_date }
+          : {}),
+      };
+      const resMin = await supabase
+        .from('portal_users')
+        .update(minWithNext as any)
+        .eq('id', userId);
+      if (resMin.error) {
+        await supabase.from('portal_users').update(minimalFields as any).eq('id', userId);
+      }
+    }
+  } else if (lastError) {
+    throw new Error(lastError.message);
   }
 }
 
@@ -854,83 +905,74 @@ export async function restoreSubscriberOnInvoicePaid(
     }
 
     subscriberId = userRecord?.id || null;
-    let fixedAnchorForCalendar: number | undefined = undefined;
-    if (userRecord) {
-      const cycleInfo = resolveSubscriberBillingCycle(
-        userRecord as any,
-        getCachedGlobalSystemSettings()
-      );
-      anchorDay = cycleInfo.cycleDay;
-      if (cycleInfo.mode === 'fixed_day') {
-        fixedAnchorForCalendar = cycleInfo.cycleDay;
-      }
-    }
 
-    // Determine exact new expiry date:
+    // Determine exact new expiry date (+1 Exact Calendar Month rule, NEVER snapping to 1st of month):
     // Priority 1: Explicit Custom Expiry Date from Manual Activate / Recharge date picker
-    // Priority 2: Invoice Due Date anchored recharge (+1 exact calendar month preserving billing cycle)
-    // Priority 3: Standard +1 calendar month renewal (`current_expiry` if active/future else payment date)
+    // Priority 2: Standard Exact +1 Calendar Month rule:
+    //             - Active subscriber with current_expiry >= payment/recharge date -> current_expiry + N months
+    //             - Expired or unset -> payment/recharge date (Asia/Karachi PKT) + N months
     const explicitCustomYmd = extractYmdString(options?.customExpiryDate || undefined);
-    const invoiceDueYmd = extractYmdString(options?.invoiceDueDate || undefined);
     const currentExpiryRaw =
       userRecord?.expiry_date || (userRecord as any)?.next_billing_date || null;
 
     let finalExpiryIso: string;
     if (explicitCustomYmd) {
-      rechargedExpiryYmd = explicitCustomYmd;
-      finalExpiryIso = `${explicitCustomYmd}T14:00:00+05:00`;
+      const exactCustom = computeExactCalendarMonthRechargeExpiry({
+        currentExpiryRaw,
+        referenceDate: rechargeRefDate,
+        customExpiryDate: explicitCustomYmd,
+        months: rechargeMonths,
+      });
+      rechargedExpiryYmd = exactCustom.expiryYmd;
+      finalExpiryIso = exactCustom.expiryIso;
+      anchorDay = exactCustom.billingDay;
       anchoredFromDueDate = null;
       validitySummary = `Custom Expiry -> Valid till ${rechargedExpiryYmd}`;
-    } else if (invoiceDueYmd) {
-      const anchored = isCustomNonMonthlyDays
-        ? computeAnchoredDueDateRechargeExpiry(
-            invoiceDueYmd,
-            rawDaysParam,
-            rechargeRefDate,
-            currentExpiryRaw,
-            fixedAnchorForCalendar
-          )
-        : computeInvoiceAnchoredCalendarMonthExpiry({
-            invoiceDueDateRaw: invoiceDueYmd,
-            currentExpiryRaw,
-            referenceDate: rechargeRefDate,
-            anchorDay: fixedAnchorForCalendar,
-            months: rechargeMonths,
-          });
-      rechargedExpiryYmd = anchored.expiryYmd;
-      finalExpiryIso = anchored.expiryIso;
-      anchoredFromDueDate = anchored.anchoredDueYmd;
-      validitySummary = `Recharged from Due Date ${anchoredFromDueDate} -> Valid till ${rechargedExpiryYmd}`;
+    } else if (isCustomNonMonthlyDays) {
+      const computedDays = compute31DayRechargeExpiry(
+        currentExpiryRaw,
+        rechargeRefDate instanceof Date ? rechargeRefDate : new Date(),
+        rawDaysParam
+      );
+      rechargedExpiryYmd = computedDays.expiryYmd;
+      finalExpiryIso = computedDays.expiryIso;
+      anchorDay = Number(rechargedExpiryYmd.slice(8, 10)) || anchorDay;
+      anchoredFromDueDate = null;
+      validitySummary = `Recharged +${rawDaysParam}d -> Valid till ${rechargedExpiryYmd}`;
     } else {
-      const computed = isCustomNonMonthlyDays
-        ? compute31DayRechargeExpiry(
-            currentExpiryRaw,
-            rechargeRefDate instanceof Date ? rechargeRefDate : new Date(),
-            rawDaysParam,
-            fixedAnchorForCalendar
-          )
-        : computeCalendarMonthRenewalExpiry({
-            currentExpiryRaw,
-            referenceDate: rechargeRefDate,
-            anchorDay: fixedAnchorForCalendar,
-            months: rechargeMonths,
-          });
+      const computed = computeExactCalendarMonthRechargeExpiry({
+        currentExpiryRaw,
+        referenceDate: rechargeRefDate,
+        months: rechargeMonths,
+      });
       rechargedExpiryYmd = computed.expiryYmd;
       finalExpiryIso = computed.expiryIso;
-      anchoredFromDueDate = null;
-      validitySummary = isCustomNonMonthlyDays
-        ? `Recharged +${rawDaysParam}d -> Valid till ${rechargedExpiryYmd}`
-        : `Recharged +${rechargeMonths} Calendar Month${rechargeMonths === 1 ? '' : 's'} -> Valid till ${rechargedExpiryYmd}`;
+      anchorDay = computed.billingDay;
+      anchoredFromDueDate = computed.anchorSource === 'current_expiry' ? computed.baseYmd : null;
+      validitySummary =
+        computed.anchorSource === 'current_expiry'
+          ? `Active expiry ${computed.baseYmd} +${rechargeMonths} Calendar Month${rechargeMonths === 1 ? '' : 's'} -> Valid till ${rechargedExpiryYmd}`
+          : `Recharged +${rechargeMonths} Calendar Month${rechargeMonths === 1 ? '' : 's'} from ${computed.baseYmd} -> Valid till ${rechargedExpiryYmd}`;
     }
 
     // Resolve exact Active Monthly Package Profile:
-    // explicit non-expiry override -> ORIG_PKG comment -> live non-expiry secret -> Supabase original_package_profile -> live profiles
+    // scheduled_plan (when renewing) -> explicit non-expiry override -> ORIG_PKG comment -> live non-expiry secret -> Supabase original_package_profile -> live profiles
+    const scheduledPlan = readSubscriberScheduledPlan(userRecord as any);
+    const scheduledPlanRate = readSubscriberScheduledPlanRate(userRecord as any);
     const explicitProfile = String(options?.selectedProfile || '').trim();
     const origCommentPkg = extractOrigPkgFromComment(
       liveSecret?.comment,
       options?.expiryProfileName
     );
-    if (explicitProfile && !isExpiryOrBlockedProfile(explicitProfile, options?.expiryProfileName)) {
+    if (scheduledPlan && !isExpiryOrBlockedProfile(scheduledPlan, options?.expiryProfileName)) {
+      restoredProfile =
+        resolveExactSubscriberProfile({
+          liveSecret: { ...liveSecret, profile: scheduledPlan },
+          subscriber: userRecord as any,
+          mikrotikProfiles,
+          expiryProfileName: options?.expiryProfileName,
+        }) || scheduledPlan;
+    } else if (explicitProfile && !isExpiryOrBlockedProfile(explicitProfile, options?.expiryProfileName)) {
       restoredProfile =
         resolveExactSubscriberProfile({
           liveSecret: { ...liveSecret, profile: explicitProfile },
@@ -989,11 +1031,12 @@ export async function restoreSubscriberOnInvoicePaid(
     }
 
     // 2. Switch MikroTik secret from Expiry Pool back to Active Monthly Package Profile & disabled='false'
-    //    Preserve ORIG_PKG:<restoredProfile> in comment. Auto-refund reseller wallet if RouterOS fails.
+    //    Preserve ORIG_PKG:<restoredProfile> AND EXPIRY:YYYY-MM-DD in comment. Auto-refund reseller wallet if RouterOS fails.
     const isNonExpiryTarget = !isExpiryOrBlockedProfile(restoredProfile, options?.expiryProfileName);
-    const updatedComment = isNonExpiryTarget
-      ? upsertOrigPkgComment(liveSecret?.comment, restoredProfile)
-      : undefined;
+    const updatedComment = upsertOrigPkgAndExpiryComment(liveSecret?.comment, {
+      profileName: isNonExpiryTarget ? restoredProfile : undefined,
+      expiryYmd: rechargedExpiryYmd,
+    });
 
     const syncRes: any = await syncMikrotikSecretProfile(
       cleanUser,
@@ -1028,8 +1071,20 @@ export async function restoreSubscriberOnInvoicePaid(
         ? options?.expiryProfileName || 'EXPIRED-16-POOL'
         : null);
 
-    // 3. Update Supabase (+1 calendar month prepaid expiry, ACTIVE status, clear grace/suspension, persist active profile)
+    // 3. Update Supabase (+1 calendar month prepaid expiry, ACTIVE status, clear grace/suspension, persist active profile & real billing day, apply & clear scheduled_plan)
     if (userRecord?.id) {
+      const resolvedAppliedRate = scheduledPlan
+        ? scheduledPlanRate && scheduledPlanRate > 0
+          ? scheduledPlanRate
+          : resolvePackageRate(restoredProfile)
+        : undefined;
+      const clearedPerms = scheduledPlan
+        ? buildScheduledAndCreditPermissionsPatch((userRecord as any).permissions, {
+            scheduledPlan: null,
+            scheduledPlanRate: null,
+          })
+        : undefined;
+
       await safeUpdatePortalUserFields(
         userRecord.id,
         {
@@ -1042,11 +1097,19 @@ export async function restoreSubscriberOnInvoicePaid(
           last_restored_at: nowIso,
           expiry_date: finalExpiryIso,
           billing_anchor_day: anchorDay,
+          billing_day: anchorDay,
           next_billing_date: rechargedExpiryYmd,
           original_package_profile: restoredProfile,
           package_name: restoredProfile,
           package_profile_name: restoredProfile,
           package_speed: restoredProfile,
+          ...(scheduledPlan
+            ? {
+                scheduled_plan: null,
+                ...(resolvedAppliedRate ? { package_rate: resolvedAppliedRate, monthly_fee: resolvedAppliedRate, commercial_rate: resolvedAppliedRate } : {}),
+                ...(clearedPerms ? { permissions: clearedPerms } : {}),
+              }
+            : {}),
         },
         {
           account_status: 'ACTIVE',
@@ -1054,8 +1117,11 @@ export async function restoreSubscriberOnInvoicePaid(
           grace_ends_at: null,
           last_restored_at: nowIso,
           expiry_date: finalExpiryIso,
+          billing_anchor_day: anchorDay,
+          next_billing_date: rechargedExpiryYmd,
           original_package_profile: restoredProfile,
           package_profile_name: restoredProfile,
+          ...(clearedPerms ? { permissions: clearedPerms } : {}),
         },
         {
           account_status: 'ACTIVE',
@@ -1225,6 +1291,7 @@ const OPTIONAL_INVOICE_COLS = new Set([
   'assigned_agent',
   'assigned_agent_id',
   'assigned_agent_name',
+  'next_due_date',
 ]);
 
 /**
@@ -1359,6 +1426,8 @@ export async function syncSubscriberPackageAndRestoreIfPaid(params: {
   invoiceNo?: string;
   amountPaid?: number;
   paymentMethod?: string;
+  paymentDate?: string | Date | null;
+  customExpiryDate?: string | null;
   skipAutoWhatsapp?: boolean;
   triggeredBy?: 'ADMIN' | 'AGENT_PAYMENT_SYNC' | 'CRON_2PM';
   activeRouter?: RouterAuthInfo;
@@ -1396,7 +1465,7 @@ export async function syncSubscriberPackageAndRestoreIfPaid(params: {
     const { data: userRow } = await supabase
       .from('portal_users')
       .select(
-        'id, full_name, phone, monthly_fee, expiry_date, next_billing_date, billing_status, account_status, dealer_id, sub_dealer_id, is_suspended'
+        'id, full_name, phone, monthly_fee, expiry_date, next_billing_date, billing_cycle_mode, billing_anchor_day, billing_status, account_status, dealer_id, sub_dealer_id, is_suspended'
       )
       .ilike('username', cleanUser)
       .limit(1)
@@ -1433,9 +1502,20 @@ export async function syncSubscriberPackageAndRestoreIfPaid(params: {
       ) || null;
 
     if (params.isPaid) {
-      const updatedComment = isNonExpiry
-        ? upsertOrigPkgComment(liveSecret?.comment, cleanProfile)
-        : undefined;
+      // Compute exact +1 calendar month recharge validity using active expiry >= paymentDate or paymentDate
+      const recharged = computeExactCalendarMonthRechargeExpiry({
+        currentExpiryRaw:
+          (userRow as any)?.expiry_date || (userRow as any)?.next_billing_date || null,
+        referenceDate: params.paymentDate || new Date(),
+        customExpiryDate: params.customExpiryDate,
+        months: 1,
+      });
+      newExpiryIso = recharged.expiryYmd;
+
+      const updatedComment = upsertOrigPkgAndExpiryComment(liveSecret?.comment, {
+        profileName: isNonExpiry ? cleanProfile : undefined,
+        expiryYmd: recharged.expiryYmd,
+      });
 
       const mkRes: any = await syncMikrotikSecretProfile(
         cleanUser,
@@ -1467,18 +1547,6 @@ export async function syncSubscriberPackageAndRestoreIfPaid(params: {
         };
       }
 
-      // Compute exact +1 calendar month recharge validity (preserving billing day if fixed_day)
-      const cycleInfo = resolveSubscriberBillingCycle(
-        userRow as any,
-        getCachedGlobalSystemSettings()
-      );
-      const recharged = computeCalendarMonthRenewalExpiry({
-        currentExpiryRaw:
-          (userRow as any)?.expiry_date || (userRow as any)?.next_billing_date || null,
-        anchorDay: cycleInfo.mode === 'fixed_day' ? cycleInfo.cycleDay : undefined,
-      });
-      newExpiryIso = recharged.expiryYmd;
-
       if (userRow?.id) {
         subscriberId = String(userRow.id);
         await safeUpdatePortalUserFields(
@@ -1497,6 +1565,8 @@ export async function syncSubscriberPackageAndRestoreIfPaid(params: {
             last_restored_at: nowIso,
             expiry_date: recharged.expiryIso,
             next_billing_date: recharged.expiryYmd,
+            billing_anchor_day: recharged.billingDay,
+            billing_day: recharged.billingDay,
           },
           {
             original_package_profile: isNonExpiry ? cleanProfile : undefined,
@@ -1506,6 +1576,8 @@ export async function syncSubscriberPackageAndRestoreIfPaid(params: {
             grace_ends_at: null,
             last_restored_at: nowIso,
             expiry_date: recharged.expiryIso,
+            billing_anchor_day: recharged.billingDay,
+            next_billing_date: recharged.expiryYmd,
           },
           {
             package_profile_name: cleanProfile,
@@ -1929,35 +2001,27 @@ export async function bulkReceivePayments(params: {
       const clientMatch = portalClients.find(
         (c) => String(c.username || '').trim().toLowerCase() === uname
       );
-      const anchorDay = clientMatch
-        ? computeBillingAnchorDay(clientMatch as any)
-        : invoice.cycle_day || new Date().getDate();
+      const expectedExact = computeExactCalendarMonthRechargeExpiry({
+        currentExpiryRaw:
+          clientMatch?.expiry_date || (clientMatch as any)?.next_billing_date || null,
+        referenceDate: cleanPaymentYmd,
+        months: 1,
+      });
+      const anchorDay = expectedExact.billingDay;
 
-      // Preserve the paid invoice's original due_date for historical audit accuracy;
-      // the subscriber's +1 calendar month validity is updated on portal_users by restoreSubscriberOnInvoicePaid.
-      let { error: invErr } = await supabase
-        .from('invoices')
-        .update({
+      const { error: invErr } = await safeUpdateInvoiceInSupabase(
+        { id: invoice.id, invoiceNo: invoice.invoice_no },
+        {
           status: 'PAID',
           paid_amount: totalAmount,
           payment_date: cleanPaymentYmd,
           paid_at: paymentIso,
+          due_date: expectedExact.expiryYmd,
+          next_due_date: expectedExact.expiryYmd,
           cycle_day: anchorDay,
-        })
-        .eq('id', invoice.id);
-
-      if (invErr && isMissingTableOrColumnError(invErr)) {
-        const retry = await supabase
-          .from('invoices')
-          .update({
-            status: 'PAID',
-            paid_amount: totalAmount,
-            paid_at: paymentIso,
-            cycle_day: anchorDay,
-          })
-          .eq('id', invoice.id);
-        invErr = retry.error;
-      }
+          shifted_to_next_month: false,
+        }
+      );
 
       if (invErr) throw new Error(invErr.message);
 
@@ -2744,7 +2808,7 @@ export async function removeSubscriberGracePeriod(params: {
  */
 export function computeGuardedShiftNextMonthDate(
   baseRaw: string | null | undefined,
-  anchorDay: number,
+  anchorDay?: number | null,
   todayYmd: string = new Date().toISOString().slice(0, 10),
   maxFutureDays: number = MAX_AUTO_DUE_DATE_FUTURE_DAYS
 ): {
@@ -2755,10 +2819,11 @@ export function computeGuardedShiftNextMonthDate(
 } {
   const currentDate = extractYmdString(baseRaw) || todayYmd;
   const maxAllowedDate = getMaxAllowedAutoDueDateYmd(todayYmd, maxFutureDays);
-  let candidate = addCalendarMonthsYmd(currentDate, 1, anchorDay);
+  const resolvedAnchor = anchorDay ?? undefined;
+  let candidate = addCalendarMonthsYmd(currentDate, 1, resolvedAnchor);
   let safety = 0;
   while (candidate <= todayYmd && safety < 24) {
-    candidate = addCalendarMonthsYmd(candidate, 1, anchorDay);
+    candidate = addCalendarMonthsYmd(candidate, 1, resolvedAnchor);
     safety++;
   }
   const allowed = !exceedsMaxAutoFutureDays(candidate, todayYmd, maxFutureDays);
@@ -2798,7 +2863,7 @@ export async function shiftBillToNextMonth(params: {
 
   const uname = String(params.username || '').trim().toLowerCase();
   const nowIso = new Date().toISOString();
-  const todayYmd = nowIso.slice(0, 10);
+  const todayYmd = getTodayPktDateKey();
   const expiryProf = params.expiryProfileName || 'EXPIRED-16-POOL';
   const maxAllowedYmd = getMaxAllowedAutoDueDateYmd(todayYmd, MAX_AUTO_DUE_DATE_FUTURE_DAYS);
 
@@ -2823,9 +2888,10 @@ export async function shiftBillToNextMonth(params: {
     ? String(params.subscriberId)
     : null;
 
-  const anchorDay = userRow
-    ? computeBillingAnchorDay(userRow)
-    : params.targetInvoice?.cycle_day || new Date().getDate();
+  const isExplicitFixed =
+    String((userRow as any)?.billing_cycle_mode || '').toLowerCase() === 'fixed_day';
+  const anchorDayOverride =
+    isExplicitFixed && userRow ? computeBillingAnchorDay(userRow) : undefined;
 
   const invoicesToShift = params.targetInvoice
     ? [params.targetInvoice]
@@ -2843,7 +2909,7 @@ export async function shiftBillToNextMonth(params: {
   for (const inv of invoicesToShift) {
     const check = computeGuardedShiftNextMonthDate(
       inv.due_date || todayYmd,
-      anchorDay,
+      anchorDayOverride,
       todayYmd,
       MAX_AUTO_DUE_DATE_FUTURE_DAYS
     );
@@ -2857,8 +2923,8 @@ export async function shiftBillToNextMonth(params: {
 
   // Fallback validation if invoked without invoices (subscriber-only shift)
   const fallbackCheck = computeGuardedShiftNextMonthDate(
-    params.targetInvoice?.due_date || (userRow as any)?.next_billing_date || userRow?.expiry_date || todayYmd,
-    anchorDay,
+    params.targetInvoice?.due_date || userRow?.expiry_date || (userRow as any)?.next_billing_date || todayYmd,
+    anchorDayOverride,
     todayYmd,
     MAX_AUTO_DUE_DATE_FUTURE_DAYS
   );
@@ -2888,8 +2954,8 @@ export async function shiftBillToNextMonth(params: {
   }
 
   const subCheck = computeGuardedShiftNextMonthDate(
-    (userRow as any)?.next_billing_date || userRow?.expiry_date || params.targetInvoice?.due_date || todayYmd,
-    anchorDay,
+    userRow?.expiry_date || (userRow as any)?.next_billing_date || params.targetInvoice?.due_date || todayYmd,
+    anchorDayOverride,
     todayYmd,
     MAX_AUTO_DUE_DATE_FUTURE_DAYS
   );
@@ -2931,7 +2997,7 @@ export async function shiftBillToNextMonth(params: {
         grace_ends_at: null,
         billing_status: 'ACTIVE',
         account_status: 'ACTIVE',
-        billing_anchor_day: anchorDay,
+        billing_anchor_day: anchorDayOverride ?? (Number(finalNextDate.slice(8, 10)) || 1),
         next_billing_date: finalNextDate,
         expiry_date: finalExpiryIso,
         last_restored_at: nowIso,
@@ -3139,7 +3205,10 @@ export async function generateNextMonthBillOnShift(params: {
     targetDueDateYmd: newDueDate,
   });
 
+  const scheduledPlan = readSubscriberScheduledPlan(subscriber);
+  const scheduledPlanRate = readSubscriberScheduledPlanRate(subscriber);
   const packageName =
+    scheduledPlan ||
     String(
       subscriber?.original_package_profile ||
         subscriber?.package_profile_name ||
@@ -3148,14 +3217,29 @@ export async function generateNextMonthBillOnShift(params: {
         inv.package_profile ||
         inv.package_name ||
         'Fiber Broadband'
-    ).trim() || 'Fiber Broadband';
+    ).trim() ||
+    'Fiber Broadband';
 
-  const monthlyAmount =
-    Number(subscriber?.monthly_fee) > 0
-      ? Math.round(Number(subscriber?.monthly_fee))
-      : Number(inv.amount) > 0
-      ? Math.round(Number(inv.amount))
-      : resolvePackageRate(packageName);
+  const baseMonthlyAmount = scheduledPlan
+    ? scheduledPlanRate && scheduledPlanRate > 0
+      ? scheduledPlanRate
+      : resolvePackageRate(scheduledPlan)
+    : Number((subscriber as any)?.package_rate) > 0
+      ? Math.round(Number((subscriber as any).package_rate))
+      : Number(subscriber?.monthly_fee) > 0
+        ? Math.round(Number(subscriber?.monthly_fee))
+        : Number(inv.amount) > 0
+          ? Math.round(Number(inv.amount))
+          : resolvePackageRate(packageName);
+
+  const rawDiscount = resolveSubscriberDiscountAmount(subscriber as any);
+  const netBeforeCredit = Math.max(0, baseMonthlyAmount - rawDiscount);
+  const availableCredit = readSubscriberCreditBalance(subscriber);
+  const { creditApplied, finalPayable: monthlyAmount, remainingCredit } =
+    computeCreditAppliedBilling({
+      netBillAmount: netBeforeCredit,
+      creditBalance: availableCredit,
+    });
 
   const subscriberId: string | null =
     subscriber?.id &&
@@ -3171,10 +3255,15 @@ export async function generateNextMonthBillOnShift(params: {
   const compactYm = targetYearMonth.replace('-', '');
   const invoiceNo = `INV-${compactYm}-${Math.floor(1000 + Math.random() * 9000)}`;
 
-  const notesText =
-    previousUnpaidBalance > 0
-      ? `Next-month bill (${billingMonthLabel}) generated via Shift +1M from #${inv.invoice_no}. Previous unpaid balance: Rs. ${Math.round(previousUnpaidBalance).toLocaleString()}.`
-      : `Next-month bill (${billingMonthLabel}) generated via Shift +1M from #${inv.invoice_no}.`;
+  const extraNotes: string[] = [];
+  if (scheduledPlan) extraNotes.push(`Scheduled plan applied: ${scheduledPlan}.`);
+  if (creditApplied > 0) extraNotes.push(`Credit Balance Applied: -Rs. ${creditApplied.toLocaleString()}.`);
+  if (previousUnpaidBalance > 0) {
+    extraNotes.push(`Previous unpaid balance: Rs. ${Math.round(previousUnpaidBalance).toLocaleString()}.`);
+  }
+  const notesText = `Next-month bill (${billingMonthLabel}) generated via Shift +1M from #${inv.invoice_no}.${
+    extraNotes.length > 0 ? ' ' + extraNotes.join(' ') : ''
+  }`;
 
   const { data: insertedRow, error: insertError } = await safeInsertInvoiceInSupabase({
     invoice_no: invoiceNo,
@@ -3183,8 +3272,14 @@ export async function generateNextMonthBillOnShift(params: {
     assigned_agent_id: assignedAgentId,
     assigned_agent_name: assignedAgentName,
     amount: monthlyAmount,
+    base_amount: baseMonthlyAmount,
+    discount_amount: rawDiscount + creditApplied,
+    net_amount: monthlyAmount,
     paid_amount: 0,
-    status: 'DUE',
+    status: monthlyAmount === 0 && creditApplied > 0 ? 'PAID' : 'DUE',
+    ...(monthlyAmount === 0 && creditApplied > 0
+      ? { payment_date: todayYmd, paid_at: nowIso }
+      : {}),
     due_date: newDueDate,
     billing_month: billingMonthLabel,
     cycle_day: anchorDay,
@@ -3209,6 +3304,21 @@ export async function generateNextMonthBillOnShift(params: {
       whatsappSent: false,
       error: insertError.message || 'Failed to insert next month invoice into Supabase.',
     };
+  }
+
+  if (creditApplied > 0 && subscriberId) {
+    const nextPerms = buildScheduledAndCreditPermissionsPatch(subscriber?.permissions, {
+      creditBalance: remainingCredit,
+    });
+    await safeUpdatePortalUserFields(
+      subscriberId,
+      {
+        credit_balance: remainingCredit,
+        permissions: nextPerms,
+      },
+      { permissions: nextPerms },
+      { permissions: nextPerms }
+    ).catch(() => {});
   }
 
   // Record audit log entry (non-blocking)
@@ -3363,15 +3473,13 @@ function resolveCandidateExpiryYmdClient(sub: Record<string, any>, todayYmd: str
   const rawDay = Number(sub.billing_day ?? sub.billing_anchor_day);
   if (Number.isFinite(rawDay) && rawDay >= 1 && rawDay <= 31) {
     const [ty, tm, td] = todayYmd.split('-').map(Number);
-    const clampedDay = Math.min(28, Math.max(1, Math.round(rawDay)));
-    if (clampedDay >= td - 2) {
-      return `${ty}-${String(tm).padStart(2, '0')}-${String(clampedDay).padStart(2, '0')}`;
+    const maxThis = getDaysInCalendarMonth(ty, tm);
+    const clampedThis = Math.min(maxThis, Math.max(1, Math.round(rawDay)));
+    const candidateThis = `${ty}-${String(tm).padStart(2, '0')}-${String(clampedThis).padStart(2, '0')}`;
+    if (clampedThis >= td - 2) {
+      return candidateThis;
     }
-    const nextMonthDate = new Date(Date.UTC(ty, tm, clampedDay));
-    return `${nextMonthDate.getUTCFullYear()}-${String(nextMonthDate.getUTCMonth() + 1).padStart(
-      2,
-      '0'
-    )}-${String(nextMonthDate.getUTCDate()).padStart(2, '0')}`;
+    return addOneCalendarMonth(candidateThis, Math.round(rawDay));
   }
   return null;
 }
@@ -3504,11 +3612,11 @@ export async function runFiveDayPreExpiryAutoBillingClient(options?: {
 
     const globalSettings = getCachedGlobalSystemSettings();
     const cycleInfo = resolveSubscriberBillingCycle(sub as any, globalSettings);
-    const anchorDay = cycleInfo.cycleDay;
+    const anchorDay = Number(expiryYmd.slice(8, 10)) || cycleInfo.cycleDay;
     let alignedDueYmd = expiryYmd;
-    if (cycleInfo.mode === 'fixed_day') {
+    if (cycleInfo.mode === 'fixed_day' && String((sub as any).billing_cycle_mode || '').toLowerCase() === 'fixed_day') {
       const [eyNum, emNum] = expiryYmd.split('-').map(Number);
-      const candidateFixed = buildCycleDateString(eyNum, Math.max(0, (emNum || 1) - 1), anchorDay);
+      const candidateFixed = buildCycleDateString(eyNum, Math.max(0, (emNum || 1) - 1), cycleInfo.cycleDay);
       alignedDueYmd = candidateFixed >= todayYmd ? candidateFixed : expiryYmd;
     }
 
@@ -3529,29 +3637,44 @@ export async function runFiveDayPreExpiryAutoBillingClient(options?: {
       continue;
     }
 
+    const scheduledPlan = readSubscriberScheduledPlan(sub as any);
+    const scheduledPlanRate = readSubscriberScheduledPlanRate(sub as any);
     const pkgName =
+      scheduledPlan ||
       String(
         sub.original_package_profile ||
           sub.package_profile_name ||
           sub.package_name ||
           sub.package_speed ||
           'Fiber Broadband'
-      ).trim() || 'Fiber Broadband';
+      ).trim() ||
+      'Fiber Broadband';
 
-    const baseRate =
-      Number(sub.commercial_rate) > 0
-        ? Number(sub.commercial_rate)
-        : Number(sub.monthly_fee) > 0
-          ? Number(sub.monthly_fee)
-          : resolvePackageRate(pkgName);
+    const baseRate = scheduledPlan
+      ? scheduledPlanRate && scheduledPlanRate > 0
+        ? scheduledPlanRate
+        : resolvePackageRate(scheduledPlan)
+      : Number((sub as any).package_rate) > 0
+        ? Number((sub as any).package_rate)
+        : Number(sub.commercial_rate) > 0
+          ? Number(sub.commercial_rate)
+          : Number(sub.monthly_fee) > 0
+            ? Number(sub.monthly_fee)
+            : resolvePackageRate(pkgName);
     if (baseRate <= 0) continue;
 
     const rawDiscount = resolveSubscriberDiscountAmount(sub as any);
-    const { baseAmount, discountAmount, netAmount: finalPayable } = computeNetBillingAmounts(
+    const { baseAmount, discountAmount, netAmount: netBeforeCredit } = computeNetBillingAmounts(
       baseRate,
       rawDiscount
     );
-    if (finalPayable <= 0) continue;
+    if (netBeforeCredit <= 0) continue;
+
+    const availableCredit = readSubscriberCreditBalance(sub as any);
+    const { creditApplied, finalPayable, remainingCredit } = computeCreditAppliedBilling({
+      netBillAmount: netBeforeCredit,
+      creditBalance: availableCredit,
+    });
 
     const compactYm = alignedDueYmd.slice(0, 7).replace('-', '');
     const invoiceNo = `INV-${compactYm}-${Math.floor(1000 + Math.random() * 9000)}`;
@@ -3563,10 +3686,12 @@ export async function runFiveDayPreExpiryAutoBillingClient(options?: {
       targetDueDateYmd: alignedDueYmd,
     });
 
+    const noteParts: string[] = [];
+    if (scheduledPlan) noteParts.push(`Scheduled plan applied: ${scheduledPlan}.`);
+    if (creditApplied > 0) noteParts.push(`Credit Applied: -Rs. ${creditApplied.toLocaleString()}.`);
+    if (previousArrears > 0) noteParts.push(`Previous unpaid balance: Rs. ${previousArrears.toLocaleString()}.`);
     const autoNotes =
-      previousArrears > 0
-        ? `Auto-generated pre-expiry cycle bill. Previous unpaid balance: Rs. ${previousArrears.toLocaleString()}.`
-        : undefined;
+      noteParts.length > 0 ? `Auto-generated pre-expiry cycle bill. ${noteParts.join(' ')}` : undefined;
 
     const { error } = await safeInsertInvoiceInSupabase({
       invoice_no: invoiceNo,
@@ -3575,11 +3700,14 @@ export async function runFiveDayPreExpiryAutoBillingClient(options?: {
       assigned_agent_name: null,
       amount: finalPayable,
       base_amount: baseAmount,
-      discount_amount: discountAmount,
+      discount_amount: discountAmount + creditApplied,
       net_amount: finalPayable,
       auto_generated: true,
       paid_amount: 0,
-      status: 'DUE',
+      status: finalPayable === 0 && creditApplied > 0 ? 'PAID' : 'DUE',
+      ...(finalPayable === 0 && creditApplied > 0
+        ? { payment_date: todayYmd, paid_at: nowIso }
+        : {}),
       due_date: alignedDueYmd,
       cycle_day: anchorDay,
       package_profile: pkgName,
@@ -3589,6 +3717,21 @@ export async function runFiveDayPreExpiryAutoBillingClient(options?: {
       notes: autoNotes,
       created_at: nowIso,
     });
+
+    if (!error && creditApplied > 0 && sub.id) {
+      const nextPerms = buildScheduledAndCreditPermissionsPatch((sub as any).permissions, {
+        creditBalance: remainingCredit,
+      });
+      await safeUpdatePortalUserFields(
+        sub.id,
+        {
+          credit_balance: remainingCredit,
+          permissions: nextPerms,
+        },
+        { permissions: nextPerms },
+        { permissions: nextPerms }
+      ).catch(() => {});
+    }
 
     if (error) {
       failed++;

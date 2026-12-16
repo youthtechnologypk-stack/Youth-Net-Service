@@ -269,6 +269,9 @@ export interface SupabasePortalUser {
   package_volume_gb?: number | null;
   monthly_fee?: number | null;
   commercial_rate?: number | null;
+  package_rate?: number | null;
+  scheduled_plan?: string | null;
+  credit_balance?: number | null;
   discount_amount?: number | null;
   onu_device_model?: string | null;
   onu_mac?: string | null;

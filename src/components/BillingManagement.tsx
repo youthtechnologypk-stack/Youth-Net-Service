@@ -58,6 +58,8 @@ import {
   safeUpdateInvoiceInSupabase,
   shiftBillToNextMonth,
 } from '../lib/billingAndNetwork';
+import { computeExactCalendarMonthRechargeExpiry } from '../lib/calendarMonth';
+import { getTodayPktDateKey, toPktDateKey } from '../lib/dateFilter';
 import {
   formatShortGraceDate,
   getSubscriberGraceUntilIso,
@@ -785,9 +787,24 @@ export const BillingManagement: React.FC<BillingManagementProps> = ({
     if (!perms.collect_fee) return;
     const rcptNumber = `RCPT-${invoice.invoiceNumber.replace('INV-', '')}-${Date.now().toString().slice(-4)}`;
 
+    const custNameKey = (invoice?.customerName || '').toLowerCase();
+    const linkedCust = customerMap.get(invoice?.customerId) || (custNameKey ? customerMap.get(custNameKey) : undefined);
+    const portalSub = resolvePortalClientForInvoice(invoice);
+    const targetUsername =
+      linkedCust?.pppoeUsername ||
+      portalSub?.username ||
+      (invoice?.customerName && !invoice.customerName.includes(' ') ? invoice.customerName : '');
+    const cleanPaidYmd = toPktDateKey(details.paidAt) || getTodayPktDateKey();
+    const expectedPaidExact = computeExactCalendarMonthRechargeExpiry({
+      currentExpiryRaw: portalSub?.expiry_date || (portalSub as any)?.next_billing_date || linkedCust?.expiryDate || null,
+      referenceDate: cleanPaidYmd,
+      months: 1,
+    });
+
     updateInvoice(invoice.id, {
       status: 'paid',
       paidAt: details.paidAt,
+      dueDate: expectedPaidExact.expiryYmd,
       totalAmount: details.amount,
       paymentMethod: details.paymentMethod,
       agentName: details.collectorName,
@@ -796,14 +813,6 @@ export const BillingManagement: React.FC<BillingManagementProps> = ({
       whatsappNoticeSent: Boolean(details.sendWhatsAppReceipt),
       whatsappNoticeTimestamp: details.sendWhatsAppReceipt ? new Date().toISOString() : undefined,
     });
-
-    const custNameKey = (invoice?.customerName || '').toLowerCase();
-    const linkedCust = customerMap.get(invoice?.customerId) || (custNameKey ? customerMap.get(custNameKey) : undefined);
-    const portalSub = resolvePortalClientForInvoice(invoice);
-    const targetUsername =
-      linkedCust?.pppoeUsername ||
-      portalSub?.username ||
-      (invoice?.customerName && !invoice.customerName.includes(' ') ? invoice.customerName : '');
 
     if (details.sendWhatsAppReceipt) {
       whatsappBusinessService
@@ -830,7 +839,11 @@ export const BillingManagement: React.FC<BillingManagementProps> = ({
         {
           status: 'PAID',
           paid_amount: details.amount,
-          paid_at: new Date().toISOString(),
+          payment_date: cleanPaidYmd,
+          paid_at: details.paidAt || new Date().toISOString(),
+          due_date: expectedPaidExact.expiryYmd,
+          next_due_date: expectedPaidExact.expiryYmd,
+          cycle_day: expectedPaidExact.billingDay,
           payment_method: String(details.paymentMethod || 'CASH').toUpperCase(),
           shifted_to_next_month: false,
         }
@@ -840,9 +853,22 @@ export const BillingManagement: React.FC<BillingManagementProps> = ({
             triggeredBy: 'ADMIN',
             invoiceNo: invoice.invoiceNumber,
             invoiceDueDate: invoice.dueDate || null,
+            paymentDate: cleanPaidYmd,
+            paymentMethod: String(details.paymentMethod || 'CASH'),
             amountPaid: details.amount,
             notes: `NOC Studio payment recorded for Invoice #${invoice.invoiceNumber}`,
-          }).then(() => {
+          }).then((restoreRes) => {
+            if (restoreRes?.newExpiryIso && restoreRes.newExpiryIso !== expectedPaidExact.expiryYmd) {
+              updateInvoice(invoice.id, { dueDate: restoreRes.newExpiryIso });
+              void safeUpdateInvoiceInSupabase(
+                { id: invoice.id, invoiceNo: invoice.invoiceNumber },
+                {
+                  due_date: restoreRes.newExpiryIso,
+                  next_due_date: restoreRes.newExpiryIso,
+                  cycle_day: Number(restoreRes.newExpiryIso.slice(8, 10)) || expectedPaidExact.billingDay,
+                }
+              );
+            }
             void fetchPortalClients();
           });
         } else {

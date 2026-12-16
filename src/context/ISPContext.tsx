@@ -4469,6 +4469,9 @@ export const ISPProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     const appliedProfile = restoreRes.restoredProfile || targetProfile || 'default';
 
     // Update local React state so UI reflects ACTIVE status & new validity immediately
+    const newBillingDay = /^\d{4}-\d{2}-\d{2}/.test(String(newExpDate || ''))
+      ? Number(String(newExpDate).slice(8, 10))
+      : undefined;
     setCustomers((prev) =>
       prev.map((c) =>
         (c?.pppoeUsername || '').toLowerCase() === cleanUsername
@@ -4476,6 +4479,7 @@ export const ISPProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
               ...c,
               status: 'active',
               expiryDate: newExpDate,
+              billingDay: newBillingDay || c.billingDay,
               validityDays: isCustomDayOverride ? Number(additionalDays) : 30,
             }
           : c

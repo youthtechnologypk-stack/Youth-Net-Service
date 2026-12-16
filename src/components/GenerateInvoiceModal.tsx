@@ -27,9 +27,12 @@ import { supabase, SupabasePortalUser } from '../services/supabaseClient';
 import {
   addCalendarMonthDateString,
   fetchLiveMikrotikProfilesAndSecrets,
+  restoreSubscriberOnInvoicePaid,
   safeInsertInvoiceInSupabase,
   syncSubscriberPackageAndRestoreIfPaid,
 } from '../lib/billingAndNetwork';
+import { computeExactCalendarMonthRechargeExpiry } from '../lib/calendarMonth';
+import { getTodayPktDateKey, pktYmdToIsoTimestamp } from '../lib/dateFilter';
 import {
   buildLiveMikrotikPlanOptions,
   resolvePreselectedInvoiceProfile,
@@ -429,6 +432,21 @@ export const GenerateInvoiceModal: React.FC<GenerateInvoiceModalProps> = ({
       created_by_id: matchedPortalSub?.created_by_id ?? null,
     });
 
+    const cleanPayYmd = getTodayPktDateKey();
+    const paidIso = pktYmdToIsoTimestamp(cleanPayYmd);
+    const paidComputedExpiry =
+      status === 'paid'
+        ? computeExactCalendarMonthRechargeExpiry({
+            currentExpiryRaw:
+              (matchedPortalSub as any)?.expiry_date ||
+              (matchedPortalSub as any)?.next_billing_date ||
+              selectedSub?.expiryDate ||
+              null,
+            referenceDate: cleanPayYmd,
+            months: 1,
+          }).expiryYmd
+        : dueDate;
+
     const newInvoice: Invoice = {
       id: `inv-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       invoiceNumber: finalInvoiceNumber,
@@ -443,9 +461,9 @@ export const GenerateInvoiceModal: React.FC<GenerateInvoiceModalProps> = ({
       discountAmount: 0,
       totalAmount: Number(totalAmount),
       status: status,
-      dueDate: dueDate,
+      dueDate: paidComputedExpiry,
       issuedAt: new Date().toISOString(),
-      paidAt: status === 'paid' ? new Date().toISOString() : undefined,
+      paidAt: status === 'paid' ? paidIso : undefined,
       paymentMethod: status === 'paid' ? paymentMethod : undefined,
       receiptNumber: status === 'paid' ? `RCPT-${finalInvoiceNumber.replace('INV-', '')}` : undefined,
       whatsappNoticeSent: Boolean(sendWhatsApp),
@@ -506,10 +524,13 @@ export const GenerateInvoiceModal: React.FC<GenerateInvoiceModalProps> = ({
           assigned_agent_id: assignedAgentId || null,
           assigned_agent_name: selectedAgent ? selectedAgent.full_name : null,
           amount: Number(totalAmount) || 0,
-          due_date: dueDate,
+          due_date: paidComputedExpiry,
+          ...(status === 'paid' ? { next_due_date: paidComputedExpiry } : {}),
           status: status === 'paid' ? 'PAID' : 'DUE',
-          cycle_day: dueDate ? Number(dueDate.split('-')[2]) || new Date().getDate() : new Date().getDate(),
-          paid_at: status === 'paid' ? new Date().toISOString() : null,
+          cycle_day: paidComputedExpiry
+            ? Number(paidComputedExpiry.split('-')[2]) || new Date().getDate()
+            : new Date().getDate(),
+          ...(status === 'paid' ? { payment_date: cleanPayYmd, paid_at: paidIso } : { paid_at: null }),
           created_at: new Date().toISOString(),
           ...ownershipStamp,
           ...(cleanProfile ? { package_profile: cleanProfile, package_name: cleanProfile } : {}),
@@ -522,9 +543,21 @@ export const GenerateInvoiceModal: React.FC<GenerateInvoiceModalProps> = ({
             selectedProfile: cleanProfile,
             isPaid: status === 'paid',
             invoiceNo: finalInvoiceNumber,
+            paymentDate: cleanPayYmd,
             triggeredBy: 'ADMIN',
             activeRouter,
             preloadedSecrets: liveMikrotikSecrets,
+          });
+        } else if (status === 'paid') {
+          await restoreSubscriberOnInvoicePaid(subUsername, {
+            triggeredBy: 'ADMIN',
+            invoiceNo: finalInvoiceNumber,
+            invoiceDueDate: dueDate || null,
+            paymentDate: cleanPayYmd,
+            paymentMethod,
+            amountPaid: Number(totalAmount) || 0,
+            activeRouter,
+            skipAutoWhatsapp: true,
           });
         }
       } catch (err: any) {

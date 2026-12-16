@@ -41,7 +41,14 @@ import {
   SupabasePaymentAccount,
   SupabaseWhatsappBillingConfig,
 } from '../services/supabaseClient';
-import { restoreSubscriberOnInvoicePaid, addCalendarMonthDateString } from '../lib/billingAndNetwork';
+import {
+  restoreSubscriberOnInvoicePaid,
+  safeUpdateInvoiceInSupabase,
+} from '../lib/billingAndNetwork';
+import {
+  computeExactCalendarMonthRechargeExpiry,
+  previewNextCalendarMonthExpiry,
+} from '../lib/calendarMonth';
 import { normalizePaymentTransactionMode } from '../lib/ledgerCanonical';
 import { dispatchDualPaymentReceiptWhatsApp } from '../lib/whatsappRouting';
 import {
@@ -122,7 +129,20 @@ export const FieldAgentPortal: React.FC<FieldAgentPortalProps> = ({
   const [agentCashTransactions, setAgentCashTransactions] = useState<SupabaseAgentCashTransaction[]>([]);
   const [assignedTickets, setAssignedTickets] = useState<SupabaseTicket[]>([]);
   const [assignedInvoices, setAssignedInvoices] = useState<SupabaseInvoice[]>([]);
-  const [subscriberDirectory, setSubscriberDirectory] = useState<Record<string, { phone?: string; address?: string; full_name?: string; area?: string; package_speed?: string }>>({});
+  const [subscriberDirectory, setSubscriberDirectory] = useState<
+    Record<
+      string,
+      {
+        phone?: string;
+        address?: string;
+        full_name?: string;
+        area?: string;
+        package_speed?: string;
+        expiry_date?: string | null;
+        next_billing_date?: string | null;
+      }
+    >
+  >({});
   const [paymentAccounts, setPaymentAccounts] = useState<SupabasePaymentAccount[]>([]);
   const [whatsappConfig, setWhatsappConfig] = useState<SupabaseWhatsappBillingConfig>(() => getDefaultWhatsappConfig());
   const [lastCollectedReceipt, setLastCollectedReceipt] = useState<{
@@ -266,7 +286,7 @@ export const FieldAgentPortal: React.FC<FieldAgentPortalProps> = ({
           .order('created_at', { ascending: false }),
         supabase
           .from('portal_users')
-          .select('username, full_name, phone, address, area, package_speed')
+          .select('username, full_name, phone, address, area, package_speed, expiry_date, next_billing_date')
           .eq('role', 'CLIENT'),
         fetchPaymentAccounts(),
         fetchWhatsappBillingConfig(),
@@ -293,7 +313,18 @@ export const FieldAgentPortal: React.FC<FieldAgentPortalProps> = ({
 
       const rawInvoices = (agentInvoices as SupabaseInvoice[]) || assignedInvoices;
 
-      let lookup: Record<string, { phone?: string; address?: string; full_name?: string; area?: string; package_speed?: string }> = subscriberDirectory;
+      let lookup: Record<
+        string,
+        {
+          phone?: string;
+          address?: string;
+          full_name?: string;
+          area?: string;
+          package_speed?: string;
+          expiry_date?: string | null;
+          next_billing_date?: string | null;
+        }
+      > = subscriberDirectory;
       if (clientRows && Array.isArray(clientRows)) {
         const freshLookup: typeof lookup = {};
         clientRows.forEach((c: any) => {
@@ -305,6 +336,8 @@ export const FieldAgentPortal: React.FC<FieldAgentPortalProps> = ({
               full_name: c.full_name || '',
               area: c.area || '',
               package_speed: c.package_speed || '',
+              expiry_date: c.expiry_date || null,
+              next_billing_date: c.next_billing_date || null,
             };
           }
         });
@@ -510,11 +543,23 @@ export const FieldAgentPortal: React.FC<FieldAgentPortalProps> = ({
     const newStatus: 'PAID' | 'PARTIAL' = remaining <= 0 ? 'PAID' : 'PARTIAL';
     const finalPaidAmount = remaining <= 0 ? totalAmount : newPaidTotal;
     const nowIso = payIso;
-    const anchorDay = inv.cycle_day && inv.cycle_day >= 1 && inv.cycle_day <= 31 ? inv.cycle_day : new Date().getDate();
+    const subKeyPre = (inv.subscriber_username || '').trim().toLowerCase();
+    const subDirMatch = subscriberDirectory[subKeyPre];
+    const customerMatchPre = customers.find((c) => c.pppoeUsername?.toLowerCase() === subKeyPre);
+    const exactNext = computeExactCalendarMonthRechargeExpiry({
+      currentExpiryRaw:
+        subDirMatch?.expiry_date ||
+        subDirMatch?.next_billing_date ||
+        customerMatchPre?.expiryDate ||
+        null,
+      referenceDate: cleanPayYmd,
+      months: 1,
+    });
+    const anchorDay = exactNext.billingDay;
     const nextExpiryDate =
       newStatus === 'PAID'
-        ? addCalendarMonthDateString(new Date(), anchorDay)
-        : inv.due_date || addCalendarMonthDateString(new Date(), anchorDay);
+        ? exactNext.expiryYmd
+        : inv.due_date || exactNext.expiryYmd;
     const effectiveAgentId = resolvedAgentIdRef.current || currentUser.id;
 
     const applyOptimisticAndReceipt = (offlineSaved: boolean) => {
@@ -533,8 +578,12 @@ export const FieldAgentPortal: React.FC<FieldAgentPortalProps> = ({
                 ...row,
                 paid_amount: finalPaidAmount,
                 status: newStatus,
+                payment_date: cleanPayYmd,
                 paid_at: newStatus === 'PAID' ? nowIso : row.paid_at || null,
-                due_date: newStatus === 'PAID' ? nextExpiryDate : row.due_date,
+                cycle_day: anchorDay,
+                ...(newStatus === 'PAID'
+                  ? { due_date: nextExpiryDate, next_due_date: nextExpiryDate }
+                  : {}),
               }
             : row
         )
@@ -584,32 +633,26 @@ export const FieldAgentPortal: React.FC<FieldAgentPortalProps> = ({
         return;
       }
 
-      // 1. Update invoice in Supabase: status, paid_amount, payment_date, paid_at (preserve historical due_date)
-      const invoiceUpdateData: Partial<SupabaseInvoice> = {
+      // 1. Update invoice in Supabase: status, paid_amount, payment_date, paid_at, and exact +1 calendar month due_date/next_due_date on PAID
+      const invoiceUpdateData: Partial<SupabaseInvoice> & Record<string, any> = {
         status: newStatus,
         paid_amount: finalPaidAmount,
         payment_date: cleanPayYmd,
         paid_at: newStatus === 'PAID' ? payIso : (inv.paid_at || payIso),
         cycle_day: anchorDay,
+        ...(newStatus === 'PAID'
+          ? {
+              due_date: nextExpiryDate,
+              next_due_date: nextExpiryDate,
+              shifted_to_next_month: false,
+            }
+          : {}),
       };
 
-      let { error: invErr } = await supabase
-        .from('invoices')
-        .update(invoiceUpdateData)
-        .eq('id', inv.id);
-
-      if (invErr && isMissingTableOrColumnError(invErr)) {
-        const retry = await supabase
-          .from('invoices')
-          .update({
-            status: newStatus,
-            paid_amount: finalPaidAmount,
-            paid_at: invoiceUpdateData.paid_at,
-            cycle_day: anchorDay,
-          })
-          .eq('id', inv.id);
-        invErr = retry.error;
-      }
+      const { error: invErr } = await safeUpdateInvoiceInSupabase(
+        { id: inv.id, invoiceNo: inv.invoice_no },
+        invoiceUpdateData
+      );
 
       if (invErr) throw invErr;
 
@@ -628,7 +671,30 @@ export const FieldAgentPortal: React.FC<FieldAgentPortalProps> = ({
           paymentMethod: 'Cash Handover',
           skipAutoWhatsapp: true,
         });
-        if (restoreRes.newExpiryIso) rechargedExpiryYmd = restoreRes.newExpiryIso;
+        if (restoreRes.newExpiryIso) {
+          rechargedExpiryYmd = restoreRes.newExpiryIso;
+          if (restoreRes.newExpiryIso !== nextExpiryDate) {
+            void safeUpdateInvoiceInSupabase(
+              { id: inv.id, invoiceNo: inv.invoice_no },
+              {
+                due_date: restoreRes.newExpiryIso,
+                next_due_date: restoreRes.newExpiryIso,
+                cycle_day: Number(restoreRes.newExpiryIso.slice(8, 10)) || anchorDay,
+              }
+            ).catch(() => {});
+            setAssignedInvoices((prev) =>
+              prev.map((row) =>
+                row.id === inv.id
+                  ? {
+                      ...row,
+                      due_date: restoreRes.newExpiryIso!,
+                      next_due_date: restoreRes.newExpiryIso!,
+                    }
+                  : row
+              )
+            );
+          }
+        }
         if (restoreRes.restoredProfile) restoredProfileName = restoreRes.restoredProfile;
         if (restoreRes.anchoredFromDueDate !== undefined) {
           anchoredDueDateYmd = restoreRes.anchoredFromDueDate;
@@ -1709,6 +1775,26 @@ export const FieldAgentPortal: React.FC<FieldAgentPortalProps> = ({
                     onChange={(e) => setCollectionPaymentDate(e.target.value)}
                     className="w-full px-3 py-1.5 bg-slate-900 border border-emerald-700/70 rounded-lg text-emerald-200 font-mono text-sm focus:outline-none focus:border-emerald-500"
                   />
+                  {willBeFullyPaid && (() => {
+                    const subKey = (selectedInvForCollection.subscriber_username || '').trim().toLowerCase();
+                    const subDir = subscriberDirectory[subKey];
+                    const cust = customers.find((c) => c.pppoeUsername?.toLowerCase() === subKey);
+                    const previewExp = previewNextCalendarMonthExpiry({
+                      currentExpiryRaw:
+                        subDir?.expiry_date ||
+                        subDir?.next_billing_date ||
+                        cust?.expiryDate ||
+                        null,
+                      referenceDate: collectionPaymentDate || getTodayPktDateKey(),
+                      months: 1,
+                    });
+                    return (
+                      <div className="mt-1.5 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-emerald-950/70 border border-emerald-700/60 text-[11px] font-mono text-emerald-300">
+                        <Calendar className="w-3 h-3 shrink-0" />
+                        <span>New Expiry Date: <strong className="text-white">{previewExp.expiryYmd}</strong> (+1 Calendar Month)</span>
+                      </div>
+                    );
+                  })()}
                 </div>
 
                 <div className="p-2.5 bg-emerald-950/40 border border-emerald-900/60 rounded-lg text-[11px] text-emerald-300 flex items-center gap-2">

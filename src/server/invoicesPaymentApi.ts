@@ -11,7 +11,16 @@ import {
   pktYmdToIsoTimestamp,
   toPktDateKey,
 } from '../lib/dateFilter.ts';
-import { addOneCalendarMonth } from '../lib/calendarMonth.ts';
+import {
+  addOneCalendarMonth,
+  computeExactCalendarMonthRechargeExpiry,
+} from '../lib/calendarMonth.ts';
+import {
+  buildScheduledAndCreditPermissionsPatch,
+  readSubscriberScheduledPlan,
+  readSubscriberScheduledPlanRate,
+} from '../lib/planChange.ts';
+import { lookupPackageTariffPrice } from '../lib/packageTariffs.ts';
 
 let cachedWorkingDb: SupabaseClient | null = null;
 
@@ -94,6 +103,7 @@ const SERVER_OPTIONAL_INVOICE_COLS = new Set([
   'sub_dealer_id',
   'created_by_id',
   'tenant_id',
+  'next_due_date',
 ]);
 
 export async function safeUpdateInvoiceRowAdaptive(
@@ -451,18 +461,111 @@ export function registerInvoicesPaymentApi(app: Express, primaryDb: SupabaseClie
       const newStatus: 'PAID' | 'PARTIAL' = remainingAfter <= 0 ? 'PAID' : 'PARTIAL';
       const finalPaidAmount = remainingAfter <= 0 ? totalAmount : newPaidTotal;
 
+      let nextExpiryYmd: string | null = null;
+      let nextExpiryIso: string | null = null;
+      let nextCycleDay: number | null = null;
+
+      if (newStatus === 'PAID') {
+        const subUsername = String(existing.subscriber_username || '').trim().toLowerCase();
+        const { data: subRow } = subUsername
+          ? await db
+              .from('portal_users')
+              .select('id, expiry_date, next_billing_date, billing_cycle_mode, billing_anchor_day, scheduled_plan, permissions')
+              .ilike('username', subUsername)
+              .limit(1)
+              .maybeSingle()
+          : { data: null };
+
+        const reqNextDueRaw = req.body?.next_due_date
+          ? String(req.body.next_due_date).trim().slice(0, 10)
+          : '';
+        const computed = computeExactCalendarMonthRechargeExpiry({
+          currentExpiryRaw: (subRow as any)?.expiry_date || (subRow as any)?.next_billing_date || null,
+          referenceDate: rawPaymentDate,
+          customExpiryDate: isValidYmdDate(reqNextDueRaw) ? reqNextDueRaw : undefined,
+          months: 1,
+        });
+        nextExpiryYmd = computed.expiryYmd;
+        nextExpiryIso = computed.expiryIso;
+        nextCycleDay = computed.billingDay;
+
+        if (req.body?.sync_subscriber_expiry === true && subRow?.id) {
+          const scheduledPlan = readSubscriberScheduledPlan(subRow as any);
+          const scheduledPlanRate = readSubscriberScheduledPlanRate(subRow as any);
+          const appliedRate = scheduledPlan
+            ? scheduledPlanRate && scheduledPlanRate > 0
+              ? scheduledPlanRate
+              : lookupPackageTariffPrice(scheduledPlan).pricePkr
+            : null;
+          const clearedPerms = scheduledPlan
+            ? buildScheduledAndCreditPermissionsPatch((subRow as any).permissions, {
+                scheduledPlan: null,
+                scheduledPlanRate: null,
+              })
+            : null;
+
+          const userPatch: Record<string, any> = {
+            account_status: 'ACTIVE',
+            billing_status: 'ACTIVE',
+            is_suspended: false,
+            shifted_to_next_month: false,
+            grace_until: null,
+            grace_ends_at: null,
+            last_restored_at: new Date().toISOString(),
+            expiry_date: computed.expiryIso,
+            next_billing_date: computed.expiryYmd,
+            billing_anchor_day: computed.billingDay,
+            ...(scheduledPlan
+              ? {
+                  package_name: scheduledPlan,
+                  package_profile_name: scheduledPlan,
+                  original_package_profile: scheduledPlan,
+                  assigned_package_profile: scheduledPlan,
+                  package_speed: scheduledPlan,
+                  scheduled_plan: null,
+                  ...(appliedRate
+                    ? { package_rate: appliedRate, monthly_fee: appliedRate, commercial_rate: appliedRate }
+                    : {}),
+                  ...(clearedPerms ? { permissions: clearedPerms } : {}),
+                }
+              : {}),
+          };
+          for (let attempt = 0; attempt < 12; attempt++) {
+            const { error: uErr } = await db
+              .from('portal_users')
+              .update(userPatch)
+              .eq('id', subRow.id);
+            if (!uErr) break;
+            const mCol = extractMissingCol(uErr);
+            if (mCol && mCol in userPatch) {
+              delete userPatch[mCol];
+              if (Object.keys(userPatch).length === 0) break;
+              continue;
+            }
+            break;
+          }
+        }
+      }
+
       const invoicePatch: Record<string, any> = {
         status: newStatus,
         paid_amount: finalPaidAmount,
         payment_date: rawPaymentDate,
         paid_at: paymentDateIso,
-        ...(newStatus === 'PAID' ? { shifted_to_next_month: false } : {}),
+        ...(newStatus === 'PAID'
+          ? {
+              shifted_to_next_month: false,
+              ...(nextExpiryYmd ? { due_date: nextExpiryYmd, next_due_date: nextExpiryYmd } : {}),
+            }
+          : {}),
       };
       if (req.body?.cycle_day !== undefined) {
         const cDay = Number(req.body.cycle_day);
         if (Number.isFinite(cDay) && cDay >= 1 && cDay <= 31) {
           invoicePatch.cycle_day = Math.round(cDay);
         }
+      } else if (nextCycleDay !== null) {
+        invoicePatch.cycle_day = nextCycleDay;
       }
 
       const { data: updatedInv, error: updErr, appliedPayload } = await safeUpdateInvoiceRowAdaptive(
@@ -516,6 +619,7 @@ export function registerInvoicesPaymentApi(app: Express, primaryDb: SupabaseClie
           paymentTransaction: txInsert.data || null,
           paymentDate: rawPaymentDate,
           paidAt: paymentDateIso,
+          ...(nextExpiryYmd ? { nextExpiryDate: nextExpiryYmd, nextExpiryIso } : {}),
         },
       });
     } catch (err: any) {
@@ -744,8 +848,21 @@ export function registerInvoicesPaymentApi(app: Express, primaryDb: SupabaseClie
 
       const baseDue = String(sourceInv.due_date || getTodayPktDateKey()).slice(0, 10);
       const [, , bd] = baseDue.split('-').map(Number);
-      const anchorDay = Math.max(1, Math.min(31, Number(sourceInv.cycle_day || bd || 1)));
-      const newDueDate = addOneCalendarMonth(baseDue, anchorDay);
+      const { data: subRow } = await db
+        .from('portal_users')
+        .select('billing_cycle_mode, billing_anchor_day')
+        .ilike('username', String(sourceInv.subscriber_username || '').trim().toLowerCase())
+        .limit(1)
+        .maybeSingle();
+      const isExplicitFixedDay =
+        String((subRow as any)?.billing_cycle_mode || '').toLowerCase() === 'fixed_day';
+      const newDueDate = addOneCalendarMonth(
+        baseDue,
+        isExplicitFixedDay ? Number((subRow as any)?.billing_anchor_day || sourceInv.cycle_day || bd || 1) : undefined
+      );
+      const anchorDay = isExplicitFixedDay
+        ? Math.max(1, Math.min(31, Number((subRow as any)?.billing_anchor_day || sourceInv.cycle_day || bd || 1)))
+        : Number(newDueDate.slice(8, 10)) || bd || 1;
       const [ny, nm] = newDueDate.split('-').map(Number);
       const billingMonthLabel = new Date(Date.UTC(ny, nm - 1, 15)).toLocaleString('en-US', {
         month: 'short',

@@ -6,6 +6,7 @@ import { resolvePackageRate } from '../components/CreateInvoiceModal';
 export { resolvePackageRate };
 import { triggerAutoWhatsAppNotification } from './whatsappRouting';
 import { addCalendarMonths, addOneCalendarMonth } from './calendarMonth';
+import { getTodayPktDateKey, toPktDateKey } from './dateFilter';
 
 export type NormalizedTicketPriority = 'LOW' | 'MEDIUM' | 'HIGH' | 'CRITICAL';
 
@@ -524,10 +525,15 @@ export function resolveSubscriberBillingCycle(
     .toLowerCase();
 
   if (rawMode === 'rolling_31' || rawMode === 'rolling' || rawMode === 'calendar_month') {
+    const expiryOrInstallYmd = extractYmdString(sub?.expiry_date || sub?.installation_date || sub?.created_at);
+    const derivedFromDates = expiryOrInstallYmd ? parseInt(expiryOrInstallYmd.slice(8, 10), 10) : NaN;
+    const rawAnchor = Number(sub?.billing_anchor_day);
     const day =
-      Number(sub?.billing_anchor_day) >= 1 && Number(sub?.billing_anchor_day) <= 31
-        ? Math.floor(Number(sub?.billing_anchor_day))
-        : computeBillingAnchorDay(sub || {});
+      Number.isFinite(derivedFromDates) && derivedFromDates >= 1 && derivedFromDates <= 31
+        ? derivedFromDates
+        : Number.isFinite(rawAnchor) && rawAnchor >= 1 && rawAnchor <= 31
+          ? Math.floor(rawAnchor)
+          : computeBillingAnchorDay(sub || {});
     return { mode: 'rolling_31', cycleDay: day, source: 'subscriber' };
   }
 
@@ -551,20 +557,24 @@ export function resolveSubscriberBillingCycle(
     };
   }
 
+  const expiryOrInstallYmd = extractYmdString(sub?.expiry_date || sub?.installation_date || sub?.created_at);
+  const derivedFromDates = expiryOrInstallYmd ? parseInt(expiryOrInstallYmd.slice(8, 10), 10) : NaN;
   const explicitAnchor = Number(sub?.billing_anchor_day);
-  if (Number.isFinite(explicitAnchor) && explicitAnchor >= 1 && explicitAnchor <= 31) {
-    return { mode: 'fixed_day', cycleDay: Math.floor(explicitAnchor), source: 'subscriber' };
-  }
+  const hasExplicitAnchor = Number.isFinite(explicitAnchor) && explicitAnchor >= 1 && explicitAnchor <= 31;
 
   const fallbackMode: BillingCycleMode =
-    globalDefaults?.billingCycleMode === 'rolling_31' ? 'rolling_31' : 'fixed_day';
+    globalDefaults?.billingCycleMode === 'fixed_day' ? 'fixed_day' : 'rolling_31';
   const globalDay = Number(globalDefaults?.billingCycleDay);
   const fallbackDay =
-    Number.isFinite(globalDay) && globalDay >= 1 && globalDay <= 31
-      ? Math.floor(globalDay)
-      : computeBillingAnchorDay(sub || {});
+    fallbackMode === 'rolling_31' && Number.isFinite(derivedFromDates) && derivedFromDates >= 1 && derivedFromDates <= 31
+      ? derivedFromDates
+      : hasExplicitAnchor
+        ? Math.floor(explicitAnchor)
+        : Number.isFinite(globalDay) && globalDay >= 1 && globalDay <= 31 && fallbackMode === 'fixed_day'
+          ? Math.floor(globalDay)
+          : computeBillingAnchorDay(sub || {});
 
-  return { mode: fallbackMode, cycleDay: fallbackDay, source: 'global' };
+  return { mode: fallbackMode, cycleDay: fallbackDay, source: hasExplicitAnchor ? 'subscriber' : 'global' };
 }
 
 /**
@@ -653,12 +663,26 @@ export function resolveSubscriberAnniversaryNextDue(
   subscriberInvoices: Array<Partial<SupabaseInvoice>> = [],
   refDate: Date = new Date()
 ): { anchorDay: number; nextBillingDate: string } {
-  const anchorDay = computeBillingAnchorDay(sub);
+  const cycleInfo = resolveSubscriberBillingCycle(sub as any);
+  const anchorDay = cycleInfo.cycleDay;
   const currentYm = getCycleYearMonth(refDate);
 
+  const directExpiry = extractYmdString(sub.expiry_date);
   const explicitNext = extractYmdString((sub as any).next_billing_date);
+  if (directExpiry && cycleInfo.mode === 'rolling_31') {
+    return {
+      anchorDay: Number(directExpiry.slice(8, 10)) || anchorDay,
+      nextBillingDate: directExpiry,
+    };
+  }
   if (explicitNext) {
     return { anchorDay, nextBillingDate: explicitNext };
+  }
+  if (directExpiry) {
+    return {
+      anchorDay: Number(directExpiry.slice(8, 10)) || anchorDay,
+      nextBillingDate: directExpiry,
+    };
   }
 
   const hasPaidMonth = (ym: string) =>
@@ -670,24 +694,40 @@ export function resolveSubscriberAnniversaryNextDue(
 
   const installYmd = extractYmdString(sub.installation_date || sub.created_at);
   if (installYmd) {
-    const firstDue = addCalendarMonthsYmd(installYmd, 1, anchorDay);
+    const fixedOverride = cycleInfo.mode === 'fixed_day' ? anchorDay : undefined;
+    const firstDue = addCalendarMonthsYmd(installYmd, 1, fixedOverride);
     const firstYm = firstDue.slice(0, 7);
 
     // Installed last month or this month: firstDue is this month or next month
     if (firstYm >= currentYm) {
       if (hasPaidMonth(firstYm)) {
-        return { anchorDay, nextBillingDate: addCalendarMonthsYmd(firstDue, 1, anchorDay) };
+        return {
+          anchorDay: Number(firstDue.slice(8, 10)) || anchorDay,
+          nextBillingDate: addCalendarMonthsYmd(firstDue, 1, fixedOverride),
+        };
       }
-      return { anchorDay, nextBillingDate: firstDue };
+      return { anchorDay: Number(firstDue.slice(8, 10)) || anchorDay, nextBillingDate: firstDue };
     }
   }
 
   // Installed > 1 month ago: anchor to current calendar month unless already paid for this month
-  const currentCycleDue = buildCycleDateString(refDate.getFullYear(), refDate.getMonth(), anchorDay);
+  const refTodayYmd = toPktDateKey(refDate.toISOString()) || getTodayPktDateKey();
+  const effectiveDay =
+    cycleInfo.mode === 'fixed_day'
+      ? anchorDay
+      : installYmd
+        ? Number(installYmd.slice(8, 10)) || Number(refTodayYmd.slice(8, 10)) || anchorDay
+        : Number(refTodayYmd.slice(8, 10)) || anchorDay;
+  const currentCycleDue = buildCycleDateString(refDate.getFullYear(), refDate.getMonth(), effectiveDay);
   if (hasPaidMonth(currentYm)) {
-    return { anchorDay, nextBillingDate: addCalendarMonthsYmd(currentCycleDue, 1, anchorDay) };
+    const nextDue = addCalendarMonthsYmd(
+      currentCycleDue,
+      1,
+      cycleInfo.mode === 'fixed_day' ? effectiveDay : undefined
+    );
+    return { anchorDay: effectiveDay, nextBillingDate: nextDue };
   }
-  return { anchorDay, nextBillingDate: currentCycleDue };
+  return { anchorDay: effectiveDay, nextBillingDate: currentCycleDue };
 }
 
 export interface AnniversaryCronSummary {
@@ -714,7 +754,7 @@ export async function runAnniversaryInvoicingCron(
 ): Promise<AnniversaryCronSummary> {
   const now = options?.refDate || new Date();
   const cycleMonth = getCycleYearMonth(now);
-  const todayYmd = extractYmdString(now.toISOString()) || getCycleYearMonth(now) + '-01';
+  const todayYmd = toPktDateKey(now.toISOString()) || getTodayPktDateKey();
 
   if (!options?.force) {
     const ts = Date.now();
@@ -784,7 +824,7 @@ export async function runAnniversaryInvoicingCron(
   }
 
   const toInsert: Array<Record<string, any>> = [];
-  const subscriberAdvances: Array<{ id: string; anchorDay: number; nextBillingDate: string }> = [];
+  const subscriberAdvances: Array<{ id: string; anchorDay: number | null; nextBillingDate: string }> = [];
   let skippedExisting = 0;
   let skippedUpcomingAnchor = 0;
   const nowIso = now.toISOString();
@@ -794,6 +834,8 @@ export async function runAnniversaryInvoicingCron(
     if (!uname) continue;
 
     const subInvoices = invoicesByUser.get(uname) || [];
+    const cycleInfo = resolveSubscriberBillingCycle(sub as any);
+    const isFixedCycle = cycleInfo.mode === 'fixed_day' && String((sub as any).billing_cycle_mode || '').toLowerCase() === 'fixed_day';
     const { anchorDay, nextBillingDate } = resolveSubscriberAnniversaryNextDue(sub, subInvoices, now);
     const billingYm = nextBillingDate.slice(0, 7);
     const compactBillingYm = billingYm.replace('-', '');
@@ -804,11 +846,25 @@ export async function runAnniversaryInvoicingCron(
 
     if (alreadyInvoicedForPeriod) {
       skippedExisting++;
-      // Only sync sub.next_billing_date forward when it is still <= today AND
-      // advancing +1 month stays strictly within 35 days of today AND doesn't double-jump an already-invoiced future month.
+      // Only sync sub.next_billing_date forward when BOTH next_billing_date and expiry_date are <= today
       const storedNextYmd = extractYmdString((sub as any).next_billing_date);
+      const subExpiryYmd = extractYmdString(sub.expiry_date);
+      if (subExpiryYmd && subExpiryYmd > todayYmd) {
+        if (storedNextYmd !== subExpiryYmd && sub.id) {
+          subscriberAdvances.push({
+            id: sub.id,
+            anchorDay: isFixedCycle ? anchorDay : (Number(subExpiryYmd.slice(8, 10)) || null),
+            nextBillingDate: subExpiryYmd,
+          });
+        }
+        continue;
+      }
       if (storedNextYmd && storedNextYmd <= todayYmd && sub.id) {
-        const candidateAdvance = addCalendarMonthsYmd(nextBillingDate, 1, anchorDay);
+        const candidateAdvance = addCalendarMonthsYmd(
+          nextBillingDate,
+          1,
+          isFixedCycle ? anchorDay : undefined
+        );
         const candidateYm = candidateAdvance.slice(0, 7);
         const candidateAlreadyInvoiced =
           invoicedMonthKeys.has(`${uname}::${candidateYm}`) ||
@@ -820,7 +876,7 @@ export async function runAnniversaryInvoicingCron(
         ) {
           subscriberAdvances.push({
             id: sub.id,
-            anchorDay,
+            anchorDay: isFixedCycle ? anchorDay : (Number(candidateAdvance.slice(8, 10)) || null),
             nextBillingDate: candidateAdvance,
           });
         }
@@ -863,7 +919,11 @@ export async function runAnniversaryInvoicingCron(
     });
 
     if (sub.id) {
-      const candidateAdvance = addCalendarMonthsYmd(nextBillingDate, 1, anchorDay);
+      const candidateAdvance = addCalendarMonthsYmd(
+        nextBillingDate,
+        1,
+        isFixedCycle ? anchorDay : undefined
+      );
       const candidateYm = candidateAdvance.slice(0, 7);
       const candidateAlreadyInvoiced =
         invoicedMonthKeys.has(`${uname}::${candidateYm}`) ||
@@ -875,7 +935,7 @@ export async function runAnniversaryInvoicingCron(
       ) {
         subscriberAdvances.push({
           id: sub.id,
-          anchorDay,
+          anchorDay: isFixedCycle ? anchorDay : (Number(candidateAdvance.slice(8, 10)) || null),
           nextBillingDate: candidateAdvance,
         });
       }
@@ -894,15 +954,18 @@ export async function runAnniversaryInvoicingCron(
     insertedRows = (inserted || []) as SupabaseInvoice[];
   }
 
-  // Advance next_billing_date (+1 calendar month anchored to billing_anchor_day) when columns exist
+  // Advance next_billing_date (+1 calendar month) when columns exist
   for (const adv of subscriberAdvances) {
     try {
+      const patch: Record<string, any> = {
+        next_billing_date: adv.nextBillingDate,
+      };
+      if (adv.anchorDay && adv.anchorDay >= 1 && adv.anchorDay <= 31) {
+        patch.billing_anchor_day = adv.anchorDay;
+      }
       const { error } = await supabase
         .from('portal_users')
-        .update({
-          billing_anchor_day: adv.anchorDay,
-          next_billing_date: adv.nextBillingDate,
-        } as any)
+        .update(patch as any)
         .eq('id', adv.id);
       if (error && isMissingTableOrColumnError(error)) {
         break; // Columns not migrated yet; stop cleanly without repeated errors

@@ -5,11 +5,13 @@ import {
   SupabaseTicket,
 } from './supabaseClient';
 import {
-  addCalendarMonthDateString,
   restoreSubscriberOnInvoicePaid,
+  safeUpdateInvoiceInSupabase,
 } from '../lib/billingAndNetwork';
+import { computeExactCalendarMonthRechargeExpiry } from '../lib/calendarMonth';
 import { sqliteOfflineAdapter } from '../lib/sqliteOfflineAdapter';
 import { normalizePaymentTransactionMode } from '../lib/ledgerCanonical';
+import { getTodayPktDateKey, toPktDateKey } from '../lib/dateFilter';
 import {
   mirrorPendingPaymentsInSyncQueue,
   reportSupabaseReachability,
@@ -54,6 +56,8 @@ export interface CachedSubscriberDirectory {
     full_name?: string;
     area?: string;
     package_speed?: string;
+    expiry_date?: string | null;
+    next_billing_date?: string | null;
   };
 }
 
@@ -267,14 +271,13 @@ class OfflineSyncManager {
             Number(inv.paid_amount || 0) + Number(p.amountPaid || 0)
           );
           const isFull = totalAmount - nextPaid <= 0;
+          const payYmd = toPktDateKey(p.collectedAtIso) || getTodayPktDateKey();
           return {
             ...inv,
             paid_amount: nextPaid,
             status: isFull ? 'PAID' : 'PARTIAL',
+            payment_date: payYmd,
             paid_at: isFull ? p.collectedAtIso : inv.paid_at || null,
-            due_date: isFull
-              ? addCalendarMonthDateString(new Date(p.collectedAtIso))
-              : inv.due_date,
           };
         });
       } else if (action.type === 'RESOLVE_TICKET') {
@@ -533,28 +536,50 @@ class OfflineSyncManager {
             const remaining = totalAmount - nextPaidTotal;
             const newStatus: 'PAID' | 'PARTIAL' = remaining <= 0 ? 'PAID' : 'PARTIAL';
             const nowIso = new Date().toISOString();
+            const payYmd = toPktDateKey(p.collectedAtIso || nowIso) || getTodayPktDateKey();
+            let resolvedNextDueYmd: string | null = null;
+            let payDay = Number(payYmd.slice(8, 10)) || 1;
 
-            const invoiceUpdateData: Partial<SupabaseInvoice> = {
+            if (newStatus === 'PAID') {
+              const restoreRes = await restoreSubscriberOnInvoicePaid(p.subscriberUsername, {
+                triggeredBy: 'AGENT_PAYMENT_SYNC',
+                performedBy: p.agentName || 'Field Agent (Offline Sync)',
+                amountPaid: collectedNow,
+                invoiceNo: p.invoiceNo,
+                invoiceDueDate: liveInv?.due_date || null,
+                paymentDate: payYmd,
+                paymentMethod: p.paymentMethod || 'Cash Handover',
+              });
+              resolvedNextDueYmd =
+                restoreRes.newExpiryIso ||
+                computeExactCalendarMonthRechargeExpiry({
+                  referenceDate: payYmd,
+                  months: 1,
+                }).expiryYmd;
+              payDay = Number(resolvedNextDueYmd.slice(8, 10)) || payDay;
+            }
+
+            const invoiceUpdateData: Partial<SupabaseInvoice> & Record<string, any> = {
               status: newStatus,
               paid_amount: newStatus === 'PAID' ? totalAmount : nextPaidTotal,
+              payment_date: payYmd,
               paid_at: newStatus === 'PAID' ? p.collectedAtIso || nowIso : (liveInv?.paid_at || null),
-              cycle_day: new Date().getDate(),
+              cycle_day: payDay,
+              ...(newStatus === 'PAID' && resolvedNextDueYmd
+                ? {
+                    due_date: resolvedNextDueYmd,
+                    next_due_date: resolvedNextDueYmd,
+                    shifted_to_next_month: false,
+                  }
+                : {}),
             };
-            if (newStatus === 'PAID') {
-              invoiceUpdateData.due_date = addCalendarMonthDateString(new Date());
-            }
 
-            const { error: invUpdErr } = await supabase
-              .from('invoices')
-              .update(invoiceUpdateData)
-              .eq('id', p.invoiceId);
+            const { error: invUpdErr } = await safeUpdateInvoiceInSupabase(
+              { id: p.invoiceId, invoiceNo: p.invoiceNo },
+              invoiceUpdateData
+            );
 
             if (invUpdErr) throw invUpdErr;
-
-            // 2. Extend +1 calendar month and restore ACTIVE status on portal_users + MikroTik when PAID
-            if (newStatus === 'PAID') {
-              await restoreSubscriberOnInvoicePaid(p.subscriberUsername);
-            }
 
             // 3. Insert payment_transactions record with action_id deduplication marker
             const { error: txErr } = await supabase

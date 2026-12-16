@@ -2,6 +2,7 @@ import { buildPortalAuthHeaders } from './whatsappRouting';
 import { supabase } from '../services/supabaseClient';
 import { getTodayPktDateKey, isValidYmdDate, pktYmdToIsoTimestamp } from './dateFilter';
 import { normalizePaymentTransactionMode } from './ledgerCanonical';
+import { computeExactCalendarMonthRechargeExpiry } from './calendarMonth';
 
 export interface RecordInvoicePaymentInput {
   invoiceId: string;
@@ -19,6 +20,7 @@ export interface RecordInvoicePaymentInput {
   collectorName?: string | null;
   notes?: string;
   cycleDay?: number;
+  nextDueDateYmd?: string | null;
 }
 
 /**
@@ -56,6 +58,9 @@ export async function recordInvoicePaymentViaApi(input: RecordInvoicePaymentInpu
         collected_by_name: effectiveCollectorName || undefined,
         notes: input.notes || undefined,
         cycle_day: input.cycleDay,
+        ...(input.nextDueDateYmd && isValidYmdDate(input.nextDueDateYmd)
+          ? { next_due_date: input.nextDueDateYmd.trim().slice(0, 10) }
+          : {}),
       }),
     });
     const contentType = (res.headers.get('content-type') || '').toLowerCase();
@@ -98,17 +103,48 @@ export async function recordInvoicePaymentViaApi(input: RecordInvoicePaymentInpu
   const newStatus: 'PAID' | 'PARTIAL' = remaining <= 0 ? 'PAID' : 'PARTIAL';
   const finalPaidAmount = remaining <= 0 ? totalAmount : newPaidTotal;
 
+  let resolvedNextDueYmd: string | null =
+    input.nextDueDateYmd && isValidYmdDate(input.nextDueDateYmd)
+      ? input.nextDueDateYmd.trim().slice(0, 10)
+      : null;
+
+  if (newStatus === 'PAID' && !resolvedNextDueYmd) {
+    const uname = String(input.subscriberUsername || existing.subscriber_username || '')
+      .trim()
+      .toLowerCase();
+    const { data: subRow } = uname
+      ? await supabase
+          .from('portal_users')
+          .select('expiry_date, next_billing_date')
+          .ilike('username', uname)
+          .limit(1)
+          .maybeSingle()
+      : { data: null };
+    resolvedNextDueYmd = computeExactCalendarMonthRechargeExpiry({
+      currentExpiryRaw: (subRow as any)?.expiry_date || (subRow as any)?.next_billing_date || null,
+      referenceDate: cleanYmd,
+      months: 1,
+    }).expiryYmd;
+  }
+
   const working: Record<string, any> = {
     status: newStatus,
     paid_amount: finalPaidAmount,
     payment_date: cleanYmd,
     paid_at: paidAtIso,
     ...(input.cycleDay ? { cycle_day: input.cycleDay } : {}),
-    ...(newStatus === 'PAID' ? { shifted_to_next_month: false } : {}),
+    ...(newStatus === 'PAID'
+      ? {
+          shifted_to_next_month: false,
+          ...(resolvedNextDueYmd
+            ? { due_date: resolvedNextDueYmd, next_due_date: resolvedNextDueYmd }
+            : {}),
+        }
+      : {}),
   };
 
   let updatedInv: any = null;
-  for (let i = 0; i < 4; i++) {
+  for (let i = 0; i < 6; i++) {
     const { data, error } = await supabase
       .from('invoices')
       .update(working)
@@ -120,6 +156,10 @@ export async function recordInvoicePaymentViaApi(input: RecordInvoicePaymentInpu
       break;
     }
     const msg = String(error.message || '');
+    if (msg.includes('next_due_date') && 'next_due_date' in working) {
+      delete working.next_due_date;
+      continue;
+    }
     if (msg.includes('payment_date') && 'payment_date' in working) {
       delete working.payment_date;
       continue;

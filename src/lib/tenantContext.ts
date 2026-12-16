@@ -14,6 +14,7 @@ import {
   sanitizeTenantSlug,
   setActiveTenantProfile,
 } from './tenantState';
+import { addCalendarMonths, addOneCalendarMonth } from './calendarMonth';
 
 export * from './tenantState';
 
@@ -461,11 +462,10 @@ export async function onboardNewIspTenant(
       ? Math.max(0, Number(input.monthly_saas_fee))
       : planSpec.defaultMonthlyFee;
 
-  const defaultExpiry = new Date();
-  defaultExpiry.setMonth(defaultExpiry.getMonth() + 1);
+  const defaultExpiryYmd = addOneCalendarMonth(new Date());
   const expiryIso = input.expiry_date
     ? new Date(input.expiry_date).toISOString()
-    : defaultExpiry.toISOString();
+    : `${defaultExpiryYmd}T14:00:00+05:00`;
 
   const nowIso = new Date().toISOString();
 
@@ -581,17 +581,17 @@ export async function renewTenantSubscription(
   if (!validId) return { ok: false, error: 'Invalid tenant ID.' };
 
   const { tenant: current } = await fetchTenantById(validId);
-  const baseMs =
+  const baseIso =
     current.expiry_date && Date.parse(current.expiry_date) > Date.now()
-      ? Date.parse(current.expiry_date)
-      : Date.now();
-  const nextExpiry = new Date(baseMs);
-  nextExpiry.setMonth(nextExpiry.getMonth() + Math.max(1, months));
+      ? current.expiry_date
+      : new Date().toISOString();
+  const nextExpiryYmd = addCalendarMonths(baseIso, Math.max(1, months));
+  const nextExpiryIso = `${nextExpiryYmd}T14:00:00+05:00`;
 
   const { data, error } = await unscopedSupabase
     .from('tenants')
     .update({
-      expiry_date: nextExpiry.toISOString(),
+      expiry_date: nextExpiryIso,
       subscription_status: 'ACTIVE',
       updated_at: new Date().toISOString(),
     })

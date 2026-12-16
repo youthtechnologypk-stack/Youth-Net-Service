@@ -3,6 +3,7 @@ import type { Express, Request, Response } from 'express';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { signJwtToken, verifyJwtToken } from './authMiddleware.ts';
 import type { SystemRole, TenantStaffRole } from '../types/auth.ts';
+import { addOneCalendarMonth } from '../lib/calendarMonth.ts';
 
 const DEFAULT_TENANT_ID = 'youth-net';
 const TENANT_SLUG_REGEX = /^[a-z0-9][a-z0-9-]{1,48}$/;
@@ -1005,15 +1006,14 @@ export function registerTenantUsersApi(
       const maxSubscribers = Math.max(1, Math.min(999999, Number(body.max_subscribers || 250)));
       const monthlySaasFee = Math.max(0, Number(body.monthly_saas_fee || 0));
 
-      const defaultExpiry = new Date();
-      defaultExpiry.setMonth(defaultExpiry.getMonth() + 1);
+      const defaultExpiryYmd = addOneCalendarMonth(new Date());
       const expiryIso = body.expiry_date
         ? new Date(
             String(body.expiry_date).length === 10
               ? `${body.expiry_date}T23:59:59.000Z`
               : String(body.expiry_date)
           ).toISOString()
-        : defaultExpiry.toISOString();
+        : `${defaultExpiryYmd}T14:00:00+05:00`;
 
       // Check username uniqueness in tenant_users before creating tenant
       const { data: existingTu, error: existingTuErr } = await sb

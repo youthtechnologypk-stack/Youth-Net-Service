@@ -55,6 +55,11 @@ import {
   getSessionLogCutoffIso,
   purgeExpiredSessionLogsClient,
 } from '../lib/sessionLogRetention';
+import {
+  computeExactCalendarMonthRechargeExpiry,
+  previewNextCalendarMonthExpiry,
+} from '../lib/calendarMonth';
+import { getTodayPktDateKey } from '../lib/dateFilter';
 
 export interface SubscriberProfileDrawerProps {
   isOpen: boolean;
@@ -631,28 +636,38 @@ export const SubscriberProfileDrawer: React.FC<SubscriberProfileDrawerProps> = (
     };
   }, [customer, parsedComment]);
 
-  const computeDefaultCustomExpiryYmd = (baseExpiry?: string | null, days: number = 31): string => {
-    const todayYmd = new Date().toISOString().slice(0, 10);
-    const curYmd =
-      baseExpiry && /^\d{4}-\d{2}-\d{2}/.test(String(baseExpiry))
-        ? String(baseExpiry).slice(0, 10)
-        : '';
-    const base = curYmd && curYmd > todayYmd ? curYmd : todayYmd;
-    const [y, m, d] = base.split('-').map(Number);
-    const dt = new Date(Date.UTC(y, (m || 1) - 1, d || 1));
-    dt.setUTCDate(dt.getUTCDate() + days);
-    return dt.toISOString().slice(0, 10);
+  const computeDefaultCustomExpiryYmd = (
+    baseExpiry?: string | null,
+    opts?: { months?: number; days?: number }
+  ): string => {
+    const todayYmd = getTodayPktDateKey();
+    if (opts?.days !== undefined && opts.days !== 30 && opts.days !== 31) {
+      const curYmd =
+        baseExpiry && /^\d{4}-\d{2}-\d{2}/.test(String(baseExpiry))
+          ? String(baseExpiry).slice(0, 10)
+          : '';
+      const base = curYmd && curYmd >= todayYmd ? curYmd : todayYmd;
+      const [y, m, d] = base.split('-').map(Number);
+      const dt = new Date(Date.UTC(y, (m || 1) - 1, d || 1));
+      dt.setUTCDate(dt.getUTCDate() + opts.days);
+      return dt.toISOString().slice(0, 10);
+    }
+    return computeExactCalendarMonthRechargeExpiry({
+      currentExpiryRaw: baseExpiry,
+      referenceDate: todayYmd,
+      months: opts?.months ?? 1,
+    }).expiryYmd;
   };
 
   const [customExpiryDate, setCustomExpiryDate] = useState<string>(() =>
-    computeDefaultCustomExpiryYmd(customer?.expiryDate, 31)
+    computeDefaultCustomExpiryYmd(customer?.expiryDate, { months: 1 })
   );
 
   useEffect(() => {
-    setCustomExpiryDate(computeDefaultCustomExpiryYmd(customer?.expiryDate, 31));
+    setCustomExpiryDate(computeDefaultCustomExpiryYmd(customer?.expiryDate, { months: 1 }));
   }, [username, customer?.expiryDate]);
 
-  // Operational Action 0: Manual Activate / Recharge with Custom Expiry Date
+  // Operational Action 0: Manual Activate / Recharge with Custom Expiry Date (+1 Exact Calendar Month default)
   const handleRenewPackage = async () => {
     if (!username) return;
     if (!customExpiryDate || !/^\d{4}-\d{2}-\d{2}$/.test(customExpiryDate)) {
@@ -665,15 +680,7 @@ export const SubscriberProfileDrawer: React.FC<SubscriberProfileDrawerProps> = (
     setActionLoading('renew');
     setActionFeedback(null);
     try {
-      const todayMs = Date.UTC(
-        new Date().getUTCFullYear(),
-        new Date().getUTCMonth(),
-        new Date().getUTCDate()
-      );
-      const [cy, cm, cd] = customExpiryDate.split('-').map(Number);
-      const customMs = Date.UTC(cy, (cm || 1) - 1, cd || 1);
-      const diffDays = Math.max(1, Math.round((customMs - todayMs) / 86_400_000));
-      const res = await renewSubscriberPackage(username, diffDays, customExpiryDate);
+      const res = await renewSubscriberPackage(username, undefined, customExpiryDate);
       setActionFeedback({
         type: res.success ? 'success' : 'error',
         message: res.message,
@@ -1382,28 +1389,32 @@ export const SubscriberProfileDrawer: React.FC<SubscriberProfileDrawerProps> = (
                   </h3>
                 </div>
 
-                {/* Manual Activate / Recharge with Custom Expiry Date Picker */}
+                {/* Manual Activate / Recharge with Exact +1 Calendar Month / Custom Expiry Date Picker */}
                 <div className="mb-3 p-3.5 rounded-xl bg-emerald-950/30 border border-emerald-700/50 space-y-2.5">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-2">
                       <Calendar className="w-4 h-4 text-emerald-400" />
                       <span className="text-xs font-bold text-emerald-300">
-                        Manual Activate / Recharge (Custom Expiry Date)
+                        Manual Activate / Recharge (Exact +1 Calendar Month)
                       </span>
                     </div>
                     <div className="flex items-center gap-1.5">
-                      {[15, 31, 60].map((d) => (
+                      {[
+                        { label: '+15d', opts: { days: 15 } },
+                        { label: '+1 Month', opts: { months: 1 } },
+                        { label: '+2 Months', opts: { months: 2 } },
+                      ].map((preset) => (
                         <button
-                          key={d}
+                          key={preset.label}
                           type="button"
                           onClick={() =>
                             setCustomExpiryDate(
-                              computeDefaultCustomExpiryYmd(customer?.expiryDate, d)
+                              computeDefaultCustomExpiryYmd(customer?.expiryDate, preset.opts)
                             )
                           }
                           className="px-2 py-0.5 rounded-md bg-slate-900 hover:bg-emerald-900/60 border border-emerald-700/50 text-[10px] font-mono font-bold text-emerald-300 transition cursor-pointer"
                         >
-                          +{d}d
+                          {preset.label}
                         </button>
                       ))}
                     </div>
@@ -1417,7 +1428,7 @@ export const SubscriberProfileDrawer: React.FC<SubscriberProfileDrawerProps> = (
                         type="date"
                         value={customExpiryDate}
                         onChange={(e) => setCustomExpiryDate(e.target.value)}
-                        className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-white font-mono text-xs focus:outline-none focus:border-emerald-500"
+                        className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-emerald-700/60 text-white font-mono text-xs focus:outline-none focus:border-emerald-500"
                       />
                     </div>
                     <button
@@ -1436,6 +1447,33 @@ export const SubscriberProfileDrawer: React.FC<SubscriberProfileDrawerProps> = (
                       </span>
                     </button>
                   </div>
+                  {(() => {
+                    const oneMonthPreview = previewNextCalendarMonthExpiry({
+                      currentExpiryRaw: customer?.expiryDate || null,
+                      referenceDate: getTodayPktDateKey(),
+                      months: 1,
+                    });
+                    const shownDate = customExpiryDate || oneMonthPreview.expiryYmd;
+                    const suffix =
+                      shownDate === oneMonthPreview.expiryYmd
+                        ? '(+1 Calendar Month)'
+                        : '(Custom Date)';
+                    return (
+                      <div className="rounded-lg border border-emerald-500/40 bg-emerald-950/50 px-2.5 py-1.5 flex items-center justify-between gap-2 flex-wrap">
+                        <span className="text-[11px] font-bold font-mono text-emerald-200 flex items-center gap-1.5">
+                          <Calendar className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                          <span>
+                            New Expiry Date: {shownDate} {suffix}
+                          </span>
+                        </span>
+                        <span className="text-[10px] font-mono text-slate-300">
+                          {oneMonthPreview.anchorSource === 'current_expiry'
+                            ? `From active expiry ${oneMonthPreview.baseYmd}`
+                            : `From PKT today ${oneMonthPreview.baseYmd}`}
+                        </span>
+                      </div>
+                    );
+                  })()}
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">

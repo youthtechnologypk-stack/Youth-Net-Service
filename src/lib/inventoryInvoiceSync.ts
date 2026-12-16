@@ -564,6 +564,7 @@ export async function updateInvoiceApi(
     paid_amount?: number;
     payment_date?: string | null;
     paid_at?: string | null;
+    next_due_date?: string | null;
   }
 ): Promise<ApiMutationResponse> {
   const actor = assertCanEditDeleteLedgerClient();
@@ -622,6 +623,14 @@ export async function updateInvoiceApi(
     due_date: dueDate.slice(0, 10),
     status: rawStatus,
   };
+  if (
+    payload.next_due_date &&
+    /^\d{4}-\d{2}-\d{2}$/.test(String(payload.next_due_date).trim().slice(0, 10))
+  ) {
+    const cleanNextDue = String(payload.next_due_date).trim().slice(0, 10);
+    updatePayload.next_due_date = cleanNextDue;
+    updatePayload.due_date = cleanNextDue;
+  }
 
   const requestedCycleDay = payload.cycle_day ?? payload.billing_cycle_day;
   if (requestedCycleDay !== undefined) {
@@ -705,6 +714,7 @@ export async function updateInvoiceApi(
     updatePayload,
     new Set([
       'payment_date',
+      'next_due_date',
       'notes',
       'package_profile',
       'package_name',

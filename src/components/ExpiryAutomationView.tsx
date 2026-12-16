@@ -39,7 +39,6 @@ import { safeMikrotikFetch } from '../services/mikrotikRestClient';
 import { getActiveRouterAuth, resolveRestHostAndPort } from '../services/apiClient';
 import {
   restoreSubscriberOnInvoicePaid,
-  addCalendarMonthDateString,
   syncMikrotikSecretProfile,
   kickMikrotikActiveSessionForUser,
   triggerAutoExpirySweep,
@@ -48,8 +47,13 @@ import {
   bulkReceivePayments,
   updateSubscriberGracePeriod,
   removeSubscriberGracePeriod,
+  safeUpdateInvoiceInSupabase,
   shiftBillToNextMonth,
 } from '../lib/billingAndNetwork';
+import {
+  computeExactCalendarMonthRechargeExpiry,
+  previewNextCalendarMonthExpiry,
+} from '../lib/calendarMonth';
 import { triggerAutoWhatsAppNotification } from '../lib/whatsappRouting';
 import { normalizePaymentTransactionMode } from '../lib/ledgerCanonical';
 import { EXPIRY_MIGRATION_SQL } from '../lib/expiryMigrationSql';
@@ -1249,8 +1253,11 @@ export const ExpiryAutomationView: React.FC<ExpiryAutomationViewProps> = ({
       ? collectPaymentDate.trim()
       : getTodayPktDateKey();
     const payIso = pktYmdToIsoTimestamp(cleanPayYmd);
-    const anchorDay = computeBillingAnchorDay(sub);
-    const nextDueDate = addCalendarMonthDateString(new Date(), anchorDay);
+    const expectedExact = computeExactCalendarMonthRechargeExpiry({
+      currentExpiryRaw: sub.expiry_date || (sub as any).next_billing_date || null,
+      referenceDate: cleanPayYmd,
+      months: 1,
+    });
 
     try {
       // 1. Atomic DB +1 calendar month + Reseller Wallet Deduction + MikroTik exact profile restore + active 16.16.16.x kick
@@ -1277,34 +1284,28 @@ export const ExpiryAutomationView: React.FC<ExpiryAutomationViewProps> = ({
         return false;
       }
 
+      const resolvedNextDue = restoreRes.newExpiryIso || expectedExact.expiryYmd;
+      const resolvedNextDay = Number(resolvedNextDue.slice(8, 10)) || expectedExact.billingDay;
+
       // 2. Settle any open invoices in Supabase for this subscriber after wallet & restore check succeeds
       const userOpenInvoices = openInvoices.filter(
         (inv) => String(inv.subscriber_username || '').trim().toLowerCase() === uname
       );
       for (const inv of userOpenInvoices) {
         const balance = Math.max(0, (Number(inv.amount) || 0) - (Number(inv.paid_amount) || 0));
-        const { error: updErr } = await supabase
-          .from('invoices')
-          .update({
+        await safeUpdateInvoiceInSupabase(
+          { id: inv.id, invoiceNo: inv.invoice_no },
+          {
             status: 'PAID',
             paid_amount: Number(inv.amount) || balance,
             payment_date: cleanPayYmd,
             paid_at: payIso,
-            due_date: nextDueDate,
-          })
-          .eq('id', inv.id);
-
-        if (updErr && isMissingTableOrColumnError(updErr)) {
-          await supabase
-            .from('invoices')
-            .update({
-              status: 'PAID',
-              paid_amount: Number(inv.amount) || balance,
-              paid_at: payIso,
-              due_date: nextDueDate,
-            })
-            .eq('id', inv.id);
-        }
+            due_date: resolvedNextDue,
+            next_due_date: resolvedNextDue,
+            cycle_day: resolvedNextDay,
+            shifted_to_next_month: false,
+          }
+        );
 
         if (balance > 0) {
           await supabase.from('payment_transactions').insert([
@@ -2829,6 +2830,22 @@ export const ExpiryAutomationView: React.FC<ExpiryAutomationViewProps> = ({
                   onChange={(e) => setCollectPaymentDate(e.target.value)}
                   className="w-full px-3 py-2 bg-slate-950 border border-emerald-700/70 rounded-xl text-xs font-mono text-emerald-200 focus:outline-none focus:border-emerald-500"
                 />
+                {(() => {
+                  const previewExp = previewNextCalendarMonthExpiry({
+                    currentExpiryRaw:
+                      collectConfirmTarget.expiry_date ||
+                      (collectConfirmTarget as any).next_billing_date ||
+                      null,
+                    referenceDate: collectPaymentDate || getTodayPktDateKey(),
+                    months: 1,
+                  });
+                  return (
+                    <div className="mt-1.5 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-emerald-950/70 border border-emerald-700/60 text-[11px] font-mono text-emerald-300">
+                      <Calendar className="w-3 h-3 shrink-0" />
+                      <span>New Expiry Date: <strong className="text-white">{previewExp.expiryYmd}</strong> (+1 Calendar Month)</span>
+                    </div>
+                  );
+                })()}
               </div>
 
               {collectConfirmError && (

@@ -20,6 +20,8 @@ import { useISP } from '../context/ISPContext';
 import { supabase, SupabasePortalUser } from '../services/supabaseClient';
 import { getStoredUser } from '../lib/auth';
 import { filterFieldAgentsForUser, isResellerUser } from '../lib/resellerEngine';
+import { previewNextCalendarMonthExpiry } from '../lib/calendarMonth';
+import { getTodayPktDateKey, toPktDateKey } from '../lib/dateFilter';
 
 export interface RecordPaymentModalProps {
   isOpen: boolean;
@@ -254,6 +256,20 @@ export const RecordPaymentModal: React.FC<RecordPaymentModalProps> = ({
                 onChange={(e) => setPaymentDate(e.target.value)}
                 className="w-full min-w-0 bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-white text-base focus:outline-none focus:border-cyan-500 font-mono"
               />
+              {(() => {
+                const payYmd = toPktDateKey(paymentDate) || getTodayPktDateKey();
+                const previewExp = previewNextCalendarMonthExpiry({
+                  currentExpiryRaw: customer?.expiryDate || null,
+                  referenceDate: payYmd,
+                  months: 1,
+                });
+                return (
+                  <div className="mt-1.5 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-emerald-950/70 border border-emerald-700/60 text-[11px] font-mono text-emerald-300">
+                    <Calendar className="w-3 h-3 shrink-0" />
+                    <span>New Expiry Date: <strong className="text-white">{previewExp.expiryYmd}</strong> (+1 Calendar Month)</span>
+                  </div>
+                );
+              })()}
             </div>
 
             {/* Amount Received */}
