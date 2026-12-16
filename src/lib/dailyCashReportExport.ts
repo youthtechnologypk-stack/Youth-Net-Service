@@ -18,6 +18,7 @@ export interface DailyCashReportExportParams {
 function slugPeriod(filter: DailyReportFilterState): string {
   if (filter.mode === 'day') return filter.day || 'Day';
   if (filter.mode === 'month') return filter.month || 'Month';
+  if (filter.mode === 'year') return filter.year || 'Year';
   if (filter.mode === 'range') return `${filter.startDate || 'Start'}_to_${filter.endDate || 'End'}`;
   return 'All_Time';
 }

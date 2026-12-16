@@ -204,7 +204,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
   const [searchTerm, setSearchTerm] = useState<string>('');
   const [statusFilter, setStatusFilter] = useState<'ALL' | 'DUE' | 'PARTIAL' | 'PAID' | 'OVERDUE' | 'GRACE'>('ALL');
   const [shiftingInvoiceId, setShiftingInvoiceId] = useState<string | null>(null);
-  const [dateFilter, setDateFilter] = useState<DateFilterState>(() => createDefaultDateFilter('month'));
+  const [dateFilter, setDateFilter] = useState<DateFilterState>(() => createDefaultDateFilter('day'));
   const [actionNotice, setActionNotice] = useState<string | null>(null);
 
   // Modal States

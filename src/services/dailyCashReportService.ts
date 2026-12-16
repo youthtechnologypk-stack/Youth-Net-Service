@@ -78,7 +78,7 @@ export interface DailyCollectionLineItem {
   notes: string;
 }
 
-export type DailyReportPeriodMode = 'day' | 'month' | 'range' | 'all';
+export type DailyReportPeriodMode = 'day' | 'month' | 'year' | 'range' | 'all';
 
 export type DailyReportFilterState = DateFilterState;
 

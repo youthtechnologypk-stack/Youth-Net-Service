@@ -1,7 +1,12 @@
 import * as XLSX from 'xlsx';
 import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
-import { DateFilterState } from './dateFilter';
+import {
+  DateFilterState,
+  formatShortPktDate,
+  getCurrentPktYearKey,
+  getTodayPktDateKey,
+} from './dateFilter';
 import { formatLedgerTransactionTypeLabel } from './ledgerAuditPersistence';
 
 export type SettlementExportTab = 'ledger' | 'collections' | 'commissions' | 'unified';
@@ -39,6 +44,13 @@ export interface SettlementExportPayload {
 
 export function formatLongPeriodLabel(filter: DateFilterState): string {
   if (filter.mode === 'all') return 'All Time';
+  if (filter.mode === 'day') {
+    return formatShortPktDate(filter.day || getTodayPktDateKey());
+  }
+  if (filter.mode === 'year') {
+    const yr = (filter.year || getCurrentPktYearKey()).trim();
+    return /^\d{4}$/.test(yr) ? `Year ${yr}` : 'Selected Year';
+  }
   if (filter.mode === 'month') {
     if (!/^\d{4}-\d{2}$/.test(filter.month || '')) return 'Selected Month';
     const [y, m] = filter.month.split('-').map(Number);

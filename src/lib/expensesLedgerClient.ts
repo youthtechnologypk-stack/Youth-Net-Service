@@ -1,6 +1,12 @@
 import { buildPortalAuthHeaders } from './whatsappRouting';
 import { getActiveTenantId, getStoredSaasJwt } from './tenantState';
-import { getTodayPktDateKey, matchesDateFilter, toPktDateKey, type DateFilterState } from './dateFilter';
+import {
+  getCurrentPktYearKey,
+  getTodayPktDateKey,
+  matchesDateFilter,
+  toPktDateKey,
+  type DateFilterState,
+} from './dateFilter';
 import {
   computeUnifiedFinancialSummary,
   encodeVendorTagInNotes,
@@ -230,6 +236,7 @@ export async function fetchUnifiedLedgerFromApi(
   if (filter?.mode) qs.set('mode', filter.mode);
   if (filter?.day) qs.set('day', filter.day);
   if (filter?.month) qs.set('month', filter.month);
+  if (filter?.year) qs.set('year', filter.year);
   if (filter?.startDate) qs.set('startDate', filter.startDate);
   if (filter?.endDate) qs.set('endDate', filter.endDate);
 
@@ -256,6 +263,7 @@ export async function fetchExpensesFromApi(params?: {
   mode?: DateFilterState['mode'];
   day?: string;
   month?: string;
+  year?: string;
   startDate?: string;
   endDate?: string;
   category?: string;
@@ -269,6 +277,7 @@ export async function fetchExpensesFromApi(params?: {
   if (params?.mode) qs.set('mode', params.mode);
   if (params?.day) qs.set('day', params.day);
   if (params?.month) qs.set('month', params.month);
+  if (params?.year) qs.set('year', params.year);
   if (params?.startDate) qs.set('startDate', params.startDate);
   if (params?.endDate) qs.set('endDate', params.endDate);
   if (params?.category) qs.set('category', params.category);
@@ -305,6 +314,7 @@ export async function fetchExpensesFromApi(params?: {
       mode: params?.mode || 'all',
       day: params?.day || getTodayPktDateKey(),
       month: params?.month || getTodayPktDateKey().slice(0, 7),
+      year: params?.year || getCurrentPktYearKey(),
       startDate: params?.startDate || getTodayPktDateKey(),
       endDate: params?.endDate || getTodayPktDateKey(),
     };

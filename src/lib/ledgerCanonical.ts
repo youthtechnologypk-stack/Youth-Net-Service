@@ -11,6 +11,7 @@ import {
   DateFilterState,
   formatPktMonthLabel,
   getCurrentPktMonthKey,
+  getCurrentPktYearKey,
   getTodayPktDateKey,
   matchesDateFilter,
   toPktDateKey,
@@ -337,7 +338,7 @@ export function computeUnifiedFinancialSummary(params: {
     if (inv?.id) invoiceMap.set(inv.id, inv);
   }
 
-  const groupMonthly = filter.mode === 'all';
+  const groupMonthly = filter.mode === 'all' || filter.mode === 'year';
   const buckets = new Map<
     string,
     { collections: number; operationalExpenses: number; commissions: number }
@@ -584,13 +585,15 @@ export function computeUnifiedFinancialSummary(params: {
   };
 }
 
-export function getDefaultPktFilter(mode: DateFilterState['mode'] = 'month'): DateFilterState {
+export function getDefaultPktFilter(mode: DateFilterState['mode'] = 'day'): DateFilterState {
   const today = getTodayPktDateKey();
   const month = getCurrentPktMonthKey();
+  const year = getCurrentPktYearKey();
   return {
     mode,
     day: today,
     month,
+    year,
     startDate: `${month}-01`,
     endDate: today,
   };

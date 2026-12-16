@@ -5,6 +5,7 @@ import { sanitizeSlug } from './tenantUsersApi.ts';
 import {
   DateFilterState,
   getCurrentPktMonthKey,
+  getCurrentPktYearKey,
   getTodayPktDateKey,
   matchesDateFilter,
   toPktDateKey,
@@ -448,17 +449,25 @@ export async function ensureLegacySyncedToUnifiedTables(
 function parseFilterFromQuery(query: Request['query']): DateFilterState {
   const rawMode = String(query?.mode || 'all').trim().toLowerCase();
   const mode: DateFilterState['mode'] =
-    rawMode === 'day' || rawMode === 'month' || rawMode === 'range' || rawMode === 'all'
+    rawMode === 'day' ||
+    rawMode === 'month' ||
+    rawMode === 'year' ||
+    rawMode === 'range' ||
+    rawMode === 'all'
       ? rawMode
       : 'all';
   const today = getTodayPktDateKey();
   const currentMonth = getCurrentPktMonthKey();
+  const currentYear = getCurrentPktYearKey();
   const day = typeof query?.day === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(query.day)
     ? query.day
     : today;
   const month = typeof query?.month === 'string' && /^\d{4}-\d{2}$/.test(query.month)
     ? query.month
     : currentMonth;
+  const year = typeof query?.year === 'string' && /^\d{4}$/.test(query.year.trim())
+    ? query.year.trim()
+    : currentYear;
   const startDate =
     typeof query?.startDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(query.startDate)
       ? query.startDate
@@ -467,7 +476,7 @@ function parseFilterFromQuery(query: Request['query']): DateFilterState {
     typeof query?.endDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(query.endDate)
       ? query.endDate
       : today;
-  return { mode, day, month, startDate, endDate };
+  return { mode, day, month, year, startDate, endDate };
 }
 
 export function registerExpensesLedgerApi(app: Express, rawSb: SupabaseClient | null): void {

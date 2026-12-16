@@ -49,7 +49,6 @@ import {
   DailyExpenseCategory,
   DailyExpensePaymentMethod,
   DailyReportFilterState,
-  DailyReportPeriodMode,
   SupabaseDailyExpense,
   computeDailyCashReportSummary,
   createDailyExpense,
@@ -71,12 +70,12 @@ import {
 } from '../lib/dailyCashReportExport';
 import { getCachedGlobalSystemSettings } from '../lib/systemSettings';
 import {
-  getCurrentMonthInputValue,
-  getMonthStartDateInputValue,
+  createDefaultDateFilter,
   getTodayDateInputValue,
   getTodayPktDateKey,
   isValidYmdDate,
 } from '../lib/dateFilter';
+import { DateFilterToolbar } from './DateFilterToolbar';
 import { useCurrency } from '../context/CurrencyContext';
 import { useTheme } from '../context/ThemeContext';
 import { SystemRole, UserAccount } from '../types/auth';
@@ -106,17 +105,9 @@ export const DailyCashReportView: React.FC<DailyCashReportViewProps> = ({
   const effectiveRole: SystemRole = propRole || activeUser?.role || 'ADMIN';
   const canManageExpenses = effectiveRole === 'ADMIN' || effectiveRole === 'MANAGER';
 
-  const [filter, setFilter] = useState<DailyReportFilterState>(() => {
-    const today = getTodayDateInputValue();
-    const month = getCurrentMonthInputValue();
-    return {
-      mode: 'month',
-      day: today,
-      month,
-      startDate: getMonthStartDateInputValue(month),
-      endDate: today,
-    };
-  });
+  const [filter, setFilter] = useState<DailyReportFilterState>(() =>
+    createDefaultDateFilter('day')
+  );
 
   const [ispExpenses, setIspExpenses] = useState<SupabaseIspExpense[]>([]);
   const [commissionPayouts, setCommissionPayouts] = useState<SupabaseIspCommissionPayout[]>([]);
@@ -607,78 +598,17 @@ export const DailyCashReportView: React.FC<DailyCashReportViewProps> = ({
         </div>
       )}
 
-      {/* Period Filter Toolbar (Single Day / Month / Custom Range / All Time in PKT) */}
-      <div className="bg-slate-900/90 border border-slate-800 rounded-xl p-3.5 flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="flex items-center gap-1 p-1 bg-slate-950 border border-slate-800 rounded-lg text-xs font-medium">
-            {(
-              [
-                { id: 'day', label: 'Single Day' },
-                { id: 'month', label: 'Month-Wise' },
-                { id: 'range', label: 'Custom Range' },
-                { id: 'all', label: 'All Time' },
-              ] as Array<{ id: DailyReportPeriodMode; label: string }>
-            ).map((opt) => (
-              <button
-                key={opt.id}
-                type="button"
-                onClick={() => setFilter((prev) => ({ ...prev, mode: opt.id }))}
-                className={`px-3 py-1.5 rounded-md transition cursor-pointer whitespace-nowrap shrink-0 ${
-                  filter.mode === opt.id
-                    ? 'bg-sky-600 text-white font-bold'
-                    : 'text-slate-400 hover:text-white'
-                }`}
-              >
-                {opt.label}
-              </button>
-            ))}
-          </div>
-
-          {filter.mode === 'day' && (
-            <div className="flex items-center gap-1.5">
-              <Calendar className="w-3.5 h-3.5 text-cyan-400" />
-              <input
-                type="date"
-                value={filter.day || getTodayDateInputValue()}
-                onChange={(e) => setFilter((prev) => ({ ...prev, day: e.target.value }))}
-                className="bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs font-mono text-white focus:outline-none focus:border-cyan-500"
-              />
-            </div>
-          )}
-
-          {filter.mode === 'month' && (
-            <input
-              type="month"
-              value={filter.month}
-              onChange={(e) => setFilter((prev) => ({ ...prev, month: e.target.value }))}
-              className="bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs font-mono text-white focus:outline-none focus:border-cyan-500"
-            />
-          )}
-
-          {filter.mode === 'range' && (
-            <div className="flex items-center gap-1.5 text-xs font-mono text-slate-400">
-              <input
-                type="date"
-                value={filter.startDate}
-                onChange={(e) => setFilter((prev) => ({ ...prev, startDate: e.target.value }))}
-                className="bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-white focus:outline-none focus:border-cyan-500"
-              />
-              <span>to</span>
-              <input
-                type="date"
-                value={filter.endDate}
-                onChange={(e) => setFilter((prev) => ({ ...prev, endDate: e.target.value }))}
-                className="bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-white focus:outline-none focus:border-cyan-500"
-              />
-            </div>
-          )}
-        </div>
-
-        <div className="text-xs font-mono text-slate-400 tabular-nums">
-          {summary.collectionsCount} collections · {summary.expensesCount} expenses ·{' '}
-          {summary.commissionsCount} commissions (PKT)
-        </div>
-      </div>
+      {/* Period Filter Toolbar (Single Day / Month-Wise / Yearly / Custom Date Range / All Time in PKT) */}
+      <DateFilterToolbar
+        value={filter}
+        onChange={setFilter}
+        extraActions={
+          <span className="text-[11px] font-mono text-slate-400 tabular-nums whitespace-nowrap">
+            {summary.collectionsCount} collections &middot; {summary.expensesCount} expenses &middot;{' '}
+            {summary.commissionsCount} commissions (PKT)
+          </span>
+        }
+      />
 
       {/* 5 Summary KPI Cards (Aligned 1:1 with ISP Profit & Expense Ledger) */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3.5">
@@ -783,7 +713,7 @@ export const DailyCashReportView: React.FC<DailyCashReportViewProps> = ({
               No collections, expenses, or commissions logged in {describeDailyReportFilter(filter)}
             </p>
             <p className="text-xs text-slate-500">
-              Add a daily expense or switch to Month-Wise / All Time to inspect cashflow trends.
+              Add a daily expense or switch to Month-Wise / Yearly / All Time to inspect cashflow trends.
             </p>
           </div>
         ) : (

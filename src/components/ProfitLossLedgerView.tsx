@@ -145,7 +145,7 @@ export const ProfitLossLedgerView: React.FC<ProfitLossLedgerViewProps> = ({
   const canManageExpenses = perms.expenses_ledger;
 
   const [dateFilter, setDateFilter] = useState<DateFilterState>(() =>
-    createDefaultDateFilter('month')
+    createDefaultDateFilter('day')
   );
   const [includeProjectedBaseSalaries, setIncludeProjectedBaseSalaries] =
     useState<boolean>(false);
@@ -1094,7 +1094,7 @@ export const ProfitLossLedgerView: React.FC<ProfitLossLedgerViewProps> = ({
                 <span>Income vs. Total Expenses vs. Net Profit</span>
               </h2>
               <p className="text-xs text-slate-400 mt-0.5 font-mono tabular-nums">
-                {dateFilter.mode === 'all' ? 'Monthly' : 'Daily'} P&amp;L comparison (
+                {dateFilter.mode === 'all' || dateFilter.mode === 'year' ? 'Monthly' : 'Daily'} P&amp;L comparison (
                 {describeDateFilter(dateFilter)})
               </p>
             </div>

@@ -1,4 +1,4 @@
-export type DateFilterMode = 'day' | 'month' | 'range' | 'all';
+export type DateFilterMode = 'day' | 'month' | 'year' | 'range' | 'all';
 
 export interface DateFilterState {
   mode: DateFilterMode;
@@ -6,6 +6,8 @@ export interface DateFilterState {
   day?: string;
   /** YYYY-MM format, e.g. '2026-12' */
   month: string;
+  /** YYYY format, e.g. '2026' */
+  year?: string;
   /** YYYY-MM-DD format */
   startDate: string;
   /** YYYY-MM-DD format */
@@ -20,18 +22,24 @@ export function getCurrentMonthInputValue(): string {
   return getCurrentPktMonthKey();
 }
 
+export function getCurrentYearInputValue(): string {
+  return getCurrentPktYearKey();
+}
+
 export function getMonthStartDateInputValue(monthStr?: string): string {
   const target = monthStr && /^\d{4}-\d{2}$/.test(monthStr) ? monthStr : getCurrentMonthInputValue();
   return `${target}-01`;
 }
 
-export function createDefaultDateFilter(mode: DateFilterMode = 'month'): DateFilterState {
+export function createDefaultDateFilter(mode: DateFilterMode = 'day'): DateFilterState {
   const today = getTodayPktDateKey();
   const currentMonth = getCurrentPktMonthKey();
+  const currentYear = getCurrentPktYearKey();
   return {
     mode,
     day: today,
     month: currentMonth,
+    year: currentYear,
     startDate: getMonthStartDateInputValue(currentMonth),
     endDate: today,
   };
@@ -97,6 +105,12 @@ export function matchesDateFilter(
     return validPktKeys.some((ymd) => ymd.slice(0, 7) === targetMonth);
   }
 
+  if (filter.mode === 'year') {
+    const targetYear = (filter.year || getCurrentPktYearKey()).trim();
+    if (!/^\d{4}$/.test(targetYear)) return true;
+    return validPktKeys.some((ymd) => ymd.slice(0, 4) === targetYear);
+  }
+
   if (filter.mode === 'range') {
     const hasStart = Boolean(filter.startDate && /^\d{4}-\d{2}-\d{2}$/.test(filter.startDate));
     const hasEnd = Boolean(filter.endDate && /^\d{4}-\d{2}-\d{2}$/.test(filter.endDate));
@@ -116,11 +130,15 @@ export function describeDateFilter(filter: DateFilterState): string {
   if (filter.mode === 'all') return 'All Time';
   if (filter.mode === 'day') {
     const target = filter.day || getTodayPktDateKey();
-    return formatPktDateLabel(target);
+    return formatShortPktDate(target);
   }
   if (filter.mode === 'month') {
     if (!/^\d{4}-\d{2}$/.test(filter.month)) return 'Selected Month';
     return formatPktMonthLabel(filter.month);
+  }
+  if (filter.mode === 'year') {
+    const targetYear = (filter.year || getCurrentPktYearKey()).trim();
+    return /^\d{4}$/.test(targetYear) ? `Year ${targetYear}` : 'Selected Year';
   }
   const s = filter.startDate || '...';
   const e = filter.endDate || '...';

@@ -160,7 +160,7 @@ export const ReceivingVsDuesChart: React.FC<ReceivingVsDuesChartProps> = ({
     );
   }, [rawPayments, activeFilter]);
 
-  const isMonthlyGrouping = activeFilter.mode === 'all';
+  const isMonthlyGrouping = activeFilter.mode === 'all' || activeFilter.mode === 'year';
 
   const chartData = useMemo<ChartBucket[]>(() => {
     const buckets: Record<string, { received: number; dues: number; invoiceCount: number }> = {};

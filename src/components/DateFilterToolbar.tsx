@@ -6,6 +6,7 @@ import {
   createDefaultDateFilter,
   describeDateFilter,
   getCurrentMonthInputValue,
+  getCurrentYearInputValue,
   getMonthStartDateInputValue,
   getTodayDateInputValue,
 } from '../lib/dateFilter';
@@ -31,26 +32,43 @@ export const DateFilterToolbar: React.FC<DateFilterToolbarProps> = ({
   className = '',
   extraActions,
 }) => {
+  const todayPkt = getTodayDateInputValue();
+  const currentYear = getCurrentYearInputValue();
+  const currentYearNum = Number(currentYear) || new Date().getFullYear();
+
+  const yearOptions = React.useMemo(() => {
+    const set = new Set<string>();
+    for (let y = currentYearNum + 1; y >= currentYearNum - 5; y--) {
+      set.add(String(y));
+    }
+    if (value.year && /^\d{4}$/.test(value.year)) {
+      set.add(value.year);
+    }
+    return Array.from(set).sort((a, b) => b.localeCompare(a));
+  }, [currentYearNum, value.year]);
+
   const handleModeChange = (mode: DateFilterMode) => {
-    const day = value.day || getTodayDateInputValue();
+    const day = value.day || todayPkt;
     const currentMonth = value.month || getCurrentMonthInputValue();
+    const year = value.year || currentYear;
     const startDate = value.startDate || getMonthStartDateInputValue(currentMonth);
-    const endDate = value.endDate || getTodayDateInputValue();
+    const endDate = value.endDate || todayPkt;
     onChange({
       mode,
       day,
       month: currentMonth,
+      year,
       startDate,
       endDate,
     });
   };
 
   const handleClear = () => {
-    onChange({
-      ...createDefaultDateFilter('all'),
-      mode: 'all',
-    });
+    onChange(createDefaultDateFilter('day'));
   };
+
+  const isDefaultToday =
+    value.mode === 'day' && (value.day || todayPkt) === todayPkt;
 
   const hasCountSummary =
     typeof totalCount === 'number' && typeof filteredCount === 'number';
@@ -93,6 +111,17 @@ export const DateFilterToolbar: React.FC<DateFilterToolbarProps> = ({
           </button>
           <button
             type="button"
+            onClick={() => handleModeChange('year')}
+            className={`px-3 py-1.5 rounded-md font-semibold transition cursor-pointer whitespace-nowrap shrink-0 ${
+              value.mode === 'year'
+                ? 'bg-cyan-600 text-slate-950 font-bold'
+                : 'text-slate-400 hover:text-white'
+            }`}
+          >
+            Yearly
+          </button>
+          <button
+            type="button"
             onClick={() => handleModeChange('range')}
             className={`px-3 py-1.5 rounded-md font-semibold transition cursor-pointer whitespace-nowrap shrink-0 ${
               value.mode === 'range'
@@ -132,12 +161,12 @@ export const DateFilterToolbar: React.FC<DateFilterToolbarProps> = ({
             <input
               type="date"
               aria-label="Single Day Date"
-              value={value.day || getTodayDateInputValue()}
+              value={value.day || todayPkt}
               onChange={(e) =>
                 onChange({
                   ...value,
                   mode: 'day',
-                  day: e.target.value || getTodayDateInputValue(),
+                  day: e.target.value || todayPkt,
                 })
               }
               className="bg-transparent text-white font-mono text-xs focus:outline-none cursor-pointer"
@@ -160,6 +189,30 @@ export const DateFilterToolbar: React.FC<DateFilterToolbarProps> = ({
               }
               className="bg-transparent text-white font-mono text-xs focus:outline-none cursor-pointer"
             />
+          </label>
+        )}
+
+        {value.mode === 'year' && (
+          <label className="flex items-center gap-2 bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5">
+            <span className="text-[11px] font-mono text-slate-400 whitespace-nowrap">Year:</span>
+            <select
+              aria-label="Select Year"
+              value={value.year || currentYear}
+              onChange={(e) =>
+                onChange({
+                  ...value,
+                  mode: 'year',
+                  year: e.target.value || currentYear,
+                })
+              }
+              className="bg-transparent text-white font-mono text-xs focus:outline-none cursor-pointer"
+            >
+              {yearOptions.map((yr) => (
+                <option key={yr} value={yr} className="bg-slate-950 text-white">
+                  {yr}
+                </option>
+              ))}
+            </select>
           </label>
         )}
 
@@ -205,9 +258,9 @@ export const DateFilterToolbar: React.FC<DateFilterToolbarProps> = ({
         <button
           type="button"
           onClick={handleClear}
-          disabled={value.mode === 'all'}
+          disabled={isDefaultToday}
           className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-45 disabled:cursor-not-allowed text-slate-200 border border-slate-700 font-semibold text-xs flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap shrink-0"
-          title="Reset period filter to All Time"
+          title="Reset period filter to Single Day (Today PKT)"
         >
           <RotateCcw className="w-3.5 h-3.5 text-cyan-400" />
           <span>Clear Filter</span>
