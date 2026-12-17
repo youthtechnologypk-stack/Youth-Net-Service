@@ -55,9 +55,11 @@ import { RevenueTrendChart } from './RevenueTrendChart';
 import { whatsappBusinessService, WhatsAppAuditRecord } from '../services/whatsappBusinessService';
 import {
   restoreSubscriberOnInvoicePaid,
+  rollbackSubscriberValidityOnInvoiceRevertOrDelete,
   safeUpdateInvoiceInSupabase,
   shiftBillToNextMonth,
 } from '../lib/billingAndNetwork';
+import { deleteInvoiceApi, updateInvoiceApi, type RollbackSummary } from '../lib/inventoryInvoiceSync';
 import { computeExactCalendarMonthRechargeExpiry } from '../lib/calendarMonth';
 import { getTodayPktDateKey, toPktDateKey } from '../lib/dateFilter';
 import {
@@ -162,20 +164,80 @@ export const BillingManagement: React.FC<BillingManagementProps> = ({
   const [invoiceToDelete, setInvoiceToDelete] = useState<Invoice | null>(null);
   const [isDeleteModalOpen, setIsDeleteModalOpen] = useState<boolean>(false);
 
-  const handleConfirmDeleteInvoice = () => {
+  const handleConfirmDeleteInvoice = async () => {
     if (!perms.edit_delete_invoice) return;
     if (!invoiceToDelete) return;
-    deleteInvoice(invoiceToDelete.id);
+    const targetInv = invoiceToDelete;
+    const custNameKey = (targetInv?.customerName || '').toLowerCase();
+    const linkedCust =
+      customerMap.get(targetInv?.customerId) || (custNameKey ? customerMap.get(custNameKey) : undefined);
+    const portalSub = resolvePortalClientForInvoice(targetInv);
+    const targetUsername = (
+      linkedCust?.pppoeUsername ||
+      portalSub?.username ||
+      (targetInv?.customerName && !targetInv.customerName.includes(' ') ? targetInv.customerName : '')
+    )
+      .trim()
+      .toLowerCase();
+
+    let rollback: RollbackSummary | undefined;
+    try {
+      const { data: sbInv } = await supabase
+        .from('invoices')
+        .select('*')
+        .or(`id.eq.${targetInv.id},invoice_no.eq.${targetInv.invoiceNumber}`)
+        .limit(1)
+        .maybeSingle();
+
+      if (sbInv?.id) {
+        const res = await deleteInvoiceApi(String(sbInv.id), { deleteLinkedPayments: true });
+        rollback = res.rollback;
+      } else if (targetInv.status === 'paid' && targetUsername) {
+        rollback = await rollbackSubscriberValidityOnInvoiceRevertOrDelete({
+          invoice: {
+            id: targetInv.id,
+            invoice_no: targetInv.invoiceNumber,
+            subscriber_username: targetUsername,
+            status: 'PAID',
+            due_date: targetInv.dueDate,
+          },
+          mode: 'delete',
+          deleteLinkedPayments: true,
+        });
+      }
+    } catch (err: any) {
+      setStudioNotice({
+        type: 'error',
+        text: err?.message || `Failed to roll back / delete invoice #${targetInv.invoiceNumber}.`,
+      });
+    }
+
+    deleteInvoice(targetInv.id);
     try {
       const raw = localStorage.getItem('youthnet_invoices');
       if (raw) {
         const parsed = JSON.parse(raw);
         if (Array.isArray(parsed)) {
-          const updated = parsed.filter((i: Invoice) => i.id !== invoiceToDelete.id);
+          const updated = parsed.filter((i: Invoice) => i.id !== targetInv.id);
           localStorage.setItem('youthnet_invoices', JSON.stringify(updated));
         }
       }
     } catch {}
+
+    if (rollback?.rolledBack) {
+      setStudioNotice({
+        type: 'success',
+        text: rollback.restoredExpiryYmd
+          ? `Invoice deleted & subscriber validity rolled back to ${rollback.restoredExpiryYmd}.`
+          : `Invoice #${targetInv.invoiceNumber} deleted & subscriber status rolled back to ${rollback.restoredStatus || 'EXPIRED'}.`,
+      });
+      void fetchPortalClients();
+    } else {
+      setStudioNotice({
+        type: 'success',
+        text: `Invoice #${targetInv.invoiceNumber} deleted successfully.`,
+      });
+    }
     setIsDeleteModalOpen(false);
     setInvoiceToDelete(null);
   };
@@ -833,6 +895,23 @@ export const BillingManagement: React.FC<BillingManagementProps> = ({
     }
 
     // Direct Supabase PostgreSQL update + auto-restore subscriber & clear shifted flag
+    const rawPreExp =
+      portalSub?.expiry_date || (portalSub as any)?.next_billing_date || linkedCust?.expiryDate || null;
+    const prePaidExpirySnap =
+      rawPreExp && /^\d{4}-\d{2}-\d{2}/.test(String(rawPreExp).trim())
+        ? String(rawPreExp).trim().slice(0, 10)
+        : null;
+    const prePaidStatusSnap = portalSub
+      ? String(
+          portalSub.account_status ||
+            (portalSub.is_suspended || portalSub.billing_status === 'SUSPENDED_EXPIRED'
+              ? 'EXPIRED'
+              : 'ACTIVE')
+        )
+          .trim()
+          .toUpperCase()
+      : null;
+
     try {
       void safeUpdateInvoiceInSupabase(
         { id: invoice.id, invoiceNo: invoice.invoiceNumber },
@@ -843,6 +922,8 @@ export const BillingManagement: React.FC<BillingManagementProps> = ({
           paid_at: details.paidAt || new Date().toISOString(),
           due_date: expectedPaidExact.expiryYmd,
           next_due_date: expectedPaidExact.expiryYmd,
+          ...(prePaidExpirySnap ? { previous_expiry_date: prePaidExpirySnap } : {}),
+          ...(prePaidStatusSnap ? { previous_status: prePaidStatusSnap } : {}),
           cycle_day: expectedPaidExact.billingDay,
           payment_method: String(details.paymentMethod || 'CASH').toUpperCase(),
           shifted_to_next_month: false,
@@ -858,14 +939,29 @@ export const BillingManagement: React.FC<BillingManagementProps> = ({
             amountPaid: details.amount,
             notes: `NOC Studio payment recorded for Invoice #${invoice.invoiceNumber}`,
           }).then((restoreRes) => {
-            if (restoreRes?.newExpiryIso && restoreRes.newExpiryIso !== expectedPaidExact.expiryYmd) {
-              updateInvoice(invoice.id, { dueDate: restoreRes.newExpiryIso });
+            if (
+              (restoreRes?.newExpiryIso && restoreRes.newExpiryIso !== expectedPaidExact.expiryYmd) ||
+              (restoreRes?.previousExpiryDate && restoreRes.previousExpiryDate !== prePaidExpirySnap)
+            ) {
+              if (restoreRes?.newExpiryIso) {
+                updateInvoice(invoice.id, { dueDate: restoreRes.newExpiryIso });
+              }
               void safeUpdateInvoiceInSupabase(
                 { id: invoice.id, invoiceNo: invoice.invoiceNumber },
                 {
-                  due_date: restoreRes.newExpiryIso,
-                  next_due_date: restoreRes.newExpiryIso,
-                  cycle_day: Number(restoreRes.newExpiryIso.slice(8, 10)) || expectedPaidExact.billingDay,
+                  ...(restoreRes?.newExpiryIso
+                    ? {
+                        due_date: restoreRes.newExpiryIso,
+                        next_due_date: restoreRes.newExpiryIso,
+                        cycle_day: Number(restoreRes.newExpiryIso.slice(8, 10)) || expectedPaidExact.billingDay,
+                      }
+                    : {}),
+                  ...(restoreRes?.previousExpiryDate
+                    ? { previous_expiry_date: restoreRes.previousExpiryDate }
+                    : {}),
+                  ...(restoreRes?.previousStatus
+                    ? { previous_status: restoreRes.previousStatus }
+                    : {}),
                 }
               );
             }
@@ -972,20 +1068,96 @@ export const BillingManagement: React.FC<BillingManagementProps> = ({
     setIsRevertModalOpen(true);
   };
 
-  const handleConfirmRevert = () => {
+  const handleConfirmRevert = async () => {
     if (!invoiceToRevert) return;
-    // Determine whether to set to overdue or unpaid based on due date
-    const todayYmd = new Date().toISOString().slice(0, 10);
-    const dueYmd = (invoiceToRevert.dueDate || '').slice(0, 10);
-    const isPastDue = Boolean(dueYmd && dueYmd < todayYmd);
+    const targetInv = invoiceToRevert;
+    const custNameKey = (targetInv?.customerName || '').toLowerCase();
+    const linkedCust =
+      customerMap.get(targetInv?.customerId) || (custNameKey ? customerMap.get(custNameKey) : undefined);
+    const portalSub = resolvePortalClientForInvoice(targetInv);
+    const targetUsername = (
+      linkedCust?.pppoeUsername ||
+      portalSub?.username ||
+      (targetInv?.customerName && !targetInv.customerName.includes(' ') ? targetInv.customerName : '')
+    )
+      .trim()
+      .toLowerCase();
+
+    // Determine whether to set to overdue or unpaid based on restored/current due date
+    const todayYmd = getTodayPktDateKey();
+    let rollback: RollbackSummary | undefined;
+
+    try {
+      const { data: sbInv } = await supabase
+        .from('invoices')
+        .select('*')
+        .or(`id.eq.${targetInv.id},invoice_no.eq.${targetInv.invoiceNumber}`)
+        .limit(1)
+        .maybeSingle();
+
+      if (sbInv?.id) {
+        const dueYmd = (sbInv.previous_expiry_date || sbInv.due_date || targetInv.dueDate || todayYmd).slice(0, 10);
+        const safeDueYmd = /^\d{4}-\d{2}-\d{2}$/.test(dueYmd) ? dueYmd : todayYmd;
+        const isPastDue = Boolean(safeDueYmd < todayYmd);
+        const res = await updateInvoiceApi(String(sbInv.id), {
+          amount: Number(sbInv.amount ?? targetInv.totalAmount ?? 0),
+          due_date: safeDueYmd,
+          status: isPastDue ? 'OVERDUE' : 'DUE',
+          paid_amount: 0,
+          payment_date: null,
+          paid_at: null,
+          previous_expiry_date: null,
+          previous_status: null,
+          next_due_date: null,
+          shifted_to_next_month: false,
+        });
+        rollback = res.rollback;
+      } else if (targetUsername) {
+        rollback = await rollbackSubscriberValidityOnInvoiceRevertOrDelete({
+          invoice: {
+            id: targetInv.id,
+            invoice_no: targetInv.invoiceNumber,
+            subscriber_username: targetUsername,
+            status: 'PAID',
+            due_date: targetInv.dueDate,
+          },
+          mode: 'revert',
+          deleteLinkedPayments: true,
+        });
+      }
+    } catch (err: any) {
+      setStudioNotice({
+        type: 'error',
+        text: err?.message || `Failed to revert invoice #${targetInv.invoiceNumber}.`,
+      });
+    }
+
+    const effectiveDueYmd = (rollback?.restoredExpiryYmd || targetInv.dueDate || '').slice(0, 10);
+    const isPastDue = Boolean(effectiveDueYmd && effectiveDueYmd < todayYmd);
     const newStatus: InvoiceStatus = isPastDue ? 'overdue' : 'unpaid';
 
-    updateInvoice(invoiceToRevert.id, {
+    updateInvoice(targetInv.id, {
       status: newStatus,
+      ...(rollback?.restoredExpiryYmd ? { dueDate: rollback.restoredExpiryYmd } : {}),
       paidAt: undefined,
       paymentMethod: undefined,
       receiptNumber: undefined,
     });
+
+    if (rollback?.rolledBack) {
+      setStudioNotice({
+        type: 'success',
+        text: rollback.restoredExpiryYmd
+          ? `Invoice #${targetInv.invoiceNumber} reverted to DUE & subscriber validity rolled back to ${rollback.restoredExpiryYmd}.`
+          : `Invoice #${targetInv.invoiceNumber} reverted to DUE & subscriber status rolled back to ${rollback.restoredStatus || 'EXPIRED'}.`,
+      });
+      void fetchPortalClients();
+    } else {
+      setStudioNotice({
+        type: 'success',
+        text: `Invoice #${targetInv.invoiceNumber} reverted to ${newStatus.toUpperCase()}.`,
+      });
+    }
 
     setIsRevertModalOpen(false);
     setInvoiceToRevert(null);
@@ -2724,8 +2896,9 @@ export const BillingManagement: React.FC<BillingManagementProps> = ({
 
             <p className="text-slate-300 text-xs leading-relaxed">
               This action will mark the invoice status back to{' '}
-              <strong className="text-amber-400 font-mono">DUE</strong>, remove the payment arrival
-              timestamp, and reinstate the customer's outstanding balance in the ledger.
+              <strong className="text-amber-400 font-mono">DUE</strong>, void linked payment receipts,
+              roll back the subscriber&apos;s expiry &amp; MikroTik active/expired status to its pre-payment state,
+              and reinstate the customer&apos;s outstanding balance in the ledger.
             </p>
 
             <div className="flex items-center justify-end gap-2.5 pt-3 border-t border-slate-800">
@@ -2782,12 +2955,16 @@ export const BillingManagement: React.FC<BillingManagementProps> = ({
         title="Delete Billing Invoice"
         itemName={invoiceToDelete ? `${invoiceToDelete.invoiceNumber} (${invoiceToDelete.customerName})` : ''}
         itemType="item"
-        description="This will permanently delete this invoice record from localStorage and the billing ledger."
+        description={
+          invoiceToDelete?.status === 'paid'
+            ? 'This invoice is PAID. Deleting it will permanently remove the invoice, void linked payment receipts, and automatically roll back the subscriber validity & MikroTik status.'
+            : 'This will permanently delete this invoice record from persistent storage and the billing ledger.'
+        }
         confirmText="Delete Invoice"
         cleanupSteps={[
-          'Remove invoice record from persistent storage (youthnet_invoices)',
-          'Update audit ledger balance and revenue metrics in real time',
-          'Retain system event trace for Carrier SLA compliance',
+          'Remove invoice record from database and local ledger',
+          'Roll back subscriber expiry & MikroTik status if PAID, and void linked receipts',
+          'Recalculate Total Received, Daily Cash Report, and Profit Ledger immediately',
         ]}
       />
 

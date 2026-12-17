@@ -633,6 +633,28 @@ export const FieldAgentPortal: React.FC<FieldAgentPortalProps> = ({
         return;
       }
 
+      const rawPreExp =
+        subDirMatch?.expiry_date ||
+        subDirMatch?.next_billing_date ||
+        customerMatchPre?.expiryDate ||
+        null;
+      const prePaidExpirySnap =
+        newStatus === 'PAID' && rawPreExp && /^\d{4}-\d{2}-\d{2}/.test(String(rawPreExp).trim())
+          ? String(rawPreExp).trim().slice(0, 10)
+          : null;
+      const prePaidStatusSnap =
+        newStatus === 'PAID' && (subDirMatch || customerMatchPre)
+          ? String(
+              (subDirMatch as any)?.account_status ||
+                ((subDirMatch as any)?.is_suspended ||
+                (subDirMatch as any)?.billing_status === 'SUSPENDED_EXPIRED'
+                  ? 'EXPIRED'
+                  : customerMatchPre?.status || 'ACTIVE')
+            )
+              .trim()
+              .toUpperCase()
+          : null;
+
       // 1. Update invoice in Supabase: status, paid_amount, payment_date, paid_at, and exact +1 calendar month due_date/next_due_date on PAID
       const invoiceUpdateData: Partial<SupabaseInvoice> & Record<string, any> = {
         status: newStatus,
@@ -644,6 +666,8 @@ export const FieldAgentPortal: React.FC<FieldAgentPortalProps> = ({
           ? {
               due_date: nextExpiryDate,
               next_due_date: nextExpiryDate,
+              ...(prePaidExpirySnap ? { previous_expiry_date: prePaidExpirySnap } : {}),
+              ...(prePaidStatusSnap ? { previous_status: prePaidStatusSnap } : {}),
               shifted_to_next_month: false,
             }
           : {}),
@@ -673,12 +697,21 @@ export const FieldAgentPortal: React.FC<FieldAgentPortalProps> = ({
         });
         if (restoreRes.newExpiryIso) {
           rechargedExpiryYmd = restoreRes.newExpiryIso;
-          if (restoreRes.newExpiryIso !== nextExpiryDate) {
+          if (
+            restoreRes.newExpiryIso !== nextExpiryDate ||
+            restoreRes.previousExpiryDate !== prePaidExpirySnap
+          ) {
             void safeUpdateInvoiceInSupabase(
               { id: inv.id, invoiceNo: inv.invoice_no },
               {
                 due_date: restoreRes.newExpiryIso,
                 next_due_date: restoreRes.newExpiryIso,
+                ...(restoreRes.previousExpiryDate
+                  ? { previous_expiry_date: restoreRes.previousExpiryDate }
+                  : {}),
+                ...(restoreRes.previousStatus
+                  ? { previous_status: restoreRes.previousStatus }
+                  : {}),
                 cycle_day: Number(restoreRes.newExpiryIso.slice(8, 10)) || anchorDay,
               }
             ).catch(() => {});

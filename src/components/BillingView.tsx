@@ -110,6 +110,7 @@ import {
   FIELD_STAFF_ROLES,
   LiveFieldAgentLedger,
   computeBillingAnchorDay,
+  extractYmdString,
   fetchLiveFieldStaffWithBalances,
   formatShortGraceDate,
   getSubscriberGraceUntilIso,
@@ -615,6 +616,20 @@ export const BillingView: React.FC<BillingViewProps> = ({
       let rechargedExpiryYmd: string | null = null;
       let restoredProfileName: string | null = null;
       let anchoredDueDateYmd: string | null = null;
+      let capturedPrevExpiryYmd: string | null =
+        extractYmdString(
+          clientForRenewal?.expiry_date || (clientForRenewal as any)?.next_billing_date || undefined
+        ) || null;
+      let capturedPrevStatus: string | null = clientForRenewal
+        ? String(
+            clientForRenewal.account_status ||
+              (clientForRenewal.is_suspended || clientForRenewal.billing_status === 'SUSPENDED_EXPIRED'
+                ? 'EXPIRED'
+                : 'ACTIVE')
+          )
+            .trim()
+            .toUpperCase()
+        : null;
       if (newStatus === 'PAID') {
         if (markPaidWalletStatus?.blocked) {
           const msg =
@@ -648,6 +663,8 @@ export const BillingView: React.FC<BillingViewProps> = ({
         rechargedExpiryYmd = restoreRes.newExpiryIso || null;
         restoredProfileName = restoreRes.restoredProfile || null;
         anchoredDueDateYmd = restoreRes.anchoredFromDueDate || selectedInvoice.due_date || null;
+        if (restoreRes.previousExpiryDate) capturedPrevExpiryYmd = restoreRes.previousExpiryDate;
+        if (restoreRes.previousStatus) capturedPrevStatus = restoreRes.previousStatus;
       }
 
       // 1 & 2. Identify collecting agent & record payment atomically via backend API (with Supabase fallback)
@@ -686,6 +703,8 @@ export const BillingView: React.FC<BillingViewProps> = ({
         paymentDateYmd: cleanPaymentYmd,
         cycleDay: renewalAnchorDay,
         nextDueDateYmd: newStatus === 'PAID' ? nextExpiryStr : undefined,
+        previousExpiryDate: newStatus === 'PAID' ? capturedPrevExpiryYmd : undefined,
+        previousStatus: newStatus === 'PAID' ? capturedPrevStatus : undefined,
         collectorId,
         collectorName,
         notes: `Billing collection for Invoice #${selectedInvoice.invoice_no} (${paidPaymentMethod})`,
@@ -702,7 +721,13 @@ export const BillingView: React.FC<BillingViewProps> = ({
                 paid_at: pktYmdToIsoTimestamp(cleanPaymentYmd),
                 cycle_day: renewalAnchorDay,
                 ...(newStatus === 'PAID'
-                  ? { due_date: nextExpiryStr, next_due_date: nextExpiryStr, shifted_to_next_month: false }
+                  ? {
+                      due_date: nextExpiryStr,
+                      next_due_date: nextExpiryStr,
+                      previous_expiry_date: capturedPrevExpiryYmd,
+                      previous_status: capturedPrevStatus,
+                      shifted_to_next_month: false,
+                    }
                   : {}),
               }
             : row
@@ -992,11 +1017,35 @@ export const BillingView: React.FC<BillingViewProps> = ({
 
       let syncNote = '';
       let resolvedPaidExpiry: string | null = null;
-      const wasAlreadyPaid = String(invoiceToEdit.status || '').toUpperCase() === 'PAID';
+      const origStatusUpper = String(invoiceToEdit.status || '').toUpperCase();
+      const wasAlreadyPaid = origStatusUpper === 'PAID';
+      const wasPaidOrPartial = origStatusUpper === 'PAID' || origStatusUpper === 'PARTIAL';
+      const isRevertingToDueOrOverdue =
+        wasPaidOrPartial && (editStatus === 'DUE' || editStatus === 'OVERDUE');
       const cleanEditPayYmd = isValidYmdDate(editPaymentDate)
         ? editPaymentDate.trim()
         : getInvoicePaymentDateKey(invoiceToEdit) || getTodayPktDateKey();
-      if (selectedProfileClean) {
+      const preEditClient = portalClients.find(
+        (c) =>
+          (c.username || '').trim().toLowerCase() ===
+          (invoiceToEdit.subscriber_username || '').trim().toLowerCase()
+      );
+      let capturedPrevExpiryYmd: string | null =
+        extractYmdString(
+          preEditClient?.expiry_date || (preEditClient as any)?.next_billing_date || undefined
+        ) || null;
+      let capturedPrevStatus: string | null = preEditClient
+        ? String(
+            preEditClient.account_status ||
+              (preEditClient.is_suspended || preEditClient.billing_status === 'SUSPENDED_EXPIRED'
+                ? 'EXPIRED'
+                : 'ACTIVE')
+          )
+            .trim()
+            .toUpperCase()
+        : null;
+
+      if (selectedProfileClean && !isRevertingToDueOrOverdue) {
         const syncRes = await syncSubscriberPackageAndRestoreIfPaid({
           username: invoiceToEdit.subscriber_username,
           selectedProfile: selectedProfileClean,
@@ -1010,6 +1059,8 @@ export const BillingView: React.FC<BillingViewProps> = ({
         if (syncRes.insufficientWalletFunds || syncRes.error) {
           throw new Error(syncRes.error || 'Insufficient Dealer Wallet Balance');
         }
+        if (syncRes.previousExpiryDate) capturedPrevExpiryYmd = syncRes.previousExpiryDate;
+        if (syncRes.previousStatus) capturedPrevStatus = syncRes.previousStatus;
         if (editStatus === 'PAID') {
           resolvedPaidExpiry = syncRes.newExpiryIso || null;
           syncNote = ` Valid till ${syncRes.newExpiryIso || ''} · MikroTik set to "${syncRes.appliedProfile}" & kicked ${syncRes.kickedSessions} session(s).`;
@@ -1028,34 +1079,47 @@ export const BillingView: React.FC<BillingViewProps> = ({
         if (restoreRes.insufficientWalletFunds || (!restoreRes.success && restoreRes.error)) {
           throw new Error(restoreRes.error || 'Insufficient Dealer Wallet Balance');
         }
+        if (restoreRes.previousExpiryDate) capturedPrevExpiryYmd = restoreRes.previousExpiryDate;
+        if (restoreRes.previousStatus) capturedPrevStatus = restoreRes.previousStatus;
         resolvedPaidExpiry = restoreRes.newExpiryIso || null;
         syncNote = ` ${restoreRes.validitySummary || `Valid till ${restoreRes.newExpiryIso}`} · Restored "${restoreRes.restoredProfile}" & kicked ${restoreRes.kickedSessions} session(s).`;
       }
 
       if (editStatus === 'PAID' && !wasAlreadyPaid) {
-        const fallbackClient = portalClients.find(
-          (c) =>
-            (c.username || '').trim().toLowerCase() ===
-            (invoiceToEdit.subscriber_username || '').trim().toLowerCase()
-        );
         const exactDue =
           resolvedPaidExpiry ||
           previewNextCalendarMonthExpiry({
             currentExpiryRaw:
-              fallbackClient?.expiry_date || (fallbackClient as any)?.next_billing_date || null,
+              preEditClient?.expiry_date || (preEditClient as any)?.next_billing_date || null,
             referenceDate: cleanEditPayYmd,
             months: 1,
           }).expiryYmd;
         resolvedPaidExpiry = exactDue;
         updatedData.due_date = exactDue;
         (updatedData as any).next_due_date = exactDue;
+        (updatedData as any).previous_expiry_date = capturedPrevExpiryYmd;
+        (updatedData as any).previous_status = capturedPrevStatus;
       }
 
-      await updateInvoiceApi(invoiceToEdit.id, {
+      const updateRes = await updateInvoiceApi(invoiceToEdit.id, {
         amount: Number(updatedData.amount) || 0,
         due_date: updatedData.due_date || editDueDate,
         ...((updatedData as any).next_due_date
           ? { next_due_date: (updatedData as any).next_due_date }
+          : {}),
+        ...(editStatus === 'PAID' && !wasAlreadyPaid
+          ? {
+              previous_expiry_date: capturedPrevExpiryYmd,
+              previous_status: capturedPrevStatus,
+            }
+          : {}),
+        ...(isRevertingToDueOrOverdue
+          ? {
+              previous_expiry_date: null,
+              previous_status: null,
+              next_due_date: null,
+              shifted_to_next_month: false,
+            }
           : {}),
         cycle_day: updatedData.cycle_day,
         billing_cycle_day: updatedData.cycle_day,
@@ -1071,9 +1135,25 @@ export const BillingView: React.FC<BillingViewProps> = ({
         paid_at: updatedData.paid_at ?? null,
       });
 
+      const rollback = updateRes.rollback;
+      if (isRevertingToDueOrOverdue) {
+        setPaymentTransactions((prev) => prev.filter((tx) => tx.invoice_id !== invoiceToEdit.id));
+      }
+
       // Update local state immediately
       setInvoices((prev) =>
-        prev.map((i) => (i.id === invoiceToEdit.id ? { ...i, ...updatedData } : i))
+        prev.map((i) =>
+          i.id === invoiceToEdit.id
+            ? {
+                ...i,
+                ...updatedData,
+                ...(updateRes.data || {}),
+                ...(isRevertingToDueOrOverdue && rollback?.restoredExpiryYmd && !(updateRes.data?.due_date)
+                  ? { due_date: rollback.restoredExpiryYmd }
+                  : {}),
+              }
+            : i
+        )
       );
       if (editStatus === 'PAID' && resolvedPaidExpiry) {
         const subLower = (invoiceToEdit.subscriber_username || '').trim().toLowerCase();
@@ -1092,10 +1172,46 @@ export const BillingView: React.FC<BillingViewProps> = ({
               : c
           )
         );
+      } else if (isRevertingToDueOrOverdue && rollback?.rolledBack) {
+        const subLower = (invoiceToEdit.subscriber_username || '').trim().toLowerCase();
+        const isExpiredAfterRollback =
+          rollback.restoredStatus === 'EXPIRED' || rollback.restoredStatus === 'SUSPENDED';
+        setPortalClients((prev) =>
+          prev.map((c) =>
+            (c.username || '').trim().toLowerCase() === subLower
+              ? {
+                  ...c,
+                  expiry_date: rollback.restoredExpiryYmd
+                    ? `${rollback.restoredExpiryYmd}T14:00:00+05:00`
+                    : null,
+                  next_billing_date: rollback.restoredExpiryYmd || null,
+                  billing_anchor_day: rollback.restoredExpiryYmd
+                    ? Number(rollback.restoredExpiryYmd.slice(8, 10)) || c.billing_anchor_day
+                    : c.billing_anchor_day,
+                  account_status: (isExpiredAfterRollback
+                    ? rollback.restoredStatus === 'SUSPENDED'
+                      ? 'SUSPENDED'
+                      : 'EXPIRED'
+                    : 'ACTIVE') as SupabasePortalUser['account_status'],
+                  billing_status: isExpiredAfterRollback ? 'SUSPENDED_EXPIRED' : 'ACTIVE',
+                  is_suspended: isExpiredAfterRollback,
+                  shifted_to_next_month: false,
+                }
+              : c
+          )
+        );
       }
 
-      setActionNotice(`Invoice ${invoiceToEdit.invoice_no} updated successfully!${syncNote}`);
-      setTimeout(() => setActionNotice(null), 6000);
+      if (isRevertingToDueOrOverdue && rollback?.rolledBack) {
+        setActionNotice(
+          rollback.restoredExpiryYmd
+            ? `Invoice #${invoiceToEdit.invoice_no} reverted to ${editStatus} & subscriber validity rolled back to ${rollback.restoredExpiryYmd} (${rollback.restoredStatus || 're-evaluated'}).`
+            : `Invoice #${invoiceToEdit.invoice_no} reverted to ${editStatus} & subscriber status rolled back to ${rollback.restoredStatus || 'EXPIRED'}.`
+        );
+      } else {
+        setActionNotice(`Invoice ${invoiceToEdit.invoice_no} updated successfully!${syncNote}`);
+      }
+      setTimeout(() => setActionNotice(null), 7000);
       setEditInvoiceError(null);
       setIsEditModalOpen(false);
       setInvoiceToEdit(null);
@@ -1107,7 +1223,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
     }
   };
 
-  // 7. Execute Invoice Delete via Direct Supabase (+ Optional Linked Payment Cleanup)
+  // 7. Execute Invoice Delete via Backend/Supabase (+ Automatic Paid Validity Rollback & Linked Payment Cleanup)
   const handleDeleteInvoice = async () => {
     if (!perms.edit_delete_invoice) return;
     if (!invoiceToDelete) return;
@@ -1117,23 +1233,65 @@ export const BillingView: React.FC<BillingViewProps> = ({
     try {
       const invoiceId = invoiceToDelete.id;
       const invoiceNo = invoiceToDelete.invoice_no;
+      const subLower = (invoiceToDelete.subscriber_username || '').trim().toLowerCase();
+      const invStatusUpper = String(invoiceToDelete.status || '').toUpperCase();
+      const effectiveDeletePayments =
+        deleteLinkedPayments || invStatusUpper === 'PAID' || invStatusUpper === 'PARTIAL';
 
       const res = await deleteInvoiceApi(invoiceId, {
-        deleteLinkedPayments,
+        deleteLinkedPayments: effectiveDeletePayments,
       });
 
       // Remove from local state instantly
       setInvoices((prev) => prev.filter((i) => i.id !== invoiceId));
-      if (deleteLinkedPayments) {
+      if (effectiveDeletePayments || (res.deletedPaymentsCount && res.deletedPaymentsCount > 0)) {
         setPaymentTransactions((prev) => prev.filter((tx) => tx.invoice_id !== invoiceId));
+      }
+
+      const rollback = res.rollback;
+      if (rollback?.rolledBack && subLower) {
+        const isExpiredAfterRollback =
+          rollback.restoredStatus === 'EXPIRED' || rollback.restoredStatus === 'SUSPENDED';
+        setPortalClients((prev) =>
+          prev.map((c) =>
+            (c.username || '').trim().toLowerCase() === subLower
+              ? {
+                  ...c,
+                  expiry_date: rollback.restoredExpiryYmd
+                    ? `${rollback.restoredExpiryYmd}T14:00:00+05:00`
+                    : null,
+                  next_billing_date: rollback.restoredExpiryYmd || null,
+                  billing_anchor_day: rollback.restoredExpiryYmd
+                    ? Number(rollback.restoredExpiryYmd.slice(8, 10)) || c.billing_anchor_day
+                    : c.billing_anchor_day,
+                  account_status: (isExpiredAfterRollback
+                    ? rollback.restoredStatus === 'SUSPENDED'
+                      ? 'SUSPENDED'
+                      : 'EXPIRED'
+                    : 'ACTIVE') as SupabasePortalUser['account_status'],
+                  billing_status: isExpiredAfterRollback ? 'SUSPENDED_EXPIRED' : 'ACTIVE',
+                  is_suspended: isExpiredAfterRollback,
+                  shifted_to_next_month: false,
+                }
+              : c
+          )
+        );
       }
 
       const txNote =
         res.deletedPaymentsCount && res.deletedPaymentsCount > 0
-          ? ` Also removed ${res.deletedPaymentsCount} linked payment receipt(s).`
+          ? ` Removed ${res.deletedPaymentsCount} linked payment receipt(s).`
           : '';
-      setActionNotice(`Invoice ${invoiceNo} deleted successfully.${txNote}`);
-      setTimeout(() => setActionNotice(null), 5000);
+      if (rollback?.rolledBack) {
+        setActionNotice(
+          rollback.restoredExpiryYmd
+            ? `Invoice deleted & subscriber validity rolled back to ${rollback.restoredExpiryYmd}.${txNote}`
+            : `Invoice ${invoiceNo} deleted & subscriber status rolled back to ${rollback.restoredStatus || 'EXPIRED'}.${txNote}`
+        );
+      } else {
+        setActionNotice(`Invoice ${invoiceNo} deleted successfully.${txNote}`);
+      }
+      setTimeout(() => setActionNotice(null), 7000);
       setDeleteInvoiceError(null);
       setInvoiceToDelete(null);
       await fetchInvoices();
@@ -4253,6 +4411,20 @@ export const BillingView: React.FC<BillingViewProps> = ({
                 <strong className="text-cyan-300">@{invoiceToDelete.subscriber_username}</strong> (
                 {formatCurrency(Number(invoiceToDelete.amount) || 0)})?
               </p>
+
+              {String(invoiceToDelete.status || '').toUpperCase() === 'PAID' && (
+                <div className="p-3 rounded-xl bg-amber-950/35 border border-amber-700/60 text-xs text-amber-200 leading-relaxed flex items-start gap-2">
+                  <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                  <span>
+                    This invoice is currently <strong>PAID</strong>. Deleting it will automatically roll back{' '}
+                    <strong className="text-white">@{invoiceToDelete.subscriber_username}</strong>&apos;s validity (
+                    {(invoiceToDelete as any).previous_expiry_date
+                      ? `back to ${(invoiceToDelete as any).previous_expiry_date}`
+                      : '-1 calendar month'}
+                    ), re-sync MikroTik expiry state, and void linked payment receipts.
+                  </span>
+                </div>
+              )}
 
               {(() => {
                 const linkedCount = paymentTransactions.filter(

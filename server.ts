@@ -87,6 +87,7 @@ import { registerExpensesLedgerApi } from './src/server/expensesLedgerApi.ts';
 import {
   getWorkingInvoicesDb,
   registerInvoicesPaymentApi,
+  rollbackSubscriberValidityServer,
   safeUpdateInvoiceRowAdaptive,
   syncLinkedPaymentTransactionsDate,
 } from './src/server/invoicesPaymentApi.ts';
@@ -98,6 +99,7 @@ import {
   pktYmdToIsoTimestamp,
   toPktDateKey,
 } from './src/lib/dateFilter.ts';
+import { normalizeToYmd } from './src/lib/calendarMonth.ts';
 import {
   evaluateStrictPrepaidWalletGate,
   formatInsufficientWalletError,
@@ -4665,11 +4667,23 @@ const handleUpdateInvoice = async (req: Request, res: Response) => {
       }
     }
 
+    const prevInvStatus = String(existing.status || '').trim().toUpperCase();
+    const wasPaid = prevInvStatus === 'PAID';
+    const wasPaidOrPartial = prevInvStatus === 'PAID' || prevInvStatus === 'PARTIAL';
+
     const rawNextDue = req.body?.next_due_date ? String(req.body.next_due_date).trim().slice(0, 10) : '';
     if (rawNextDue && isValidYmdDate(rawNextDue)) {
       updatePayload.next_due_date = rawNextDue;
       updatePayload.due_date = rawNextDue;
     }
+
+    let rollbackResult: {
+      rolledBack: boolean;
+      restoredExpiryYmd: string | null;
+      restoredStatus: string | null;
+      deletedPaymentsCount: number;
+      mikrotikSynced: boolean;
+    } | null = null;
 
     if (rawStatus === 'PAID') {
       updatePayload.paid_amount =
@@ -4679,6 +4693,45 @@ const handleUpdateInvoice = async (req: Request, res: Response) => {
       if (rawNextDue && isValidYmdDate(rawNextDue)) {
         updatePayload.next_due_date = rawNextDue;
         updatePayload.due_date = rawNextDue;
+      }
+      if (!wasPaid) {
+        const reqPrevExpiry = normalizeToYmd(req.body?.previous_expiry_date);
+        const reqPrevStatus = req.body?.previous_status
+          ? String(req.body.previous_status).trim().toUpperCase()
+          : null;
+        let subPrevExpiry = normalizeToYmd(existing.previous_expiry_date) || reqPrevExpiry;
+        let subPrevStatus =
+          (existing.previous_status ? String(existing.previous_status).trim().toUpperCase() : null) ||
+          reqPrevStatus;
+
+        if ((!subPrevExpiry || !subPrevStatus) && existing.subscriber_username) {
+          const { data: subSnap } = await db
+            .from('portal_users')
+            .select('expiry_date, next_billing_date, account_status, billing_status, is_suspended')
+            .ilike('username', String(existing.subscriber_username).trim().toLowerCase())
+            .limit(1)
+            .maybeSingle();
+          if (subSnap) {
+            if (!subPrevExpiry) {
+              subPrevExpiry = normalizeToYmd(
+                (subSnap as any).expiry_date || (subSnap as any).next_billing_date
+              );
+            }
+            if (!subPrevStatus) {
+              subPrevStatus = String(
+                (subSnap as any).account_status ||
+                  ((subSnap as any).is_suspended ||
+                  (subSnap as any).billing_status === 'SUSPENDED_EXPIRED'
+                    ? 'EXPIRED'
+                    : 'ACTIVE')
+              )
+                .trim()
+                .toUpperCase();
+            }
+          }
+        }
+        if (subPrevExpiry) updatePayload.previous_expiry_date = subPrevExpiry;
+        if (subPrevStatus) updatePayload.previous_status = subPrevStatus;
       }
       if (explicitPaymentDateYmd && explicitPaymentDateIso) {
         updatePayload.payment_date = explicitPaymentDateYmd;
@@ -4690,12 +4743,37 @@ const handleUpdateInvoice = async (req: Request, res: Response) => {
         updatePayload.paid_at = existing.paid_at || pktYmdToIsoTimestamp(fallbackYmd);
       }
     } else if (rawStatus === 'DUE' || rawStatus === 'OVERDUE') {
-      if (req.body?.paid_amount !== undefined && Number.isFinite(Number(req.body.paid_amount))) {
-        updatePayload.paid_amount = Math.max(0, Math.min(amount, Number(req.body.paid_amount)));
-      } else if (String(existing.status || '').toUpperCase() === 'PAID') {
+      if (wasPaidOrPartial) {
+        rollbackResult = await rollbackSubscriberValidityServer(db, {
+          invoice: existing,
+          mode: 'revert',
+          deleteLinkedPayments: true,
+          mikrotik: {
+            getAllRouters,
+            getRouterCredentials,
+            updatePppoeSecretInMikrotik,
+            kickPppoeSessionByUsername,
+            routerOSPool,
+          },
+        });
         updatePayload.paid_amount = 0;
         updatePayload.paid_at = null;
         updatePayload.payment_date = null;
+        updatePayload.previous_expiry_date = null;
+        updatePayload.previous_status = null;
+        updatePayload.next_due_date = null;
+        updatePayload.shifted_to_next_month = false;
+        const existingDueYmd = String(existing.due_date || '').slice(0, 10);
+        const requestedDueYmd = dueDate.slice(0, 10);
+        if (
+          rollbackResult.rolledBack &&
+          rollbackResult.restoredExpiryYmd &&
+          (!requestedDueYmd || requestedDueYmd === existingDueYmd)
+        ) {
+          updatePayload.due_date = rollbackResult.restoredExpiryYmd;
+        }
+      } else if (req.body?.paid_amount !== undefined && Number.isFinite(Number(req.body.paid_amount))) {
+        updatePayload.paid_amount = Math.max(0, Math.min(amount, Number(req.body.paid_amount)));
       }
       if (req.body?.paid_at === null || req.body?.payment_date === null) {
         updatePayload.paid_at = null;
@@ -4738,6 +4816,7 @@ const handleUpdateInvoice = async (req: Request, res: Response) => {
       success: true,
       data: updatedRow || { ...existing, ...appliedPayload },
       syncedPaymentsCount,
+      ...(rollbackResult ? { rollback: rollbackResult } : {}),
     });
   } catch (err: any) {
     return res.status(500).json({ success: false, error: err?.message || 'Failed to update invoice.' });
@@ -4786,15 +4865,18 @@ const handleDeleteInvoice = async (req: Request, res: Response) => {
       req.body?.deleteLinkedPayments === true ||
       String(req.query.deleteLinkedPayments || '').toLowerCase() === 'true';
 
-    let deletedPaymentsCount = 0;
-    if (deleteLinkedPayments) {
-      const { data: deletedTxs } = await db
-        .from('payment_transactions')
-        .delete()
-        .eq('invoice_id', invoiceId)
-        .select('id');
-      deletedPaymentsCount = Array.isArray(deletedTxs) ? deletedTxs.length : 0;
-    }
+    const rollbackResult = await rollbackSubscriberValidityServer(db, {
+      invoice: existing,
+      mode: 'delete',
+      deleteLinkedPayments,
+      mikrotik: {
+        getAllRouters,
+        getRouterCredentials,
+        updatePppoeSecretInMikrotik,
+        kickPppoeSessionByUsername,
+        routerOSPool,
+      },
+    });
 
     const { error: delErr } = await db
       .from('invoices')
@@ -4808,7 +4890,8 @@ const handleDeleteInvoice = async (req: Request, res: Response) => {
     return res.json({
       success: true,
       data: { id: invoiceId, invoice_no: existing.invoice_no },
-      deletedPaymentsCount,
+      deletedPaymentsCount: rollbackResult.deletedPaymentsCount,
+      rollback: rollbackResult,
     });
   } catch (err: any) {
     return res.status(500).json({ success: false, error: err?.message || 'Failed to delete invoice.' });

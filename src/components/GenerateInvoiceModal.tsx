@@ -516,6 +516,26 @@ export const GenerateInvoiceModal: React.FC<GenerateInvoiceModalProps> = ({
     // 3. Persist directly to Supabase PostgreSQL invoices table + sync MikroTik package
     const selectedAgent = portalAgents.find((a) => a.id === assignedAgentId);
     const cleanProfile = (packageName || '').trim();
+    const rawPreExp =
+      (matchedPortalSub as any)?.expiry_date ||
+      (matchedPortalSub as any)?.next_billing_date ||
+      selectedSub?.expiryDate ||
+      null;
+    const prePaidExpirySnap =
+      status === 'paid' && rawPreExp && /^\d{4}-\d{2}-\d{2}/.test(String(rawPreExp).trim())
+        ? String(rawPreExp).trim().slice(0, 10)
+        : null;
+    const prePaidStatusSnap =
+      status === 'paid' && matchedPortalSub
+        ? String(
+            matchedPortalSub.account_status ||
+              (matchedPortalSub.is_suspended || matchedPortalSub.billing_status === 'SUSPENDED_EXPIRED'
+                ? 'EXPIRED'
+                : 'ACTIVE')
+          )
+            .trim()
+            .toUpperCase()
+        : null;
     (async () => {
       try {
         const { error: sbErr } = await safeInsertInvoiceInSupabase({
@@ -526,6 +546,8 @@ export const GenerateInvoiceModal: React.FC<GenerateInvoiceModalProps> = ({
           amount: Number(totalAmount) || 0,
           due_date: paidComputedExpiry,
           ...(status === 'paid' ? { next_due_date: paidComputedExpiry } : {}),
+          ...(status === 'paid' && prePaidExpirySnap ? { previous_expiry_date: prePaidExpirySnap } : {}),
+          ...(status === 'paid' && prePaidStatusSnap ? { previous_status: prePaidStatusSnap } : {}),
           status: status === 'paid' ? 'PAID' : 'DUE',
           cycle_day: paidComputedExpiry
             ? Number(paidComputedExpiry.split('-')[2]) || new Date().getDate()

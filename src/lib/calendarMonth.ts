@@ -77,6 +77,18 @@ export function addOneCalendarMonth(
   return addCalendarMonths(baseDate, 1, anchorDayOverride);
 }
 
+/**
+ * Subtracts 1 exact calendar month from a Date or YYYY-MM-DD string, preserving anchor day
+ * where possible and clamping cleanly to the target month's last day (e.g., 2027-01-16 -> 2026-12-16,
+ * 2026-03-31 -> 2026-02-28). Used as fallback rollback when legacy PAID invoices lack previous_expiry_date.
+ */
+export function subtractOneCalendarMonth(
+  baseDate: Date | string = new Date(),
+  anchorDayOverride?: number | null
+): string {
+  return addCalendarMonths(baseDate, -1, anchorDayOverride);
+}
+
 export interface ExactCalendarMonthRechargeResult {
   expiryYmd: string;
   expiryIso: string;

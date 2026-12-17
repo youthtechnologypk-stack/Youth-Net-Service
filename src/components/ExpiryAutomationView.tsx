@@ -1288,6 +1288,21 @@ export const ExpiryAutomationView: React.FC<ExpiryAutomationViewProps> = ({
       const resolvedNextDay = Number(resolvedNextDue.slice(8, 10)) || expectedExact.billingDay;
 
       // 2. Settle any open invoices in Supabase for this subscriber after wallet & restore check succeeds
+      const rawSubPrevExp = sub.expiry_date || (sub as any).next_billing_date || null;
+      const fallbackPrevExpiry =
+        rawSubPrevExp && /^\d{4}-\d{2}-\d{2}/.test(String(rawSubPrevExp).trim())
+          ? String(rawSubPrevExp).trim().slice(0, 10)
+          : null;
+      const prevExpSnap = restoreRes.previousExpiryDate || fallbackPrevExpiry;
+      const prevStatusSnap =
+        restoreRes.previousStatus ||
+        String(
+          sub.account_status ||
+            (sub.is_suspended || sub.billing_status === 'SUSPENDED_EXPIRED' ? 'EXPIRED' : 'ACTIVE')
+        )
+          .trim()
+          .toUpperCase();
+
       const userOpenInvoices = openInvoices.filter(
         (inv) => String(inv.subscriber_username || '').trim().toLowerCase() === uname
       );
@@ -1302,6 +1317,8 @@ export const ExpiryAutomationView: React.FC<ExpiryAutomationViewProps> = ({
             paid_at: payIso,
             due_date: resolvedNextDue,
             next_due_date: resolvedNextDue,
+            ...(prevExpSnap ? { previous_expiry_date: prevExpSnap } : {}),
+            ...(prevStatusSnap ? { previous_status: prevStatusSnap } : {}),
             cycle_day: resolvedNextDay,
             shifted_to_next_month: false,
           }

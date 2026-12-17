@@ -45,6 +45,7 @@ import {
   computeExactCalendarMonthRechargeExpiry,
   computeInvoiceAnchoredCalendarMonthExpiry,
   getDaysInCalendarMonth,
+  subtractOneCalendarMonth,
 } from './calendarMonth';
 import {
   buildScheduledAndCreditPermissionsPatch,
@@ -819,6 +820,8 @@ export async function restoreSubscriberOnInvoicePaid(
   restoredProfile: string;
   kickedSessions: number;
   newExpiryIso: string;
+  previousExpiryDate?: string | null;
+  previousStatus?: string | null;
   anchoredFromDueDate?: string | null;
   validitySummary?: string;
   insufficientWalletFunds?: boolean;
@@ -888,6 +891,21 @@ export async function restoreSubscriberOnInvoicePaid(
     ]);
 
     const userRecord = userRes.data;
+    const capturedPrevExpiryDate = extractYmdString(
+      userRecord?.expiry_date || (userRecord as any)?.next_billing_date || undefined
+    );
+    const capturedPrevStatus = userRecord
+      ? String(
+          (userRecord as any)?.account_status ||
+            ((userRecord as any)?.is_suspended ||
+            (userRecord as any)?.billing_status === 'SUSPENDED_EXPIRED'
+              ? 'EXPIRED'
+              : 'ACTIVE')
+        )
+          .trim()
+          .toUpperCase()
+      : null;
+
     if (!liveSecret && secretRes && secretRes.ok) {
       const list = await secretRes.json().catch(() => []);
       if (Array.isArray(list)) {
@@ -1137,8 +1155,11 @@ export async function restoreSubscriberOnInvoicePaid(
       options?.preloadedActive
     );
 
-    // 5. Write permanent audit log entry
+    // 5. Write permanent audit log entry (includes [INV_NO:...|PREV_EXP:...|PREV_STATUS:...] snapshot)
     try {
+      const snapshotTag = `[INV_NO:${options?.invoiceNo || ''}|PREV_EXP:${
+        capturedPrevExpiryDate || 'NONE'
+      }|PREV_STATUS:${capturedPrevStatus || 'ACTIVE'}]`;
       await supabase.from('expiry_audit_logs').insert([
         {
           subscriber_id: subscriberId,
@@ -1147,13 +1168,14 @@ export async function restoreSubscriberOnInvoicePaid(
           previous_profile: previousProfile,
           applied_profile: restoredProfile,
           triggered_by: triggeredBy,
-          notes:
+          notes: `${
             options?.notes ||
             `Atomic ${
               isCustomNonMonthlyDays
                 ? `${rawDaysParam}-day`
                 : `+${rechargeMonths} calendar month`
-            } prepaid recharge: valid until ${rechargedExpiryYmd}, profile=${restoredProfile}, kicked=${kickedSessions}`,
+            } prepaid recharge: valid until ${rechargedExpiryYmd}, profile=${restoredProfile}, kicked=${kickedSessions}`
+          } ${snapshotTag}`,
           created_at: nowIso,
         },
       ]);
@@ -1186,6 +1208,8 @@ export async function restoreSubscriberOnInvoicePaid(
       restoredProfile,
       kickedSessions,
       newExpiryIso: rechargedExpiryYmd,
+      previousExpiryDate: capturedPrevExpiryDate,
+      previousStatus: capturedPrevStatus,
       anchoredFromDueDate,
       validitySummary,
       walletChargedAmount,
@@ -1292,6 +1316,8 @@ const OPTIONAL_INVOICE_COLS = new Set([
   'assigned_agent_id',
   'assigned_agent_name',
   'next_due_date',
+  'previous_expiry_date',
+  'previous_status',
 ]);
 
 /**
@@ -1439,6 +1465,8 @@ export async function syncSubscriberPackageAndRestoreIfPaid(params: {
   kickedSessions: number;
   appliedProfile: string;
   newExpiryIso?: string;
+  previousExpiryDate?: string | null;
+  previousStatus?: string | null;
   insufficientWalletFunds?: boolean;
   error?: string;
 }> {
@@ -1460,6 +1488,8 @@ export async function syncSubscriberPackageAndRestoreIfPaid(params: {
   let kickedSessions = 0;
   let subscriberId: string | null = null;
   let newExpiryIso: string | undefined;
+  let previousExpiryDate: string | null = null;
+  let previousStatus: string | null = null;
 
   try {
     const { data: userRow } = await supabase
@@ -1470,6 +1500,21 @@ export async function syncSubscriberPackageAndRestoreIfPaid(params: {
       .ilike('username', cleanUser)
       .limit(1)
       .maybeSingle();
+
+    previousExpiryDate = extractYmdString(
+      (userRow as any)?.expiry_date || (userRow as any)?.next_billing_date || undefined
+    );
+    previousStatus = userRow
+      ? String(
+          (userRow as any)?.account_status ||
+            ((userRow as any)?.is_suspended ||
+            (userRow as any)?.billing_status === 'SUSPENDED_EXPIRED'
+              ? 'EXPIRED'
+              : 'ACTIVE')
+        )
+          .trim()
+          .toUpperCase()
+      : null;
 
     const isNonExpiry = !isExpiryOrBlockedProfile(cleanProfile);
     const ownerResellerId = resolveActiveResellerIdForSubscriber(userRow as any, getStoredUser());
@@ -1595,6 +1640,9 @@ export async function syncSubscriberPackageAndRestoreIfPaid(params: {
       );
 
       try {
+        const snapshotTag = `[INV_NO:${params.invoiceNo || ''}|PREV_EXP:${
+          previousExpiryDate || 'NONE'
+        }|PREV_STATUS:${previousStatus || 'ACTIVE'}]`;
         await supabase.from('expiry_audit_logs').insert([
           {
             subscriber_id: subscriberId,
@@ -1603,7 +1651,7 @@ export async function syncSubscriberPackageAndRestoreIfPaid(params: {
             previous_profile: mkRes.previousProfile || null,
             applied_profile: cleanProfile,
             triggered_by: params.triggeredBy || 'ADMIN',
-            notes: `Invoice ${params.invoiceNo ? `#${params.invoiceNo} ` : ''}saved as PAID -> +1M expiry (${recharged.expiryYmd}), MikroTik set to "${cleanProfile}" (kicked ${kickedSessions} session(s)).`,
+            notes: `Invoice ${params.invoiceNo ? `#${params.invoiceNo} ` : ''}saved as PAID -> +1M expiry (${recharged.expiryYmd}), MikroTik set to "${cleanProfile}" (kicked ${kickedSessions} session(s)). ${snapshotTag}`,
             created_at: nowIso,
           },
         ]);
@@ -1656,6 +1704,279 @@ export async function syncSubscriberPackageAndRestoreIfPaid(params: {
     kickedSessions,
     appliedProfile: cleanProfile,
     newExpiryIso,
+    previousExpiryDate,
+    previousStatus,
+  };
+}
+
+/**
+ * Automatic Subscriber Validity, Status & Ledger Rollback when a PAID (or extended/PARTIAL) invoice
+ * is deleted or reverted back to DUE / OVERDUE / UNPAID:
+ * 1. Voids linked `payment_transactions` (and `billing_ledger` if present) so Total Received,
+ *    Daily Cash Report, and Profit Ledger roll back accurately.
+ * 2. Restores `portal_users.expiry_date` back to `invoice.previous_expiry_date` (or backup snapshot
+ *    in `expiry_audit_logs`, or subtracts 1 exact calendar month on legacy PAID invoices).
+ * 3. Re-evaluates active vs. expired status against today's PKT date (and `previous_status`)
+ *    and syncs MikroTik PPPoE secret profile / active session if expired.
+ */
+export async function rollbackSubscriberValidityOnInvoiceRevertOrDelete(params: {
+  invoice: Partial<SupabaseInvoice> & Record<string, any>;
+  mode: 'delete' | 'revert';
+  deleteLinkedPayments?: boolean;
+  activeRouter?: RouterAuthInfo;
+  expiryProfileName?: string;
+}): Promise<{
+  rolledBack: boolean;
+  restoredExpiryYmd: string | null;
+  restoredStatus: string | null;
+  deletedPaymentsCount: number;
+  mikrotikSynced: boolean;
+}> {
+  const inv = params.invoice || {};
+  const invoiceId = String(inv.id || '').trim();
+  const invNo = String(inv.invoice_no || '').trim();
+  const cleanUser = String(inv.subscriber_username || '').trim().toLowerCase();
+  const invStatusUpper = String(inv.status || '').trim().toUpperCase();
+  const explicitPrevYmd = extractYmdString(inv.previous_expiry_date || undefined);
+  const explicitPrevStatus = inv.previous_status
+    ? String(inv.previous_status).trim().toUpperCase()
+    : null;
+
+  const isPaidOrPartial = invStatusUpper === 'PAID' || invStatusUpper === 'PARTIAL';
+  const shouldVoidPayments =
+    params.mode === 'revert'
+      ? isPaidOrPartial
+      : params.deleteLinkedPayments !== false && (isPaidOrPartial || Boolean(params.deleteLinkedPayments));
+
+  let deletedPaymentsCount = 0;
+  if (invoiceId && shouldVoidPayments) {
+    try {
+      const { data: linkedTxs } = await supabase
+        .from('payment_transactions')
+        .select('id, collected_by_id, amount_paid')
+        .eq('invoice_id', invoiceId);
+
+      if (Array.isArray(linkedTxs) && linkedTxs.length > 0) {
+        const agentDeductions = new Map<string, number>();
+        for (const tx of linkedTxs) {
+          const cid = String((tx as any)?.collected_by_id || '').trim();
+          const amt = Number((tx as any)?.amount_paid || 0);
+          if (cid && amt > 0) {
+            agentDeductions.set(cid, (agentDeductions.get(cid) || 0) + amt);
+          }
+        }
+        const { data: delRows } = await supabase
+          .from('payment_transactions')
+          .delete()
+          .eq('invoice_id', invoiceId)
+          .select('id');
+        deletedPaymentsCount = Array.isArray(delRows) ? delRows.length : linkedTxs.length;
+
+        for (const [collectorId, totalAmt] of agentDeductions.entries()) {
+          try {
+            const { data: collectorRow } = await supabase
+              .from('portal_users')
+              .select('id, role, cash_in_hand')
+              .eq('id', collectorId)
+              .maybeSingle();
+            if (collectorRow && String((collectorRow as any).role || '').toUpperCase() === 'AGENT') {
+              const curCash = Number((collectorRow as any).cash_in_hand) || 0;
+              await supabase
+                .from('portal_users')
+                .update({ cash_in_hand: Math.max(0, curCash - totalAmt) })
+                .eq('id', collectorRow.id);
+            }
+          } catch {}
+        }
+      }
+    } catch {}
+
+    try {
+      await supabase.from('billing_ledger').delete().eq('invoice_id', invoiceId);
+    } catch {}
+  }
+
+  // Only roll back subscriber expiry/status if invoice was PAID or carried an explicit pre-recharge snapshot
+  const hadRechargeApplied = invStatusUpper === 'PAID' || Boolean(explicitPrevYmd);
+  if (!hadRechargeApplied || !cleanUser) {
+    return {
+      rolledBack: false,
+      restoredExpiryYmd: null,
+      restoredStatus: null,
+      deletedPaymentsCount,
+      mikrotikSynced: false,
+    };
+  }
+
+  let snapshotPrevExpiry: string | null = explicitPrevYmd;
+  let snapshotPrevStatus: string | null = explicitPrevStatus;
+
+  if (!snapshotPrevExpiry && invNo) {
+    try {
+      const { data: auditRows } = await supabase
+        .from('expiry_audit_logs')
+        .select('notes')
+        .ilike('username', cleanUser)
+        .ilike('notes', `%INV_NO:${invNo}|%`)
+        .order('created_at', { ascending: false })
+        .limit(3);
+      for (const row of auditRows || []) {
+        const noteStr = String((row as any)?.notes || '');
+        const match = noteStr.match(/\[INV_NO:[^|]*\|PREV_EXP:([^|\]]+)\|PREV_STATUS:([^\]]+)\]/i);
+        if (match) {
+          const parsedExp = extractYmdString(match[1] === 'NONE' ? undefined : match[1]);
+          if (parsedExp) snapshotPrevExpiry = parsedExp;
+          if (!snapshotPrevStatus && match[2]) {
+            snapshotPrevStatus = String(match[2]).trim().toUpperCase();
+          }
+          break;
+        }
+      }
+    } catch {}
+  }
+
+  const { data: userRow } = await supabase
+    .from('portal_users')
+    .select('*')
+    .ilike('username', cleanUser)
+    .limit(1)
+    .maybeSingle();
+
+  const currentSubExpiry = extractYmdString(
+    (userRow as any)?.expiry_date || (userRow as any)?.next_billing_date || undefined
+  );
+  const anchorOverride =
+    (userRow as any)?.billing_anchor_day || inv.cycle_day || undefined;
+
+  const restoredExpiryYmd =
+    snapshotPrevExpiry ||
+    subtractOneCalendarMonth(
+      currentSubExpiry || extractYmdString(inv.due_date || undefined) || getTodayPktDateKey(),
+      anchorOverride
+    );
+
+  const todayPkt = getTodayPktDateKey();
+  const isDateExpired = restoredExpiryYmd < todayPkt;
+  const prevUpper = String(snapshotPrevStatus || '').trim().toUpperCase();
+  const shouldBeExpiredOrSuspended =
+    isDateExpired ||
+    prevUpper === 'EXPIRED' ||
+    prevUpper === 'SUSPENDED' ||
+    prevUpper === 'SUSPENDED_EXPIRED';
+
+  const restoredAccountStatus: 'ACTIVE' | 'EXPIRED' | 'SUSPENDED' =
+    prevUpper === 'SUSPENDED'
+      ? 'SUSPENDED'
+      : shouldBeExpiredOrSuspended
+      ? 'EXPIRED'
+      : 'ACTIVE';
+  const restoredBillingStatus = shouldBeExpiredOrSuspended ? 'SUSPENDED_EXPIRED' : 'ACTIVE';
+  const restoredDay = Number(restoredExpiryYmd.slice(8, 10)) || 1;
+  const restoredExpiryIso = `${restoredExpiryYmd}T14:00:00+05:00`;
+
+  if (userRow?.id) {
+    await safeUpdatePortalUserFields(
+      String(userRow.id),
+      {
+        expiry_date: restoredExpiryIso,
+        next_billing_date: restoredExpiryYmd,
+        billing_anchor_day: restoredDay,
+        billing_day: restoredDay,
+        account_status: restoredAccountStatus,
+        billing_status: restoredBillingStatus,
+        is_suspended: shouldBeExpiredOrSuspended,
+        shifted_to_next_month: false,
+      },
+      {
+        expiry_date: restoredExpiryIso,
+        next_billing_date: restoredExpiryYmd,
+        billing_anchor_day: restoredDay,
+        account_status: restoredAccountStatus,
+        billing_status: restoredBillingStatus,
+      },
+      {
+        expiry_date: restoredExpiryYmd,
+        account_status: restoredAccountStatus,
+      }
+    ).catch(() => {});
+  }
+
+  let mikrotikSynced = false;
+  try {
+    const secRes = await safeMikrotikFetch(
+      `/api/mikrotik/ppp/secret?name=${encodeURIComponent(cleanUser)}`,
+      {},
+      params.activeRouter
+    ).catch(() => null);
+    const secList = secRes && secRes.ok ? await secRes.json().catch(() => []) : [];
+    const liveSecret = Array.isArray(secList)
+      ? secList.find((s: any) => String(s?.name || '').trim().toLowerCase() === cleanUser) || null
+      : null;
+
+    if (liveSecret) {
+      const expiryPool =
+        params.expiryProfileName ||
+        (await fetchConfiguredExpiryProfileName().catch(() => 'EXPIRED-16-POOL')) ||
+        'EXPIRED-16-POOL';
+      const origPkg =
+        extractOrigPkgFromComment(liveSecret.comment, expiryPool) ||
+        (userRow as any)?.original_package_profile ||
+        (userRow as any)?.package_profile_name ||
+        (userRow as any)?.package_speed ||
+        (!isExpiryOrBlockedProfile(liveSecret.profile, expiryPool) ? liveSecret.profile : '') ||
+        '';
+      const updatedComment = upsertOrigPkgAndExpiryComment(liveSecret.comment, {
+        profileName: origPkg || undefined,
+        expiryYmd: restoredExpiryYmd,
+      });
+
+      if (shouldBeExpiredOrSuspended) {
+        const mkRes = await syncMikrotikSecretProfile(
+          cleanUser,
+          expiryPool,
+          {
+            disabled: restoredAccountStatus === 'SUSPENDED' ? 'true' : 'false',
+            comment: updatedComment,
+            preloadedSecret: liveSecret,
+          },
+          params.activeRouter
+        );
+        mikrotikSynced = Boolean(mkRes.ok);
+        await kickMikrotikActiveSessionForUser(cleanUser, params.activeRouter).catch(() => {});
+      } else if (origPkg) {
+        const mkRes = await syncMikrotikSecretProfile(
+          cleanUser,
+          origPkg,
+          {
+            disabled: 'false',
+            comment: updatedComment,
+            preloadedSecret: liveSecret,
+          },
+          params.activeRouter
+        );
+        mikrotikSynced = Boolean(mkRes.ok);
+      }
+    }
+  } catch {}
+
+  await safeInsertExpiryAuditLog({
+    subscriber_id: userRow?.id ? String(userRow.id) : null,
+    username: cleanUser,
+    action_type:
+      params.mode === 'delete' ? 'ROLLBACK_ON_INVOICE_DELETE' : 'ROLLBACK_ON_INVOICE_REVERT',
+    applied_profile: restoredAccountStatus,
+    triggered_by: 'ADMIN',
+    notes: `Invoice ${invNo ? `#${invNo} ` : ''}${
+      params.mode === 'delete' ? 'deleted' : 'reverted to DUE'
+    } -> rolled back expiry to ${restoredExpiryYmd} (${restoredAccountStatus}), voided ${deletedPaymentsCount} receipt(s).`,
+  });
+
+  return {
+    rolledBack: true,
+    restoredExpiryYmd,
+    restoredStatus: restoredAccountStatus,
+    deletedPaymentsCount,
+    mikrotikSynced,
   };
 }
 
@@ -2001,6 +2322,19 @@ export async function bulkReceivePayments(params: {
       const clientMatch = portalClients.find(
         (c) => String(c.username || '').trim().toLowerCase() === uname
       );
+      const prevSnapshotExpiry = extractYmdString(
+        clientMatch?.expiry_date || (clientMatch as any)?.next_billing_date || undefined
+      );
+      const prevSnapshotStatus = clientMatch
+        ? String(
+            clientMatch.account_status ||
+              (clientMatch.is_suspended || clientMatch.billing_status === 'SUSPENDED_EXPIRED'
+                ? 'EXPIRED'
+                : 'ACTIVE')
+          )
+            .trim()
+            .toUpperCase()
+        : null;
       const expectedExact = computeExactCalendarMonthRechargeExpiry({
         currentExpiryRaw:
           clientMatch?.expiry_date || (clientMatch as any)?.next_billing_date || null,
@@ -2018,6 +2352,8 @@ export async function bulkReceivePayments(params: {
           paid_at: paymentIso,
           due_date: expectedExact.expiryYmd,
           next_due_date: expectedExact.expiryYmd,
+          ...(prevSnapshotExpiry ? { previous_expiry_date: prevSnapshotExpiry } : {}),
+          ...(prevSnapshotStatus ? { previous_status: prevSnapshotStatus } : {}),
           cycle_day: anchorDay,
           shifted_to_next_month: false,
         }

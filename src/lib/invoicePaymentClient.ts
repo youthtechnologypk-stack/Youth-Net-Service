@@ -21,6 +21,8 @@ export interface RecordInvoicePaymentInput {
   notes?: string;
   cycleDay?: number;
   nextDueDateYmd?: string | null;
+  previousExpiryDate?: string | null;
+  previousStatus?: string | null;
 }
 
 /**
@@ -61,6 +63,10 @@ export async function recordInvoicePaymentViaApi(input: RecordInvoicePaymentInpu
         ...(input.nextDueDateYmd && isValidYmdDate(input.nextDueDateYmd)
           ? { next_due_date: input.nextDueDateYmd.trim().slice(0, 10) }
           : {}),
+        ...(input.previousExpiryDate && isValidYmdDate(input.previousExpiryDate)
+          ? { previous_expiry_date: input.previousExpiryDate.trim().slice(0, 10) }
+          : {}),
+        ...(input.previousStatus ? { previous_status: String(input.previousStatus).trim().toUpperCase() } : {}),
       }),
     });
     const contentType = (res.headers.get('content-type') || '').toLowerCase();
@@ -127,6 +133,14 @@ export async function recordInvoicePaymentViaApi(input: RecordInvoicePaymentInpu
     }).expiryYmd;
   }
 
+  const cleanPrevExpiry =
+    input.previousExpiryDate && isValidYmdDate(input.previousExpiryDate)
+      ? input.previousExpiryDate.trim().slice(0, 10)
+      : existing.previous_expiry_date || null;
+  const cleanPrevStatus = input.previousStatus
+    ? String(input.previousStatus).trim().toUpperCase()
+    : existing.previous_status || null;
+
   const working: Record<string, any> = {
     status: newStatus,
     paid_amount: finalPaidAmount,
@@ -139,12 +153,14 @@ export async function recordInvoicePaymentViaApi(input: RecordInvoicePaymentInpu
           ...(resolvedNextDueYmd
             ? { due_date: resolvedNextDueYmd, next_due_date: resolvedNextDueYmd }
             : {}),
+          ...(cleanPrevExpiry ? { previous_expiry_date: cleanPrevExpiry } : {}),
+          ...(cleanPrevStatus ? { previous_status: cleanPrevStatus } : {}),
         }
       : {}),
   };
 
   let updatedInv: any = null;
-  for (let i = 0; i < 6; i++) {
+  for (let i = 0; i < 8; i++) {
     const { data, error } = await supabase
       .from('invoices')
       .update(working)
@@ -156,6 +172,14 @@ export async function recordInvoicePaymentViaApi(input: RecordInvoicePaymentInpu
       break;
     }
     const msg = String(error.message || '');
+    if (msg.includes('previous_expiry_date') && 'previous_expiry_date' in working) {
+      delete working.previous_expiry_date;
+      continue;
+    }
+    if (msg.includes('previous_status') && 'previous_status' in working) {
+      delete working.previous_status;
+      continue;
+    }
     if (msg.includes('next_due_date') && 'next_due_date' in working) {
       delete working.next_due_date;
       continue;

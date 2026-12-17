@@ -6,6 +6,7 @@ import { useCurrency } from '../context/CurrencyContext';
 import { supabase } from '../services/supabaseClient';
 import {
   fetchLiveMikrotikProfilesAndSecrets,
+  rollbackSubscriberValidityOnInvoiceRevertOrDelete,
   safeUpdateInvoiceInSupabase,
   syncSubscriberPackageAndRestoreIfPaid,
 } from '../lib/billingAndNetwork';
@@ -199,16 +200,32 @@ export const EditInvoiceModal: React.FC<EditInvoiceModalProps> = ({
       const cleanPaymentYmd = isValidYmdDate(paymentDate)
         ? paymentDate.trim()
         : getTodayPktDateKey();
-      const paidTimestamp =
-        status === 'paid' ? pktYmdToIsoTimestamp(cleanPaymentYmd) : invoice.paidAt;
       const targetUser = (resolvedUsername || customerName || '').trim();
-      const becomingPaid = status === 'paid' && invoice.status !== 'paid';
+      const wasPaid = invoice.status === 'paid';
+      const becomingPaid = status === 'paid' && !wasPaid;
+      const revertingFromPaid = wasPaid && status !== 'paid';
+      const paidTimestamp =
+        status === 'paid'
+          ? pktYmdToIsoTimestamp(cleanPaymentYmd)
+          : revertingFromPaid
+          ? undefined
+          : invoice.paidAt;
+
+      const custMatch = targetUser
+        ? customers.find(
+            (c) => (c.pppoeUsername || '').trim().toLowerCase() === targetUser.toLowerCase()
+          )
+        : undefined;
+      let prevExpirySnap: string | null =
+        custMatch?.expiryDate && /^\d{4}-\d{2}-\d{2}/.test(String(custMatch.expiryDate).trim())
+          ? String(custMatch.expiryDate).trim().slice(0, 10)
+          : null;
+      let prevStatusSnap: string | null = custMatch?.status
+        ? String(custMatch.status).trim().toUpperCase()
+        : null;
 
       let effectiveDueDate = dueDate;
       if (becomingPaid && targetUser) {
-        const custMatch = customers.find(
-          (c) => (c.pppoeUsername || '').trim().toLowerCase() === targetUser.toLowerCase()
-        );
         effectiveDueDate = computeExactCalendarMonthRechargeExpiry({
           currentExpiryRaw: custMatch?.expiryDate || null,
           referenceDate: cleanPaymentYmd,
@@ -216,7 +233,7 @@ export const EditInvoiceModal: React.FC<EditInvoiceModalProps> = ({
         }).expiryYmd;
       }
 
-      if (cleanProfile && targetUser) {
+      if (cleanProfile && targetUser && !revertingFromPaid) {
         const syncRes = await syncSubscriberPackageAndRestoreIfPaid({
           username: targetUser,
           selectedProfile: cleanProfile,
@@ -227,8 +244,36 @@ export const EditInvoiceModal: React.FC<EditInvoiceModalProps> = ({
           activeRouter,
           preloadedSecrets: liveMikrotikSecrets,
         });
+        if (syncRes.previousExpiryDate) prevExpirySnap = syncRes.previousExpiryDate;
+        if (syncRes.previousStatus) prevStatusSnap = syncRes.previousStatus;
         if (becomingPaid && syncRes.newExpiryIso) {
           effectiveDueDate = syncRes.newExpiryIso;
+        }
+      }
+
+      if (revertingFromPaid) {
+        const invNoClean = invoiceNumber || invoice.invoiceNumber;
+        const { data: sbInvRow } = await supabase
+          .from('invoices')
+          .select('*')
+          .or(`id.eq.${invoice.id},invoice_no.eq.${invNoClean}`)
+          .limit(1)
+          .maybeSingle();
+
+        const rollback = await rollbackSubscriberValidityOnInvoiceRevertOrDelete({
+          invoice: sbInvRow || {
+            id: invoice.id,
+            invoice_no: invNoClean,
+            subscriber_username: targetUser,
+            status: 'PAID',
+            due_date: invoice.dueDate,
+          },
+          mode: 'revert',
+          deleteLinkedPayments: true,
+          activeRouter,
+        });
+        if (rollback.rolledBack && rollback.restoredExpiryYmd) {
+          effectiveDueDate = rollback.restoredExpiryYmd;
         }
       }
 
@@ -245,7 +290,7 @@ export const EditInvoiceModal: React.FC<EditInvoiceModalProps> = ({
         totalAmount,
         status,
         dueDate: effectiveDueDate,
-        receiptNumber: receiptNumber || undefined,
+        receiptNumber: revertingFromPaid ? undefined : receiptNumber || undefined,
         paidAt: paidTimestamp,
       });
 
@@ -254,7 +299,24 @@ export const EditInvoiceModal: React.FC<EditInvoiceModalProps> = ({
         {
           amount: totalAmount,
           due_date: effectiveDueDate,
-          ...(becomingPaid ? { next_due_date: effectiveDueDate } : {}),
+          ...(becomingPaid
+            ? {
+                next_due_date: effectiveDueDate,
+                ...(prevExpirySnap ? { previous_expiry_date: prevExpirySnap } : {}),
+                ...(prevStatusSnap ? { previous_status: prevStatusSnap } : {}),
+              }
+            : {}),
+          ...(revertingFromPaid
+            ? {
+                paid_amount: 0,
+                payment_date: null,
+                paid_at: null,
+                previous_expiry_date: null,
+                previous_status: null,
+                next_due_date: null,
+                shifted_to_next_month: false,
+              }
+            : {}),
           status: status === 'paid' ? 'PAID' : status === 'overdue' ? 'OVERDUE' : 'DUE',
           ...(cleanProfile ? { package_profile: cleanProfile, package_name: cleanProfile } : {}),
           ...(status === 'paid'

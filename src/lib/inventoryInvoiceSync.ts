@@ -3,6 +3,7 @@ import { supabase } from '../services/supabaseClient';
 import { getStoredUser } from './auth';
 import { resolveStaffPermissions } from './staffPermissions';
 import { getResellerTier } from './resellerEngine';
+import { rollbackSubscriberValidityOnInvoiceRevertOrDelete } from './billingAndNetwork';
 
 export interface MinimalInventoryLog {
   id?: string;
@@ -166,11 +167,20 @@ export function computeMaterialInvoiceSyncPlan(params: {
   return { action: 'NOOP', reason: 'No unpaid linked invoice needed adjustment.' };
 }
 
+export interface RollbackSummary {
+  rolledBack: boolean;
+  restoredExpiryYmd: string | null;
+  restoredStatus: string | null;
+  deletedPaymentsCount: number;
+  mikrotikSynced?: boolean;
+}
+
 export interface ApiMutationResponse<T = any> {
   success: boolean;
   data?: T;
   invoiceSync?: MaterialInvoiceSyncPlan;
   deletedPaymentsCount?: number;
+  rollback?: RollbackSummary;
   error?: string;
 }
 
@@ -565,6 +575,9 @@ export async function updateInvoiceApi(
     payment_date?: string | null;
     paid_at?: string | null;
     next_due_date?: string | null;
+    previous_expiry_date?: string | null;
+    previous_status?: string | null;
+    shifted_to_next_month?: boolean | null;
   }
 ): Promise<ApiMutationResponse> {
   const actor = assertCanEditDeleteLedgerClient();
@@ -678,6 +691,23 @@ export async function updateInvoiceApi(
     explicitPayIso = payload.paid_at;
   }
 
+  if (
+    payload.previous_expiry_date !== undefined &&
+    payload.previous_expiry_date !== null &&
+    /^\d{4}-\d{2}-\d{2}$/.test(String(payload.previous_expiry_date).trim().slice(0, 10))
+  ) {
+    updatePayload.previous_expiry_date = String(payload.previous_expiry_date).trim().slice(0, 10);
+  }
+  if (payload.previous_status !== undefined) {
+    updatePayload.previous_status = payload.previous_status
+      ? String(payload.previous_status).trim().toUpperCase()
+      : null;
+  }
+
+  let rollbackResult: RollbackSummary | undefined;
+  const existingStatusUpper = String(existing.status || '').trim().toUpperCase();
+  const wasPaidOrPartial = existingStatusUpper === 'PAID' || existingStatusUpper === 'PARTIAL';
+
   if (rawStatus === 'PAID') {
     updatePayload.paid_amount =
       payload.paid_amount !== undefined && Number.isFinite(Number(payload.paid_amount))
@@ -685,12 +715,29 @@ export async function updateInvoiceApi(
         : amount;
     updatePayload.paid_at = explicitPayIso || existing.paid_at || new Date().toISOString();
   } else if (rawStatus === 'DUE' || rawStatus === 'OVERDUE') {
-    if (payload.paid_amount !== undefined && Number.isFinite(Number(payload.paid_amount))) {
-      updatePayload.paid_amount = Math.max(0, Math.min(amount, Number(payload.paid_amount)));
-    } else if (String(existing.status || '').toUpperCase() === 'PAID') {
+    if (wasPaidOrPartial) {
+      rollbackResult = await rollbackSubscriberValidityOnInvoiceRevertOrDelete({
+        invoice: existing,
+        mode: 'revert',
+        deleteLinkedPayments: true,
+      });
       updatePayload.paid_amount = 0;
       updatePayload.paid_at = null;
       updatePayload.payment_date = null;
+      updatePayload.previous_expiry_date = null;
+      updatePayload.previous_status = null;
+      updatePayload.next_due_date = null;
+      updatePayload.shifted_to_next_month = false;
+      const existingDueYmd = String(existing.due_date || '').slice(0, 10);
+      if (
+        rollbackResult.rolledBack &&
+        rollbackResult.restoredExpiryYmd &&
+        dueDate.slice(0, 10) === existingDueYmd
+      ) {
+        updatePayload.due_date = rollbackResult.restoredExpiryYmd;
+      }
+    } else if (payload.paid_amount !== undefined && Number.isFinite(Number(payload.paid_amount))) {
+      updatePayload.paid_amount = Math.max(0, Math.min(amount, Number(payload.paid_amount)));
     }
     if (payload.paid_at === null || payload.payment_date === null) {
       updatePayload.paid_at = null;
@@ -715,6 +762,8 @@ export async function updateInvoiceApi(
     new Set([
       'payment_date',
       'next_due_date',
+      'previous_expiry_date',
+      'previous_status',
       'notes',
       'package_profile',
       'package_name',
@@ -742,6 +791,7 @@ export async function updateInvoiceApi(
   return {
     success: true,
     data: updatedRow || { ...existing, ...appliedPayload },
+    ...(rollbackResult ? { rollback: rollbackResult } : {}),
   };
 }
 
@@ -785,35 +835,37 @@ export async function deleteInvoiceApi(
     sub_dealer_id: existing.sub_dealer_id,
   });
 
-  let deletedPaymentsCount = 0;
-  if (options?.deleteLinkedPayments) {
-    const { data: deletedTxs, error: txErr } = await supabase
-      .from('payment_transactions')
-      .delete()
-      .eq('invoice_id', invoiceId)
-      .select('id');
-    if (txErr) {
-      throw new Error(`Failed to delete linked payment receipts: ${txErr.message}`);
-    }
-    deletedPaymentsCount = Array.isArray(deletedTxs) ? deletedTxs.length : 0;
+  const existingStatusUpper = String(existing.status || '').trim().toUpperCase();
+  const isPaidOrPartial = existingStatusUpper === 'PAID' || existingStatusUpper === 'PARTIAL';
+
+  // Try Express backend first so DB rollback + MikroTik sync + audit logs run atomically on server
+  const backendDel = await tryBackendJsonFallback(
+    `/api/invoices/${encodeURIComponent(invoiceId)}`,
+    'DELETE',
+    { deleteLinkedPayments: options?.deleteLinkedPayments ?? isPaidOrPartial },
+    `/api/invoices/${encodeURIComponent(invoiceId)}/delete`
+  );
+  if (backendDel.ok && backendDel.json) {
+    return backendDel.json;
   }
+
+  // Fallback direct Supabase deletion with full subscriber validity & ledger rollback
+  const rollbackResult = await rollbackSubscriberValidityOnInvoiceRevertOrDelete({
+    invoice: existing,
+    mode: 'delete',
+    deleteLinkedPayments: options?.deleteLinkedPayments ?? isPaidOrPartial,
+  });
 
   const { error: delErr } = await supabase.from('invoices').delete().eq('id', invoiceId);
 
   if (delErr) {
-    const fb = await tryBackendJsonFallback(
-      `/api/invoices/${encodeURIComponent(invoiceId)}`,
-      'DELETE',
-      { deleteLinkedPayments: Boolean(options?.deleteLinkedPayments) },
-      `/api/invoices/${encodeURIComponent(invoiceId)}/delete`
-    );
-    if (fb.ok && fb.json) return fb.json;
     throw new Error(delErr.message || 'Failed to delete invoice.');
   }
 
   return {
     success: true,
     data: { id: invoiceId, invoice_no: existing.invoice_no },
-    deletedPaymentsCount,
+    deletedPaymentsCount: rollbackResult.deletedPaymentsCount,
+    rollback: rollbackResult,
   };
 }

@@ -539,6 +539,8 @@ class OfflineSyncManager {
             const payYmd = toPktDateKey(p.collectedAtIso || nowIso) || getTodayPktDateKey();
             let resolvedNextDueYmd: string | null = null;
             let payDay = Number(payYmd.slice(8, 10)) || 1;
+            let prevExpirySnap: string | null = null;
+            let prevStatusSnap: string | null = null;
 
             if (newStatus === 'PAID') {
               const restoreRes = await restoreSubscriberOnInvoicePaid(p.subscriberUsername, {
@@ -550,6 +552,8 @@ class OfflineSyncManager {
                 paymentDate: payYmd,
                 paymentMethod: p.paymentMethod || 'Cash Handover',
               });
+              prevExpirySnap = restoreRes.previousExpiryDate || null;
+              prevStatusSnap = restoreRes.previousStatus || null;
               resolvedNextDueYmd =
                 restoreRes.newExpiryIso ||
                 computeExactCalendarMonthRechargeExpiry({
@@ -569,6 +573,8 @@ class OfflineSyncManager {
                 ? {
                     due_date: resolvedNextDueYmd,
                     next_due_date: resolvedNextDueYmd,
+                    ...(prevExpirySnap ? { previous_expiry_date: prevExpirySnap } : {}),
+                    ...(prevStatusSnap ? { previous_status: prevStatusSnap } : {}),
                     shifted_to_next_month: false,
                   }
                 : {}),

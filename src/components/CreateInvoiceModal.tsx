@@ -31,7 +31,7 @@ import {
   safeInsertInvoiceInSupabase,
   syncSubscriberPackageAndRestoreIfPaid,
 } from '../lib/billingAndNetwork';
-import { computeBillingAnchorDay } from '../lib/anniversaryBilling';
+import { computeBillingAnchorDay, extractYmdString } from '../lib/anniversaryBilling';
 import { normalizePaymentTransactionMode } from '../lib/ledgerCanonical';
 import {
   buildLiveMikrotikPlanOptions,
@@ -706,6 +706,22 @@ export const CreateInvoiceModal: React.FC<CreateInvoiceModalProps> = ({
         );
       }
 
+      const prePaidExpirySnap = isInitiallyPaid
+        ? extractYmdString(
+            matchedClient?.expiry_date || (matchedClient as any)?.next_billing_date || undefined
+          ) || null
+        : null;
+      const prePaidStatusSnap = isInitiallyPaid && matchedClient
+        ? String(
+            matchedClient.account_status ||
+              (matchedClient.is_suspended || matchedClient.billing_status === 'SUSPENDED_EXPIRED'
+                ? 'EXPIRED'
+                : 'ACTIVE')
+          )
+            .trim()
+            .toUpperCase()
+        : null;
+
       let paidComputedExpiry = computeRechargedCalendarMonthExpiry(
         matchedClient?.expiry_date || (matchedClient as any)?.next_billing_date || null,
         cleanPayYmd
@@ -726,6 +742,8 @@ export const CreateInvoiceModal: React.FC<CreateInvoiceModalProps> = ({
         status: isInitiallyPaid ? 'PAID' : 'DUE',
         due_date: isInitiallyPaid ? paidComputedExpiry : dueDate, // YYYY-MM-DD
         ...(isInitiallyPaid ? { next_due_date: paidComputedExpiry } : {}),
+        ...(isInitiallyPaid && prePaidExpirySnap ? { previous_expiry_date: prePaidExpirySnap } : {}),
+        ...(isInitiallyPaid && prePaidStatusSnap ? { previous_status: prePaidStatusSnap } : {}),
         cycle_day: isInitiallyPaid ? Number(paidComputedExpiry.slice(8, 10)) || anchorDay : anchorDay,
         ...(isInitiallyPaid ? { payment_date: cleanPayYmd, paid_at: paidIso } : {}),
         ...(ownershipStamp.dealer_id ? { dealer_id: ownershipStamp.dealer_id } : {}),

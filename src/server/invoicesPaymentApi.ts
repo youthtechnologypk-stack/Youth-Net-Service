@@ -14,7 +14,14 @@ import {
 import {
   addOneCalendarMonth,
   computeExactCalendarMonthRechargeExpiry,
+  normalizeToYmd,
+  subtractOneCalendarMonth,
 } from '../lib/calendarMonth.ts';
+import {
+  extractOrigPkgFromComment,
+  isExpiryOrBlockedProfile,
+  upsertOrigPkgAndExpiryComment,
+} from '../lib/mikrotikProfileSync.ts';
 import {
   buildScheduledAndCreditPermissionsPatch,
   readSubscriberScheduledPlan,
@@ -104,6 +111,8 @@ const SERVER_OPTIONAL_INVOICE_COLS = new Set([
   'created_by_id',
   'tenant_id',
   'next_due_date',
+  'previous_expiry_date',
+  'previous_status',
 ]);
 
 export async function safeUpdateInvoiceRowAdaptive(
@@ -464,17 +473,46 @@ export function registerInvoicesPaymentApi(app: Express, primaryDb: SupabaseClie
       let nextExpiryYmd: string | null = null;
       let nextExpiryIso: string | null = null;
       let nextCycleDay: number | null = null;
+      let capturedPrevExpiryYmd: string | null = null;
+      let capturedPrevStatus: string | null = null;
 
       if (newStatus === 'PAID') {
         const subUsername = String(existing.subscriber_username || '').trim().toLowerCase();
         const { data: subRow } = subUsername
           ? await db
               .from('portal_users')
-              .select('id, expiry_date, next_billing_date, billing_cycle_mode, billing_anchor_day, scheduled_plan, permissions')
+              .select(
+                'id, expiry_date, next_billing_date, billing_cycle_mode, billing_anchor_day, account_status, billing_status, is_suspended, scheduled_plan, permissions'
+              )
               .ilike('username', subUsername)
               .limit(1)
               .maybeSingle()
           : { data: null };
+
+        const reqPrevExpiry = normalizeToYmd(req.body?.previous_expiry_date);
+        const reqPrevStatus = req.body?.previous_status
+          ? String(req.body.previous_status).trim().toUpperCase()
+          : null;
+        capturedPrevExpiryYmd =
+          normalizeToYmd(existing.previous_expiry_date) ||
+          reqPrevExpiry ||
+          normalizeToYmd((subRow as any)?.expiry_date || (subRow as any)?.next_billing_date);
+        capturedPrevStatus =
+          (existing.previous_status
+            ? String(existing.previous_status).trim().toUpperCase()
+            : null) ||
+          reqPrevStatus ||
+          (subRow
+            ? String(
+                (subRow as any)?.account_status ||
+                  ((subRow as any)?.is_suspended ||
+                  (subRow as any)?.billing_status === 'SUSPENDED_EXPIRED'
+                    ? 'EXPIRED'
+                    : 'ACTIVE')
+              )
+                .trim()
+                .toUpperCase()
+            : null);
 
         const reqNextDueRaw = req.body?.next_due_date
           ? String(req.body.next_due_date).trim().slice(0, 10)
@@ -545,6 +583,22 @@ export function registerInvoicesPaymentApi(app: Express, primaryDb: SupabaseClie
             break;
           }
         }
+
+        if (subUsername && existing.invoice_no) {
+          try {
+            await db.from('expiry_audit_logs').insert([
+              {
+                subscriber_id: subRow?.id || null,
+                username: subUsername,
+                action_type: 'RESTORED_ON_PAYMENT',
+                applied_profile: 'ACTIVE',
+                triggered_by: 'ADMIN',
+                notes: `Payment recorded for #${existing.invoice_no} -> Valid till ${nextExpiryYmd} [INV_NO:${existing.invoice_no}|PREV_EXP:${capturedPrevExpiryYmd || 'NONE'}|PREV_STATUS:${capturedPrevStatus || 'ACTIVE'}]`,
+                created_at: new Date().toISOString(),
+              },
+            ]);
+          } catch {}
+        }
       }
 
       const invoicePatch: Record<string, any> = {
@@ -556,6 +610,8 @@ export function registerInvoicesPaymentApi(app: Express, primaryDb: SupabaseClie
           ? {
               shifted_to_next_month: false,
               ...(nextExpiryYmd ? { due_date: nextExpiryYmd, next_due_date: nextExpiryYmd } : {}),
+              ...(capturedPrevExpiryYmd ? { previous_expiry_date: capturedPrevExpiryYmd } : {}),
+              ...(capturedPrevStatus ? { previous_status: capturedPrevStatus } : {}),
             }
           : {}),
       };
@@ -907,4 +963,350 @@ export function registerInvoicesPaymentApi(app: Express, primaryDb: SupabaseClie
       return res.status(500).json({ success: false, error: err?.message || 'Shift +1M failed.' });
     }
   });
+}
+
+export interface ServerMikrotikRollbackDeps {
+  getAllRouters?: () => Promise<Array<{ id: string; name?: string }>>;
+  getRouterCredentials?: (routerId: string) => Promise<any>;
+  updatePppoeSecretInMikrotik?: (
+    params: any,
+    username: string,
+    updates: {
+      profile?: string;
+      remoteAddress?: string;
+      callerId?: string;
+      comment?: string;
+      disabled?: boolean;
+    }
+  ) => Promise<{ success: boolean; error?: string }>;
+  kickPppoeSessionByUsername?: (
+    params: any,
+    username: string
+  ) => Promise<{ success: boolean; message?: string; error?: string }>;
+  routerOSPool?: {
+    execute: <T>(params: any, action: (api: any) => Promise<T>, timeoutMs?: number) => Promise<T>;
+  };
+}
+
+/**
+ * Server-side Subscriber Validity, Status & Ledger Rollback for DELETE /api/invoices/:id and
+ * PUT/PATCH /api/invoices/:id (when reverting PAID/PARTIAL back to DUE/OVERDUE).
+ */
+export async function rollbackSubscriberValidityServer(
+  db: SupabaseClient,
+  params: {
+    invoice: Record<string, any>;
+    mode: 'delete' | 'revert';
+    deleteLinkedPayments?: boolean;
+    mikrotik?: ServerMikrotikRollbackDeps;
+  }
+): Promise<{
+  rolledBack: boolean;
+  restoredExpiryYmd: string | null;
+  restoredStatus: string | null;
+  deletedPaymentsCount: number;
+  mikrotikSynced: boolean;
+}> {
+  const inv = params.invoice || {};
+  const invoiceId = String(inv.id || '').trim();
+  const invNo = String(inv.invoice_no || '').trim();
+  const cleanUser = String(inv.subscriber_username || '').trim().toLowerCase();
+  const invStatusUpper = String(inv.status || '').trim().toUpperCase();
+  const explicitPrevYmd = normalizeToYmd(inv.previous_expiry_date);
+  const explicitPrevStatus = inv.previous_status
+    ? String(inv.previous_status).trim().toUpperCase()
+    : null;
+
+  const isPaidOrPartial = invStatusUpper === 'PAID' || invStatusUpper === 'PARTIAL';
+  const shouldVoidPayments =
+    params.mode === 'revert'
+      ? isPaidOrPartial
+      : params.deleteLinkedPayments !== false && (isPaidOrPartial || Boolean(params.deleteLinkedPayments));
+
+  let deletedPaymentsCount = 0;
+  if (invoiceId && shouldVoidPayments) {
+    try {
+      const { data: linkedTxs } = await db
+        .from('payment_transactions')
+        .select('id, collected_by_id, amount_paid')
+        .eq('invoice_id', invoiceId);
+
+      if (Array.isArray(linkedTxs) && linkedTxs.length > 0) {
+        const agentDeductions = new Map<string, number>();
+        for (const tx of linkedTxs) {
+          const cid = String((tx as any)?.collected_by_id || '').trim();
+          const amt = Number((tx as any)?.amount_paid || 0);
+          if (cid && amt > 0) {
+            agentDeductions.set(cid, (agentDeductions.get(cid) || 0) + amt);
+          }
+        }
+        const { data: delRows } = await db
+          .from('payment_transactions')
+          .delete()
+          .eq('invoice_id', invoiceId)
+          .select('id');
+        deletedPaymentsCount = Array.isArray(delRows) ? delRows.length : linkedTxs.length;
+
+        for (const [collectorId, totalAmt] of agentDeductions.entries()) {
+          try {
+            const { data: collectorRow } = await db
+              .from('portal_users')
+              .select('id, role, cash_in_hand')
+              .eq('id', collectorId)
+              .maybeSingle();
+            if (collectorRow && String((collectorRow as any).role || '').toUpperCase() === 'AGENT') {
+              const curCash = Number((collectorRow as any).cash_in_hand) || 0;
+              await db
+                .from('portal_users')
+                .update({ cash_in_hand: Math.max(0, curCash - totalAmt) })
+                .eq('id', collectorRow.id);
+            }
+          } catch {}
+        }
+      }
+    } catch {}
+
+    try {
+      await db.from('billing_ledger').delete().eq('invoice_id', invoiceId);
+    } catch {}
+  }
+
+  const hadRechargeApplied = invStatusUpper === 'PAID' || Boolean(explicitPrevYmd);
+  if (!hadRechargeApplied || !cleanUser) {
+    return {
+      rolledBack: false,
+      restoredExpiryYmd: null,
+      restoredStatus: null,
+      deletedPaymentsCount,
+      mikrotikSynced: false,
+    };
+  }
+
+  let snapshotPrevExpiry: string | null = explicitPrevYmd;
+  let snapshotPrevStatus: string | null = explicitPrevStatus;
+
+  if (!snapshotPrevExpiry && invNo) {
+    try {
+      const { data: auditRows } = await db
+        .from('expiry_audit_logs')
+        .select('notes')
+        .ilike('username', cleanUser)
+        .ilike('notes', `%INV_NO:${invNo}|%`)
+        .order('created_at', { ascending: false })
+        .limit(3);
+      for (const row of auditRows || []) {
+        const noteStr = String((row as any)?.notes || '');
+        const match = noteStr.match(/\[INV_NO:[^|]*\|PREV_EXP:([^|\]]+)\|PREV_STATUS:([^\]]+)\]/i);
+        if (match) {
+          const parsedExp = normalizeToYmd(match[1] === 'NONE' ? undefined : match[1]);
+          if (parsedExp) snapshotPrevExpiry = parsedExp;
+          if (!snapshotPrevStatus && match[2]) {
+            snapshotPrevStatus = String(match[2]).trim().toUpperCase();
+          }
+          break;
+        }
+      }
+    } catch {}
+  }
+
+  const { data: userRow } = await db
+    .from('portal_users')
+    .select('*')
+    .ilike('username', cleanUser)
+    .limit(1)
+    .maybeSingle();
+
+  const currentSubExpiry = normalizeToYmd(
+    (userRow as any)?.expiry_date || (userRow as any)?.next_billing_date
+  );
+  const anchorOverride = (userRow as any)?.billing_anchor_day || inv.cycle_day || undefined;
+
+  const restoredExpiryYmd =
+    snapshotPrevExpiry ||
+    subtractOneCalendarMonth(
+      currentSubExpiry || normalizeToYmd(inv.due_date) || getTodayPktDateKey(),
+      anchorOverride
+    );
+
+  const todayPkt = getTodayPktDateKey();
+  const isDateExpired = restoredExpiryYmd < todayPkt;
+  const prevUpper = String(snapshotPrevStatus || '').trim().toUpperCase();
+  const shouldBeExpiredOrSuspended =
+    isDateExpired ||
+    prevUpper === 'EXPIRED' ||
+    prevUpper === 'SUSPENDED' ||
+    prevUpper === 'SUSPENDED_EXPIRED';
+
+  const restoredAccountStatus: 'ACTIVE' | 'EXPIRED' | 'SUSPENDED' =
+    prevUpper === 'SUSPENDED'
+      ? 'SUSPENDED'
+      : shouldBeExpiredOrSuspended
+      ? 'EXPIRED'
+      : 'ACTIVE';
+  const restoredBillingStatus = shouldBeExpiredOrSuspended ? 'SUSPENDED_EXPIRED' : 'ACTIVE';
+  const restoredDay = Number(restoredExpiryYmd.slice(8, 10)) || 1;
+  const restoredExpiryIso = `${restoredExpiryYmd}T14:00:00+05:00`;
+
+  if (userRow?.id) {
+    const userPatch: Record<string, any> = {
+      expiry_date: restoredExpiryIso,
+      next_billing_date: restoredExpiryYmd,
+      billing_anchor_day: restoredDay,
+      billing_day: restoredDay,
+      account_status: restoredAccountStatus,
+      billing_status: restoredBillingStatus,
+      is_suspended: shouldBeExpiredOrSuspended,
+      shifted_to_next_month: false,
+    };
+    for (let attempt = 0; attempt < 12; attempt++) {
+      if (Object.keys(userPatch).length === 0) break;
+      const { error: uErr } = await db
+        .from('portal_users')
+        .update(userPatch)
+        .eq('id', userRow.id);
+      if (!uErr) break;
+      const mCol = extractMissingCol(uErr);
+      if (mCol && mCol in userPatch) {
+        delete userPatch[mCol];
+        continue;
+      }
+      break;
+    }
+  }
+
+  let mikrotikSynced = false;
+  if (params.mikrotik?.getAllRouters && params.mikrotik?.getRouterCredentials && params.mikrotik?.updatePppoeSecretInMikrotik) {
+    try {
+      const routers = (await params.mikrotik.getAllRouters()) || [];
+      const primaryRouter = routers[0];
+      if (primaryRouter?.id) {
+        const creds = await params.mikrotik.getRouterCredentials(primaryRouter.id);
+        if (creds && creds.host) {
+          let expiryPool = 'EXPIRED-16-POOL';
+          try {
+            const { data: settingsRow } = await db
+              .from('isp_billing_settings')
+              .select('expiry_ppp_profile')
+              .eq('id', 1)
+              .maybeSingle();
+            if (settingsRow?.expiry_ppp_profile) {
+              expiryPool = String(settingsRow.expiry_ppp_profile).trim();
+            }
+          } catch {}
+
+          let existingComment = '';
+          let existingProfile = '';
+          if (params.mikrotik.routerOSPool?.execute) {
+            try {
+              const found = await Promise.race([
+                params.mikrotik.routerOSPool.execute(
+                  creds,
+                  async (api) => {
+                    const secrets: any = await api.write('/ppp/secret/print');
+                    if (Array.isArray(secrets)) {
+                      return secrets.find(
+                        (s: any) => String(s?.name || '').trim().toLowerCase() === cleanUser
+                      );
+                    }
+                    return null;
+                  },
+                  4000
+                ),
+                new Promise<null>((resolve) => setTimeout(() => resolve(null), 4000)),
+              ]);
+              if (found) {
+                existingComment = String(found.comment || '');
+                existingProfile = String(found.profile || '');
+              }
+            } catch {}
+          }
+
+          const origPkg =
+            extractOrigPkgFromComment(existingComment, expiryPool) ||
+            (userRow as any)?.original_package_profile ||
+            (userRow as any)?.package_profile_name ||
+            (userRow as any)?.package_speed ||
+            (!isExpiryOrBlockedProfile(existingProfile, expiryPool) ? existingProfile : '') ||
+            '';
+
+          const updatedComment = upsertOrigPkgAndExpiryComment(existingComment, {
+            profileName: origPkg || undefined,
+            expiryYmd: restoredExpiryYmd,
+          });
+
+          if (shouldBeExpiredOrSuspended) {
+            const mkRes = await Promise.race([
+              params.mikrotik.updatePppoeSecretInMikrotik(creds, cleanUser, {
+                profile: expiryPool,
+                disabled: restoredAccountStatus === 'SUSPENDED',
+                comment: updatedComment,
+              }),
+              new Promise<{ success: boolean }>((resolve) =>
+                setTimeout(() => resolve({ success: false }), 4500)
+              ),
+            ]);
+            mikrotikSynced = Boolean(mkRes?.success);
+            if (params.mikrotik.kickPppoeSessionByUsername) {
+              await Promise.race([
+                params.mikrotik.kickPppoeSessionByUsername(creds, cleanUser),
+                new Promise((resolve) => setTimeout(resolve, 3500)),
+              ]).catch(() => {});
+            }
+          } else if (origPkg) {
+            const mkRes = await Promise.race([
+              params.mikrotik.updatePppoeSecretInMikrotik(creds, cleanUser, {
+                profile: origPkg,
+                disabled: false,
+                comment: updatedComment,
+              }),
+              new Promise<{ success: boolean }>((resolve) =>
+                setTimeout(() => resolve({ success: false }), 4500)
+              ),
+            ]);
+            mikrotikSynced = Boolean(mkRes?.success);
+          }
+        }
+      }
+    } catch {}
+  }
+
+  try {
+    const actionType =
+      params.mode === 'delete' ? 'ROLLBACK_ON_INVOICE_DELETE' : 'ROLLBACK_ON_INVOICE_REVERT';
+    const noteBody = `Invoice ${invNo ? `#${invNo} ` : ''}${
+      params.mode === 'delete' ? 'deleted' : 'reverted to DUE'
+    } -> rolled back expiry to ${restoredExpiryYmd} (${restoredAccountStatus}), voided ${deletedPaymentsCount} receipt(s).`;
+    const { error: auditErr } = await db.from('expiry_audit_logs').insert([
+      {
+        subscriber_id: userRow?.id ? String(userRow.id) : null,
+        username: cleanUser,
+        action_type: actionType,
+        applied_profile: restoredAccountStatus,
+        triggered_by: 'ADMIN',
+        notes: noteBody,
+        created_at: new Date().toISOString(),
+      },
+    ]);
+    if (auditErr && String(auditErr.code || '') === '23514') {
+      await db.from('expiry_audit_logs').insert([
+        {
+          subscriber_id: userRow?.id ? String(userRow.id) : null,
+          username: cleanUser,
+          action_type: 'GRACE_EXTENDED',
+          applied_profile: restoredAccountStatus,
+          triggered_by: 'ADMIN',
+          notes: `[${actionType}] ${noteBody}`,
+          created_at: new Date().toISOString(),
+        },
+      ]);
+    }
+  } catch {}
+
+  return {
+    rolledBack: true,
+    restoredExpiryYmd,
+    restoredStatus: restoredAccountStatus,
+    deletedPaymentsCount,
+    mikrotikSynced,
+  };
 }

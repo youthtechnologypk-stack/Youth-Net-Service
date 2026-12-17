@@ -410,6 +410,9 @@ export interface SupabaseInvoice {
   paid_amount?: number;
   status: 'DUE' | 'PARTIAL' | 'PAID' | 'OVERDUE' | 'UNPAID';
   due_date: string;
+  next_due_date?: string | null;
+  previous_expiry_date?: string | null;
+  previous_status?: string | null;
   billing_month?: string | null;
   cycle_day: number;
   shifted_to_next_month?: boolean | null;
@@ -432,7 +435,10 @@ ALTER TABLE public.invoices
   ADD COLUMN IF NOT EXISTS auto_generated BOOLEAN DEFAULT FALSE,
   ADD COLUMN IF NOT EXISTS shifted_to_next_month BOOLEAN DEFAULT FALSE,
   ADD COLUMN IF NOT EXISTS payment_date DATE,
-  ADD COLUMN IF NOT EXISTS paid_at TIMESTAMPTZ;
+  ADD COLUMN IF NOT EXISTS paid_at TIMESTAMPTZ,
+  ADD COLUMN IF NOT EXISTS next_due_date DATE,
+  ADD COLUMN IF NOT EXISTS previous_expiry_date DATE,
+  ADD COLUMN IF NOT EXISTS previous_status TEXT;
 
 NOTIFY pgrst, 'reload schema';`;
 
