@@ -400,9 +400,362 @@ function isInvoiceInActorScope(scope: ResellerScope, invoice: Record<string, any
   return false;
 }
 
-export function registerInvoicesPaymentApi(app: Express, primaryDb: SupabaseClient): void {
+const inFlightInvoicePayLocks = new Set<string>();
+const inFlightTxMutationLocks = new Set<string>();
+
+async function applySubscriberExpiryAndMikrotikSyncServer(
+  db: SupabaseClient,
+  params: {
+    subscriberUsername: string;
+    targetExpiryYmd: string;
+    explicitPrevStatus?: string | null;
+    cycleDayFallback?: number | null;
+    mikrotik?: ServerMikrotikRollbackDeps;
+    auditActionType: string;
+    auditNote: string;
+  }
+): Promise<{
+  updated: boolean;
+  restoredExpiryYmd: string;
+  restoredStatus: 'ACTIVE' | 'EXPIRED' | 'SUSPENDED';
+  mikrotikSynced: boolean;
+}> {
+  const cleanUser = String(params.subscriberUsername || '').trim().toLowerCase();
+  const targetYmd = params.targetExpiryYmd;
+  const todayPkt = getTodayPktDateKey();
+  const isDateExpired = targetYmd < todayPkt;
+  const prevUpper = String(params.explicitPrevStatus || '').trim().toUpperCase();
+  const shouldBeExpiredOrSuspended =
+    isDateExpired ||
+    prevUpper === 'EXPIRED' ||
+    prevUpper === 'SUSPENDED' ||
+    prevUpper === 'SUSPENDED_EXPIRED';
+
+  const restoredAccountStatus: 'ACTIVE' | 'EXPIRED' | 'SUSPENDED' =
+    prevUpper === 'SUSPENDED'
+      ? 'SUSPENDED'
+      : shouldBeExpiredOrSuspended
+      ? 'EXPIRED'
+      : 'ACTIVE';
+  const restoredBillingStatus = shouldBeExpiredOrSuspended ? 'SUSPENDED_EXPIRED' : 'ACTIVE';
+
+  const { data: userRow } = cleanUser
+    ? await db
+        .from('portal_users')
+        .select('*')
+        .ilike('username', cleanUser)
+        .limit(1)
+        .maybeSingle()
+    : { data: null };
+
+  const anchorOverride = resolveInstallationAnchorDay({
+    installationDate: (userRow as any)?.installation_date,
+    billingAnchorDay: (userRow as any)?.billing_anchor_day || params.cycleDayFallback,
+    createdAt: (userRow as any)?.created_at,
+    expiryDate: targetYmd,
+  });
+  const restoredDay = (userRow as any)?.installation_date
+    ? anchorOverride
+    : Number(targetYmd.slice(8, 10)) || anchorOverride;
+  const targetExpiryIso = `${targetYmd}T14:00:00+05:00`;
+
+  if (userRow?.id) {
+    const userPatch: Record<string, any> = {
+      expiry_date: targetExpiryIso,
+      next_billing_date: targetYmd,
+      billing_anchor_day: restoredDay,
+      billing_day: restoredDay,
+      account_status: restoredAccountStatus,
+      billing_status: restoredBillingStatus,
+      is_suspended: shouldBeExpiredOrSuspended,
+      shifted_to_next_month: false,
+    };
+    for (let attempt = 0; attempt < 12; attempt++) {
+      if (Object.keys(userPatch).length === 0) break;
+      const { error: uErr } = await db
+        .from('portal_users')
+        .update(userPatch)
+        .eq('id', userRow.id);
+      if (!uErr) break;
+      const mCol = extractMissingCol(uErr);
+      if (mCol && mCol in userPatch) {
+        delete userPatch[mCol];
+        continue;
+      }
+      break;
+    }
+  }
+
+  let mikrotikSynced = false;
+  if (
+    cleanUser &&
+    params.mikrotik?.getAllRouters &&
+    params.mikrotik?.getRouterCredentials &&
+    params.mikrotik?.updatePppoeSecretInMikrotik
+  ) {
+    try {
+      const routers = (await params.mikrotik.getAllRouters()) || [];
+      const primaryRouter = routers[0];
+      if (primaryRouter?.id) {
+        const creds = await params.mikrotik.getRouterCredentials(primaryRouter.id);
+        if (creds && creds.host) {
+          let expiryPool = 'EXPIRED-16-POOL';
+          try {
+            const { data: settingsRow } = await db
+              .from('isp_billing_settings')
+              .select('expiry_ppp_profile')
+              .eq('id', 1)
+              .maybeSingle();
+            if (settingsRow?.expiry_ppp_profile) {
+              expiryPool = String(settingsRow.expiry_ppp_profile).trim();
+            }
+          } catch {}
+
+          let existingComment = '';
+          let existingProfile = '';
+          if (params.mikrotik.routerOSPool?.execute) {
+            try {
+              const found = await Promise.race([
+                params.mikrotik.routerOSPool.execute(
+                  creds,
+                  async (api) => {
+                    const secrets: any = await api.write('/ppp/secret/print');
+                    if (Array.isArray(secrets)) {
+                      return secrets.find(
+                        (s: any) => String(s?.name || '').trim().toLowerCase() === cleanUser
+                      );
+                    }
+                    return null;
+                  },
+                  4000
+                ),
+                new Promise<null>((resolve) => setTimeout(() => resolve(null), 4000)),
+              ]);
+              if (found) {
+                existingComment = String(found.comment || '');
+                existingProfile = String(found.profile || '');
+              }
+            } catch {}
+          }
+
+          const origPkg =
+            extractOrigPkgFromComment(existingComment, expiryPool) ||
+            (userRow as any)?.original_package_profile ||
+            (userRow as any)?.package_profile_name ||
+            (userRow as any)?.package_speed ||
+            (!isExpiryOrBlockedProfile(existingProfile, expiryPool) ? existingProfile : '') ||
+            '';
+
+          const updatedComment = upsertOrigPkgAndExpiryComment(existingComment, {
+            profileName: origPkg || undefined,
+            expiryYmd: targetYmd,
+          });
+
+          if (shouldBeExpiredOrSuspended) {
+            const mkRes = await Promise.race([
+              params.mikrotik.updatePppoeSecretInMikrotik(creds, cleanUser, {
+                profile: expiryPool,
+                disabled: restoredAccountStatus === 'SUSPENDED',
+                comment: updatedComment,
+              }),
+              new Promise<{ success: boolean }>((resolve) =>
+                setTimeout(() => resolve({ success: false }), 4500)
+              ),
+            ]);
+            mikrotikSynced = Boolean(mkRes?.success);
+            if (params.mikrotik.kickPppoeSessionByUsername) {
+              await Promise.race([
+                params.mikrotik.kickPppoeSessionByUsername(creds, cleanUser),
+                new Promise((resolve) => setTimeout(resolve, 3500)),
+              ]).catch(() => {});
+            }
+          } else if (origPkg) {
+            const mkRes = await Promise.race([
+              params.mikrotik.updatePppoeSecretInMikrotik(creds, cleanUser, {
+                profile: origPkg,
+                disabled: false,
+                comment: updatedComment,
+              }),
+              new Promise<{ success: boolean }>((resolve) =>
+                setTimeout(() => resolve({ success: false }), 4500)
+              ),
+            ]);
+            mikrotikSynced = Boolean(mkRes?.success);
+          }
+        }
+      }
+    } catch {}
+  }
+
+  if (cleanUser) {
+    try {
+      const { error: auditErr } = await db.from('expiry_audit_logs').insert([
+        {
+          subscriber_id: userRow?.id ? String(userRow.id) : null,
+          username: cleanUser,
+          action_type: params.auditActionType,
+          applied_profile: restoredAccountStatus,
+          triggered_by: 'ADMIN',
+          notes: params.auditNote,
+          created_at: new Date().toISOString(),
+        },
+      ]);
+      if (auditErr && String(auditErr.code || '') === '23514') {
+        await db.from('expiry_audit_logs').insert([
+          {
+            subscriber_id: userRow?.id ? String(userRow.id) : null,
+            username: cleanUser,
+            action_type: 'GRACE_EXTENDED',
+            applied_profile: restoredAccountStatus,
+            triggered_by: 'ADMIN',
+            notes: `[${params.auditActionType}] ${params.auditNote}`,
+            created_at: new Date().toISOString(),
+          },
+        ]);
+      }
+    } catch {}
+  }
+
+  return {
+    updated: Boolean(userRow?.id),
+    restoredExpiryYmd: targetYmd,
+    restoredStatus: restoredAccountStatus,
+    mikrotikSynced,
+  };
+}
+
+async function adjustAgentCashInHand(
+  db: SupabaseClient,
+  collectorId: string | null | undefined,
+  deltaAmount: number
+): Promise<void> {
+  const cid = String(collectorId || '').trim();
+  if (!cid || !Number.isFinite(deltaAmount) || Math.abs(deltaAmount) < 0.001) return;
+  try {
+    const { data: collectorRow } = await db
+      .from('portal_users')
+      .select('id, role, cash_in_hand')
+      .eq('id', cid)
+      .maybeSingle();
+    if (collectorRow && String((collectorRow as any).role || '').toUpperCase() === 'AGENT') {
+      const curCash = Number((collectorRow as any).cash_in_hand) || 0;
+      await db
+        .from('portal_users')
+        .update({ cash_in_hand: Math.max(0, curCash + deltaAmount) })
+        .eq('id', collectorRow.id);
+    }
+  } catch {}
+}
+
+async function safeUpdatePaymentTransactionAdaptive(
+  db: SupabaseClient,
+  txId: string,
+  payload: Record<string, any>
+): Promise<{ data: any; error: any; appliedPayload: Record<string, any> }> {
+  const working: Record<string, any> = {};
+  for (const [k, v] of Object.entries(payload)) {
+    if (v !== undefined) working[k] = v;
+  }
+  const optionalCols = new Set([
+    'payment_mode',
+    'payment_method',
+    'payment_date',
+    'collected_by_id',
+    'collected_by_name',
+    'notes',
+    'previous_amount',
+    'edited_by',
+    'edited_at',
+    'edit_reason',
+  ]);
+  let lastError: any = null;
+
+  for (let attempt = 0; attempt < 12; attempt++) {
+    if (Object.keys(working).length === 0) {
+      return { data: null, error: null, appliedPayload: working };
+    }
+    const { data, error } = await db
+      .from('payment_transactions')
+      .update(working)
+      .eq('id', txId)
+      .select('*')
+      .maybeSingle();
+
+    if (!error) {
+      return { data, error: null, appliedPayload: working };
+    }
+    lastError = error;
+    const col = extractMissingCol(error);
+    if (col && col in working && optionalCols.has(col)) {
+      if (col === 'payment_mode' && !('payment_method' in working)) {
+        working.payment_method = working.payment_mode;
+      }
+      delete working[col];
+      continue;
+    }
+    break;
+  }
+
+  return { data: null, error: lastError, appliedPayload: working };
+}
+
+async function resolveSnapshotPrevExpiryForInvoice(
+  db: SupabaseClient,
+  invoice: Record<string, any>,
+  cleanUser: string
+): Promise<{ prevExpiry: string | null; prevStatus: string | null }> {
+  let snapshotPrevExpiry: string | null = normalizeToYmd(invoice.previous_expiry_date);
+  let snapshotPrevStatus: string | null = invoice.previous_status
+    ? String(invoice.previous_status).trim().toUpperCase()
+    : null;
+  const invNo = String(invoice.invoice_no || '').trim();
+
+  if (!snapshotPrevExpiry && invNo && cleanUser) {
+    try {
+      const { data: auditRows } = await db
+        .from('expiry_audit_logs')
+        .select('notes')
+        .ilike('username', cleanUser)
+        .ilike('notes', `%INV_NO:${invNo}|%`)
+        .order('created_at', { ascending: false })
+        .limit(3);
+      for (const row of auditRows || []) {
+        const noteStr = String((row as any)?.notes || '');
+        const match = noteStr.match(/\[INV_NO:[^|]*\|PREV_EXP:([^|\]]+)\|PREV_STATUS:([^\]]+)\]/i);
+        if (match) {
+          const parsedExp = normalizeToYmd(match[1] === 'NONE' ? undefined : match[1]);
+          if (parsedExp) snapshotPrevExpiry = parsedExp;
+          if (!snapshotPrevStatus && match[2]) {
+            snapshotPrevStatus = String(match[2]).trim().toUpperCase();
+          }
+          break;
+        }
+      }
+    } catch {}
+  }
+
+  return { prevExpiry: snapshotPrevExpiry, prevStatus: snapshotPrevStatus };
+}
+
+export function registerInvoicesPaymentApi(
+  app: Express,
+  primaryDb: SupabaseClient,
+  mikrotikDeps?: ServerMikrotikRollbackDeps
+): void {
   // POST /api/invoices/:id/pay — Mark invoice PAID/PARTIAL with explicit selectable Payment Received Date
   app.post('/api/invoices/:id/pay', async (req: Request, res: Response) => {
+    const invoiceId = String(req.params.id || '').trim();
+    if (!invoiceId || invoiceId.length > 80) {
+      return res.status(400).json({ success: false, error: 'Invalid invoice ID.' });
+    }
+    if (inFlightInvoicePayLocks.has(invoiceId)) {
+      return res.status(409).json({
+        success: false,
+        error: 'A payment for this invoice is already being processed. Please wait.',
+      });
+    }
+    inFlightInvoicePayLocks.add(invoiceId);
+
     try {
       const db = await getWorkingInvoicesDb(primaryDb);
       const auth = await resolveInvoiceActorAndScope(req, db);
@@ -414,11 +767,6 @@ export function registerInvoicesPaymentApi(app: Express, primaryDb: SupabaseClie
           success: false,
           error: 'Permission Denied: Receive Cash / Collect Fee permission is required.',
         });
-      }
-
-      const invoiceId = String(req.params.id || '').trim();
-      if (!invoiceId || invoiceId.length > 80) {
-        return res.status(400).json({ success: false, error: 'Invalid invoice ID.' });
       }
 
       const { data: existing, error: fetchErr } = await db
@@ -443,6 +791,16 @@ export function registerInvoicesPaymentApi(app: Express, primaryDb: SupabaseClie
       const totalAmount = Number(existing.amount) || 0;
       const previousPaid = Number(existing.paid_amount) || 0;
       const remainingDue = Math.max(0, totalAmount - previousPaid);
+      const existingStatusUpper = String(existing.status || '').trim().toUpperCase();
+      const allowExtraPayment =
+        req.body?.allow_extra_payment === true || req.body?.allowExtraPayment === true;
+
+      if (existingStatusUpper === 'PAID' && remainingDue <= 0 && !allowExtraPayment) {
+        return res.status(409).json({
+          success: false,
+          error: `Invoice #${existing.invoice_no} is already PAID (Rs. 0 balance remaining). Use Edit Payment to modify it or enable Extra Payment.`,
+        });
+      }
 
       const rawAmountPaid =
         req.body?.amount_paid !== undefined ? Number(req.body.amount_paid) : remainingDue;
@@ -451,6 +809,34 @@ export function registerInvoicesPaymentApi(app: Express, primaryDb: SupabaseClie
           success: false,
           error: 'Payment received amount must be greater than 0.',
         });
+      }
+
+      if (!allowExtraPayment) {
+        try {
+          const { data: recentTxs } = await db
+            .from('payment_transactions')
+            .select('id, amount_paid, created_at')
+            .eq('invoice_id', invoiceId)
+            .order('created_at', { ascending: false })
+            .limit(3);
+          const nowMs = Date.now();
+          const duplicateTx = (recentTxs || []).find((tx: any) => {
+            const txAmt = Number(tx?.amount_paid || 0);
+            const createdMs = tx?.created_at ? new Date(tx.created_at).getTime() : 0;
+            return (
+              Math.abs(txAmt - rawAmountPaid) < 0.01 &&
+              createdMs > 0 &&
+              nowMs - createdMs >= 0 &&
+              nowMs - createdMs <= 15_000
+            );
+          });
+          if (duplicateTx) {
+            return res.status(409).json({
+              success: false,
+              error: `Duplicate payment blocked: Rs. ${rawAmountPaid} for Invoice #${existing.invoice_no} was just recorded moments ago.`,
+            });
+          }
+        } catch {}
       }
 
       const rawPaymentDate = req.body?.payment_date
@@ -470,7 +856,7 @@ export function registerInvoicesPaymentApi(app: Express, primaryDb: SupabaseClie
       const newPaidTotal = previousPaid + rawAmountPaid;
       const remainingAfter = totalAmount - newPaidTotal;
       const newStatus: 'PAID' | 'PARTIAL' = remainingAfter <= 0 ? 'PAID' : 'PARTIAL';
-      const finalPaidAmount = remainingAfter <= 0 ? totalAmount : newPaidTotal;
+      const finalPaidAmount = remainingAfter <= 0 && !allowExtraPayment ? totalAmount : newPaidTotal;
 
       let nextExpiryYmd: string | null = null;
       let nextExpiryIso: string | null = null;
@@ -694,11 +1080,25 @@ export function registerInvoicesPaymentApi(app: Express, primaryDb: SupabaseClie
         success: false,
         error: err?.message || 'Failed to record invoice payment.',
       });
+    } finally {
+      inFlightInvoicePayLocks.delete(invoiceId);
     }
   });
 
-  // PATCH / PUT / POST /api/payment-transactions/:id — Edit receipt payment_date directly from Daily Cash Report
+  // PATCH / PUT / POST /api/payment-transactions/:id — Full edit (amount, method, date, collector, notes, optional expiry_date)
   const handleUpdatePaymentTransaction = async (req: Request, res: Response) => {
+    const txId = String(req.params.id || '').trim();
+    if (!txId || txId.length > 80) {
+      return res.status(400).json({ success: false, error: 'Invalid payment transaction ID.' });
+    }
+    if (inFlightTxMutationLocks.has(txId)) {
+      return res.status(409).json({
+        success: false,
+        error: 'This payment transaction is currently being updated. Please wait.',
+      });
+    }
+    inFlightTxMutationLocks.add(txId);
+
     try {
       const db = await getWorkingInvoicesDb(primaryDb);
       const auth = await resolveInvoiceActorAndScope(req, db);
@@ -708,13 +1108,8 @@ export function registerInvoicesPaymentApi(app: Express, primaryDb: SupabaseClie
       if (!auth.perms.edit_delete_invoice) {
         return res.status(403).json({
           success: false,
-          error: 'Permission Denied: Edit & Delete Invoice permission is required.',
+          error: 'Permission Denied: Edit & Delete Invoice / Payment permission is required.',
         });
-      }
-
-      const txId = String(req.params.id || '').trim();
-      if (!txId || txId.length > 80) {
-        return res.status(400).json({ success: false, error: 'Invalid payment transaction ID.' });
       }
 
       const { data: existingTx, error: txFetchErr } = await db
@@ -730,13 +1125,23 @@ export function registerInvoicesPaymentApi(app: Express, primaryDb: SupabaseClie
         return res.status(404).json({ success: false, error: 'Payment transaction not found.' });
       }
 
+      let linkedInv: Record<string, any> | null = null;
       if (existingTx.invoice_id) {
-        const { data: linkedInv } = await db
+        const { data } = await db
           .from('invoices')
           .select('*')
           .eq('id', existingTx.invoice_id)
           .maybeSingle();
+        linkedInv = data || null;
         if (linkedInv && !isInvoiceInActorScope(auth.scope, linkedInv)) {
+          return res.status(403).json({
+            success: false,
+            error: 'Access Denied: Payment transaction is outside your Dealer/Sub-Dealer scope.',
+          });
+        }
+      } else if (auth.scope.isIsolated) {
+        const txUser = String(existingTx.subscriber_username || '').trim().toLowerCase();
+        if (!txUser || !auth.scope.allowedSubscriberUsernames?.has(txUser)) {
           return res.status(403).json({
             success: false,
             error: 'Access Denied: Payment transaction is outside your Dealer/Sub-Dealer scope.',
@@ -744,49 +1149,494 @@ export function registerInvoicesPaymentApi(app: Express, primaryDb: SupabaseClie
         }
       }
 
-      const rawDate = String(req.body?.payment_date || '').trim().slice(0, 10);
-      if (!isValidYmdDate(rawDate)) {
+      const txPatch: Record<string, any> = {};
+      let nextDateYmd: string | null = null;
+      if (req.body?.payment_date !== undefined) {
+        const rawDate = String(req.body.payment_date || '').trim().slice(0, 10);
+        if (!isValidYmdDate(rawDate)) {
+          return res.status(400).json({
+            success: false,
+            error: 'Valid Payment Received Date (YYYY-MM-DD) is required.',
+          });
+        }
+        nextDateYmd = rawDate;
+        txPatch.payment_date = pktYmdToIsoTimestamp(rawDate);
+      }
+
+      const oldAmount = Number(existingTx.amount_paid) || 0;
+      let nextAmount = oldAmount;
+      if (req.body?.amount_paid !== undefined) {
+        const parsedAmt = Number(req.body.amount_paid);
+        if (!Number.isFinite(parsedAmt) || parsedAmt <= 0) {
+          return res.status(400).json({
+            success: false,
+            error: 'Payment amount must be greater than 0.',
+          });
+        }
+        nextAmount = parsedAmt;
+        txPatch.amount_paid = parsedAmt;
+        txPatch.previous_amount = oldAmount;
+      }
+
+      const rawMode = req.body?.payment_mode ?? req.body?.payment_method;
+      if (rawMode !== undefined) {
+        const modeStr = String(rawMode || '').trim().slice(0, 80);
+        if (!modeStr) {
+          return res.status(400).json({ success: false, error: 'Payment mode cannot be empty.' });
+        }
+        txPatch.payment_mode = normalizePaymentTransactionMode(modeStr);
+      }
+
+      const oldCollectorId = existingTx.collected_by_id ? String(existingTx.collected_by_id).trim() : null;
+      let nextCollectorId: string | null = oldCollectorId;
+      if (req.body?.collected_by_id !== undefined) {
+        nextCollectorId = req.body.collected_by_id ? String(req.body.collected_by_id).trim().slice(0, 80) : null;
+        txPatch.collected_by_id = nextCollectorId;
+      }
+      if (req.body?.collected_by_name !== undefined) {
+        const cname = String(req.body.collected_by_name || '').trim().slice(0, 120);
+        txPatch.collected_by_name = cname || 'NOC Billing';
+      }
+      if (req.body?.notes !== undefined) {
+        txPatch.notes = String(req.body.notes || '').trim().slice(0, 500);
+      }
+
+      let explicitExpiryYmd: string | null = null;
+      if (req.body?.expiry_date !== undefined && req.body.expiry_date !== null && String(req.body.expiry_date).trim() !== '') {
+        const cleanExp = String(req.body.expiry_date).trim().slice(0, 10);
+        if (!isValidYmdDate(cleanExp)) {
+          return res.status(400).json({
+            success: false,
+            error: 'Valid Expiry Date (YYYY-MM-DD) is required.',
+          });
+        }
+        explicitExpiryYmd = cleanExp;
+      }
+
+      if (Object.keys(txPatch).length === 0 && !explicitExpiryYmd) {
         return res.status(400).json({
           success: false,
-          error: 'Valid Payment Received Date (YYYY-MM-DD) is required.',
+          error: 'No editable payment fields were supplied.',
         });
       }
 
-      const paymentDateIso = pktYmdToIsoTimestamp(rawDate);
-      const { data: updatedTx, error: updErr } = await db
-        .from('payment_transactions')
-        .update({ payment_date: paymentDateIso })
-        .eq('id', txId)
-        .select('*')
-        .maybeSingle();
-
-      if (updErr) {
-        return res.status(500).json({ success: false, error: updErr.message });
+      if (Object.keys(txPatch).length > 0) {
+        txPatch.edited_by = auth.caller.full_name || auth.caller.username || 'ADMIN';
+        txPatch.edited_at = new Date().toISOString();
+        if (req.body?.edit_reason) {
+          txPatch.edit_reason = String(req.body.edit_reason).trim().slice(0, 240);
+        }
       }
 
-      if (existingTx.invoice_id) {
-        await safeUpdateInvoiceRowAdaptive(db, existingTx.invoice_id, {
-          payment_date: rawDate,
-          paid_at: paymentDateIso,
+      let updatedTx: any = existingTx;
+      if (Object.keys(txPatch).length > 0) {
+        const updRes = await safeUpdatePaymentTransactionAdaptive(db, txId, txPatch);
+        if (updRes.error) {
+          return res.status(500).json({ success: false, error: updRes.error.message });
+        }
+        updatedTx = updRes.data || { ...existingTx, ...updRes.appliedPayload };
+      }
+
+      // Reconcile collector cash_in_hand if amount or agent changed
+      if (oldCollectorId && nextCollectorId && oldCollectorId === nextCollectorId) {
+        await adjustAgentCashInHand(db, oldCollectorId, nextAmount - oldAmount);
+      } else {
+        if (oldCollectorId) await adjustAgentCashInHand(db, oldCollectorId, -oldAmount);
+        if (nextCollectorId) await adjustAgentCashInHand(db, nextCollectorId, nextAmount);
+      }
+
+      let updatedInvoice: any = linkedInv;
+      let expirySyncResult: {
+        updated?: boolean;
+        restoredExpiryYmd?: string | null;
+        restoredStatus?: string | null;
+        mikrotikSynced?: boolean;
+      } | null = null;
+
+      const subUsername = String(
+        existingTx.subscriber_username || linkedInv?.subscriber_username || ''
+      )
+        .trim()
+        .toLowerCase();
+
+      if (linkedInv?.id) {
+        const { data: siblingTxs } = await db
+          .from('payment_transactions')
+          .select('id, amount_paid, payment_date, created_at')
+          .eq('invoice_id', linkedInv.id);
+
+        const allTxs = Array.isArray(siblingTxs) ? siblingTxs : [updatedTx];
+        const recalculatedPaid = allTxs.reduce(
+          (sum, row: any) => sum + (Number(row?.amount_paid) || 0),
+          0
+        );
+        const invAmount = Number(linkedInv.amount) || 0;
+        const wasPaid = String(linkedInv.status || '').trim().toUpperCase() === 'PAID';
+        const nextInvStatus: 'PAID' | 'PARTIAL' | 'DUE' =
+          recalculatedPaid >= invAmount && invAmount > 0
+            ? 'PAID'
+            : recalculatedPaid > 0
+            ? 'PARTIAL'
+            : 'DUE';
+
+        const sortedTxs = [...allTxs].sort((a: any, b: any) =>
+          String(b?.payment_date || b?.created_at || '').localeCompare(
+            String(a?.payment_date || a?.created_at || '')
+          )
+        );
+        const latestTx = sortedTxs[0];
+        const latestYmd =
+          nextDateYmd ||
+          toPktDateKey(latestTx?.payment_date || latestTx?.created_at) ||
+          normalizeToYmd(linkedInv.payment_date);
+        const latestIso = latestYmd ? pktYmdToIsoTimestamp(latestYmd) : null;
+
+        const invPatch: Record<string, any> = {
+          paid_amount: recalculatedPaid,
+          status: nextInvStatus,
+          ...(latestYmd ? { payment_date: latestYmd, paid_at: latestIso } : {}),
+          ...(nextInvStatus !== 'PAID' ? { next_due_date: null, shifted_to_next_month: false } : {}),
+        };
+        if (wasPaid && nextInvStatus !== 'PAID' && !explicitExpiryYmd && subUsername) {
+          const snap = await resolveSnapshotPrevExpiryForInvoice(db, linkedInv, subUsername);
+          const { data: subRow } = await db
+            .from('portal_users')
+            .select('installation_date, created_at, billing_anchor_day, expiry_date, next_billing_date')
+            .ilike('username', subUsername)
+            .limit(1)
+            .maybeSingle();
+          const curSubExp = normalizeToYmd(
+            (subRow as any)?.expiry_date || (subRow as any)?.next_billing_date
+          );
+          const anchor = resolveInstallationAnchorDay({
+            installationDate: (subRow as any)?.installation_date,
+            billingAnchorDay: (subRow as any)?.billing_anchor_day || linkedInv.cycle_day,
+            createdAt: (subRow as any)?.created_at,
+            expiryDate: curSubExp || linkedInv.due_date,
+          });
+          const rollbackTargetYmd =
+            snap.prevExpiry ||
+            subtractOneCalendarMonth(
+              curSubExp || normalizeToYmd(linkedInv.due_date) || getTodayPktDateKey(),
+              anchor
+            );
+          expirySyncResult = await applySubscriberExpiryAndMikrotikSyncServer(db, {
+            subscriberUsername: subUsername,
+            targetExpiryYmd: rollbackTargetYmd,
+            explicitPrevStatus: snap.prevStatus,
+            cycleDayFallback: linkedInv.cycle_day,
+            mikrotik: mikrotikDeps,
+            auditActionType: 'ROLLBACK_ON_PAYMENT_EDIT',
+            auditNote: `Payment transaction edited on Invoice #${linkedInv.invoice_no} (recalculated to ${nextInvStatus}, Rs. ${recalculatedPaid}/${invAmount}) -> expiry adjusted to ${rollbackTargetYmd}.`,
+          });
+          invPatch.previous_expiry_date = null;
+          invPatch.previous_status = null;
+          invPatch.due_date = rollbackTargetYmd;
+        }
+
+        const { data: updInvData, appliedPayload } = await safeUpdateInvoiceRowAdaptive(
+          db,
+          linkedInv.id,
+          invPatch
+        );
+        updatedInvoice = updInvData || { ...linkedInv, ...appliedPayload };
+      }
+
+      if (explicitExpiryYmd && subUsername) {
+        expirySyncResult = await applySubscriberExpiryAndMikrotikSyncServer(db, {
+          subscriberUsername: subUsername,
+          targetExpiryYmd: explicitExpiryYmd,
+          cycleDayFallback: linkedInv?.cycle_day,
+          mikrotik: mikrotikDeps,
+          auditActionType: 'EXPIRY_UPDATED_ON_PAYMENT_EDIT',
+          auditNote: `Payment receipt updated${linkedInv?.invoice_no ? ` for #${linkedInv.invoice_no}` : ''} -> subscriber expiry set to ${explicitExpiryYmd}.`,
         });
       }
 
       return res.json({
         success: true,
-        data: updatedTx || { ...existingTx, payment_date: paymentDateIso },
-        paymentDate: rawDate,
+        data: updatedTx,
+        invoice: updatedInvoice,
+        rollback: expirySyncResult,
+        paymentDate: nextDateYmd || toPktDateKey(updatedTx?.payment_date) || null,
       });
     } catch (err: any) {
       return res.status(500).json({
         success: false,
-        error: err?.message || 'Failed to update payment transaction date.',
+        error: err?.message || 'Failed to update payment transaction.',
       });
+    } finally {
+      inFlightTxMutationLocks.delete(txId);
     }
   };
 
   app.patch('/api/payment-transactions/:id', handleUpdatePaymentTransaction);
   app.put('/api/payment-transactions/:id', handleUpdatePaymentTransaction);
   app.post('/api/payment-transactions/:id/update', handleUpdatePaymentTransaction);
+  app.patch('/api/payments/:id', handleUpdatePaymentTransaction);
+  app.put('/api/payments/:id', handleUpdatePaymentTransaction);
+  app.post('/api/payments/:id/update', handleUpdatePaymentTransaction);
+
+  // DELETE /api/payment-transactions/:id — Delete single payment receipt, recalculate invoice, reconcile cash & roll back expiry cleanly
+  const handleDeletePaymentTransaction = async (req: Request, res: Response) => {
+    const txId = String(req.params.id || '').trim();
+    if (!txId || txId.length > 80) {
+      return res.status(400).json({ success: false, error: 'Invalid payment transaction ID.' });
+    }
+    if (inFlightTxMutationLocks.has(txId)) {
+      return res.status(409).json({
+        success: false,
+        error: 'This payment transaction is already being deleted. Please wait.',
+      });
+    }
+    inFlightTxMutationLocks.add(txId);
+
+    try {
+      const db = await getWorkingInvoicesDb(primaryDb);
+      const auth = await resolveInvoiceActorAndScope(req, db);
+      if (!auth.ok || !auth.caller) {
+        return res.status(auth.statusCode || 401).json({ success: false, error: auth.error });
+      }
+      if (!auth.perms.edit_delete_invoice) {
+        return res.status(403).json({
+          success: false,
+          error: 'Permission Denied: Edit & Delete Invoice / Payment permission is required.',
+        });
+      }
+
+      const { data: existingTx, error: txFetchErr } = await db
+        .from('payment_transactions')
+        .select('*')
+        .eq('id', txId)
+        .maybeSingle();
+
+      if (txFetchErr) {
+        return res.status(500).json({ success: false, error: txFetchErr.message });
+      }
+      if (!existingTx) {
+        return res.status(404).json({ success: false, error: 'Payment transaction not found.' });
+      }
+
+      let linkedInv: Record<string, any> | null = null;
+      if (existingTx.invoice_id) {
+        const { data } = await db
+          .from('invoices')
+          .select('*')
+          .eq('id', existingTx.invoice_id)
+          .maybeSingle();
+        linkedInv = data || null;
+        if (linkedInv && !isInvoiceInActorScope(auth.scope, linkedInv)) {
+          return res.status(403).json({
+            success: false,
+            error: 'Access Denied: Payment transaction is outside your Dealer/Sub-Dealer scope.',
+          });
+        }
+      } else if (auth.scope.isIsolated) {
+        const txUser = String(existingTx.subscriber_username || '').trim().toLowerCase();
+        if (!txUser || !auth.scope.allowedSubscriberUsernames?.has(txUser)) {
+          return res.status(403).json({
+            success: false,
+            error: 'Access Denied: Payment transaction is outside your Dealer/Sub-Dealer scope.',
+          });
+        }
+      }
+
+      const { error: delErr } = await db
+        .from('payment_transactions')
+        .delete()
+        .eq('id', txId);
+      if (delErr) {
+        return res.status(500).json({ success: false, error: delErr.message });
+      }
+
+      const deletedAmt = Number(existingTx.amount_paid) || 0;
+      if (existingTx.collected_by_id && deletedAmt > 0) {
+        await adjustAgentCashInHand(db, existingTx.collected_by_id, -deletedAmt);
+      }
+
+      const cleanUser = String(
+        existingTx.subscriber_username || linkedInv?.subscriber_username || ''
+      )
+        .trim()
+        .toLowerCase();
+
+      let updatedInvoice: any = linkedInv;
+      let rollbackResult: {
+        rolledBack: boolean;
+        restoredExpiryYmd: string | null;
+        restoredStatus: string | null;
+        mikrotikSynced: boolean;
+      } = {
+        rolledBack: false,
+        restoredExpiryYmd: null,
+        restoredStatus: null,
+        mikrotikSynced: false,
+      };
+
+      if (linkedInv?.id) {
+        const { data: remainingTxs } = await db
+          .from('payment_transactions')
+          .select('id, amount_paid, payment_date, created_at')
+          .eq('invoice_id', linkedInv.id);
+
+        const remList = Array.isArray(remainingTxs) ? remainingTxs : [];
+        const remainingPaid = remList.reduce(
+          (sum, row: any) => sum + (Number(row?.amount_paid) || 0),
+          0
+        );
+        const invAmount = Number(linkedInv.amount) || 0;
+        const wasPaid = String(linkedInv.status || '').trim().toUpperCase() === 'PAID';
+        const nextStatus: 'PAID' | 'PARTIAL' | 'DUE' =
+          remainingPaid >= invAmount && invAmount > 0
+            ? 'PAID'
+            : remainingPaid > 0
+            ? 'PARTIAL'
+            : 'DUE';
+
+        const sortedRem = [...remList].sort((a: any, b: any) =>
+          String(b?.payment_date || b?.created_at || '').localeCompare(
+            String(a?.payment_date || a?.created_at || '')
+          )
+        );
+        const latestRem = sortedRem[0];
+        const latestRemYmd = latestRem
+          ? toPktDateKey(latestRem.payment_date || latestRem.created_at)
+          : null;
+        const latestRemIso = latestRemYmd ? pktYmdToIsoTimestamp(latestRemYmd) : null;
+
+        const invPatch: Record<string, any> = {
+          paid_amount: remainingPaid,
+          status: nextStatus,
+          payment_date: latestRemYmd,
+          paid_at: latestRemIso,
+        };
+
+        if (cleanUser && wasPaid && nextStatus !== 'PAID') {
+          const snap = await resolveSnapshotPrevExpiryForInvoice(db, linkedInv, cleanUser);
+          const { data: subRow } = await db
+            .from('portal_users')
+            .select('installation_date, created_at, billing_anchor_day, expiry_date, next_billing_date')
+            .ilike('username', cleanUser)
+            .limit(1)
+            .maybeSingle();
+          const curSubExp = normalizeToYmd(
+            (subRow as any)?.expiry_date || (subRow as any)?.next_billing_date
+          );
+          const anchor = resolveInstallationAnchorDay({
+            installationDate: (subRow as any)?.installation_date,
+            billingAnchorDay: (subRow as any)?.billing_anchor_day || linkedInv.cycle_day,
+            createdAt: (subRow as any)?.created_at,
+            expiryDate: curSubExp || linkedInv.due_date,
+          });
+          const restoredExpiryYmd =
+            snap.prevExpiry ||
+            subtractOneCalendarMonth(
+              curSubExp || normalizeToYmd(linkedInv.due_date) || getTodayPktDateKey(),
+              anchor
+            );
+
+          const syncRes = await applySubscriberExpiryAndMikrotikSyncServer(db, {
+            subscriberUsername: cleanUser,
+            targetExpiryYmd: restoredExpiryYmd,
+            explicitPrevStatus: snap.prevStatus,
+            cycleDayFallback: linkedInv.cycle_day,
+            mikrotik: mikrotikDeps,
+            auditActionType: 'ROLLBACK_ON_PAYMENT_DELETE',
+            auditNote: `Deleted Rs. ${deletedAmt} receipt on #${linkedInv.invoice_no} (status -> ${nextStatus}) -> rolled back expiry to ${restoredExpiryYmd}.`,
+          });
+          rollbackResult = {
+            rolledBack: syncRes.updated,
+            restoredExpiryYmd: syncRes.restoredExpiryYmd,
+            restoredStatus: syncRes.restoredStatus,
+            mikrotikSynced: syncRes.mikrotikSynced,
+          };
+
+          invPatch.previous_expiry_date = null;
+          invPatch.previous_status = null;
+          invPatch.next_due_date = null;
+          invPatch.shifted_to_next_month = false;
+          invPatch.due_date = restoredExpiryYmd;
+        } else if (cleanUser && wasPaid && nextStatus === 'PAID') {
+          // Check if the deleted transaction was a duplicate payment that had double-extended subscriber expiry
+          const snap = await resolveSnapshotPrevExpiryForInvoice(db, linkedInv, cleanUser);
+          const { data: subRow } = await db
+            .from('portal_users')
+            .select('installation_date, created_at, billing_anchor_day, expiry_date, next_billing_date')
+            .ilike('username', cleanUser)
+            .limit(1)
+            .maybeSingle();
+          const curSubExp = normalizeToYmd(
+            (subRow as any)?.expiry_date || (subRow as any)?.next_billing_date
+          );
+          if (curSubExp) {
+            const anchor = resolveInstallationAnchorDay({
+              installationDate: (subRow as any)?.installation_date,
+              billingAnchorDay: (subRow as any)?.billing_anchor_day || linkedInv.cycle_day,
+              createdAt: (subRow as any)?.created_at,
+              expiryDate: curSubExp || linkedInv.due_date,
+            });
+            const expectedOneCycleYmd = snap.prevExpiry
+              ? computeExactCalendarMonthRechargeExpiry({
+                  currentExpiryRaw: snap.prevExpiry,
+                  referenceDate: latestRemYmd || snap.prevExpiry,
+                  installationDate: (subRow as any)?.installation_date || null,
+                  anchorDay: anchor,
+                  months: 1,
+                }).expiryYmd
+              : normalizeToYmd(linkedInv.next_due_date || linkedInv.due_date);
+
+            if (expectedOneCycleYmd && curSubExp > expectedOneCycleYmd) {
+              const steppedBack = subtractOneCalendarMonth(curSubExp, anchor);
+              const clampedTarget =
+                steppedBack >= expectedOneCycleYmd ? steppedBack : expectedOneCycleYmd;
+              const syncRes = await applySubscriberExpiryAndMikrotikSyncServer(db, {
+                subscriberUsername: cleanUser,
+                targetExpiryYmd: clampedTarget,
+                cycleDayFallback: linkedInv.cycle_day,
+                mikrotik: mikrotikDeps,
+                auditActionType: 'ROLLBACK_DUPLICATE_PAYMENT_DELETE',
+                auditNote: `Removed duplicate Rs. ${deletedAmt} receipt on #${linkedInv.invoice_no} -> corrected double-extended expiry from ${curSubExp} back to ${clampedTarget}.`,
+              });
+              rollbackResult = {
+                rolledBack: syncRes.updated,
+                restoredExpiryYmd: syncRes.restoredExpiryYmd,
+                restoredStatus: syncRes.restoredStatus,
+                mikrotikSynced: syncRes.mikrotikSynced,
+              };
+              invPatch.due_date = clampedTarget;
+              invPatch.next_due_date = clampedTarget;
+            }
+          }
+        }
+
+        const { data: updInvData, appliedPayload } = await safeUpdateInvoiceRowAdaptive(
+          db,
+          linkedInv.id,
+          invPatch
+        );
+        updatedInvoice = updInvData || { ...linkedInv, ...appliedPayload };
+      }
+
+      return res.json({
+        success: true,
+        data: { id: txId },
+        invoice: updatedInvoice,
+        rollback: rollbackResult,
+      });
+    } catch (err: any) {
+      return res.status(500).json({
+        success: false,
+        error: err?.message || 'Failed to delete payment transaction.',
+      });
+    } finally {
+      inFlightTxMutationLocks.delete(txId);
+    }
+  };
+
+  app.delete('/api/payment-transactions/:id', handleDeletePaymentTransaction);
+  app.post('/api/payment-transactions/:id/delete', handleDeletePaymentTransaction);
+  app.delete('/api/payments/:id', handleDeletePaymentTransaction);
+  app.post('/api/payments/:id/delete', handleDeletePaymentTransaction);
 
   // POST /api/invoices — Create invoice with adaptive schema column stripping
   app.post('/api/invoices', async (req: Request, res: Response) => {

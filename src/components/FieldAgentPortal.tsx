@@ -518,6 +518,7 @@ export const FieldAgentPortal: React.FC<FieldAgentPortalProps> = ({
 
   // Handle direct cash collection with transparent offline saving fallback
   const handleConfirmCollection = async () => {
+    if (isSubmittingCollection) return;
     if (!perms.collect_fee) {
       showNoticeToast('Cash collection is disabled for your account by Admin.', 4000);
       return;
@@ -538,6 +539,12 @@ export const FieldAgentPortal: React.FC<FieldAgentPortalProps> = ({
     const inv = selectedInvForCollection;
     const totalAmount = Number(inv.amount || 0);
     const previousPaid = Number(inv.paid_amount || 0);
+    if (String(inv.status || '').toUpperCase() === 'PAID' && Math.max(0, totalAmount - previousPaid) <= 0) {
+      showNoticeToast(`Invoice #${inv.invoice_no} has already been settled and marked PAID.`, 4000);
+      setIsSubmittingCollection(false);
+      setIsCollectModalOpen(false);
+      return;
+    }
     const collectedNow = Number(enteredVal || 0);
     const newPaidTotal = previousPaid + collectedNow;
     const remaining = totalAmount - newPaidTotal;

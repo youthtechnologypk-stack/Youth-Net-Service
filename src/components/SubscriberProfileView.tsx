@@ -135,8 +135,13 @@ import {
   getTodayPktDateKey,
   isValidYmdDate,
   pktYmdToIsoTimestamp,
+  toPktDateKey,
 } from '../lib/dateFilter';
-import { recordInvoicePaymentViaApi } from '../lib/invoicePaymentClient';
+import {
+  deletePaymentTransactionViaApi,
+  recordInvoicePaymentViaApi,
+  updatePaymentTransactionViaApi,
+} from '../lib/invoicePaymentClient';
 import {
   StaffPermissions,
   maskSensitiveCnic,
@@ -257,6 +262,9 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
   const [paymentDateInput, setPaymentDateInput] = useState<string>(() => getTodayPktDateKey());
   const [paymentModeInput, setPaymentModeInput] = useState<string>('Cash Handover');
   const [collectingAgentInput, setCollectingAgentInput] = useState<string>('');
+  const [isSubmittingPayment, setIsSubmittingPayment] = useState<boolean>(false);
+  const [allowExtraPaymentOnPaid, setAllowExtraPaymentOnPaid] = useState<boolean>(false);
+  const paymentSubmitLockRef = useRef<boolean>(false);
 
   // Password Modal form
   const [newPassword, setNewPassword] = useState<string>('');
@@ -409,6 +417,24 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
   const [deleteLinkedPayments, setDeleteLinkedPayments] = useState<boolean>(true);
   const [isDeletingInvoice, setIsDeletingInvoice] = useState<boolean>(false);
   const [deleteInvoiceError, setDeleteInvoiceError] = useState<string | null>(null);
+
+  // Edit / Delete Payment Transaction Modal State (Tab 2)
+  const [txToEdit, setTxToEdit] = useState<SupabasePaymentTransaction | null>(null);
+  const [editTxForm, setEditTxForm] = useState({
+    amountPaid: 0,
+    paymentMode: 'Cash Handover',
+    paymentDate: getTodayPktDateKey(),
+    collectedById: '',
+    collectedByName: '',
+    notes: '',
+    adjustExpiry: false,
+    expiryDate: '',
+  });
+  const [isUpdatingTx, setIsUpdatingTx] = useState<boolean>(false);
+  const [editTxError, setEditTxError] = useState<string | null>(null);
+  const [txToDelete, setTxToDelete] = useState<SupabasePaymentTransaction | null>(null);
+  const [isDeletingTx, setIsDeletingTx] = useState<boolean>(false);
+  const [deleteTxError, setDeleteTxError] = useState<string | null>(null);
 
   const speedPollingTimerRef = useRef<any>(null);
 
@@ -1586,8 +1612,9 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
     }
   };
 
-  // Action 6: Record Payment on an Invoice
+  // Action 6: Record Payment on an Invoice (Concurrency-Locked & Duplicate-Protected)
   const handleConfirmPayment = async () => {
+    if (paymentSubmitLockRef.current || isSubmittingPayment) return;
     if (!perms.collect_fee) {
       showToast('Permission required: Receive Cash / Mark Invoice Paid is disabled for your account.', 'error');
       return;
@@ -1604,19 +1631,61 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
       return;
     }
 
+    paymentSubmitLockRef.current = true;
+    setIsSubmittingPayment(true);
+
     try {
-      const inv = selectedInvoiceForPayment;
+      // Pre-flight fresh DB check so stale modal state or rapid double-click cannot double-extend expiry or double-insert tx
+      const { data: freshInv } = await supabase
+        .from('invoices')
+        .select('*')
+        .eq('id', selectedInvoiceForPayment.id)
+        .maybeSingle();
+
+      const inv: SupabaseInvoice = (freshInv as SupabaseInvoice) || selectedInvoiceForPayment;
       const totalAmount = Number(inv.amount || 0);
       const previousPaid = Number(inv.paid_amount || 0);
+      const currentRemaining = Math.max(0, totalAmount - previousPaid);
+      const alreadyPaidUpper = String(inv.status || '').trim().toUpperCase();
+
+      if (alreadyPaidUpper === 'PAID' && currentRemaining <= 0 && !allowExtraPaymentOnPaid) {
+        const msg = `Invoice #${inv.invoice_no} is already PAID (Rs. 0 balance remaining). Use Edit on the transaction row or enable Extra Payment.`;
+        setPaymentWalletError(msg);
+        showToast(msg, 'error');
+        await fetchAllProfileData();
+        return;
+      }
+
+      if (!allowExtraPaymentOnPaid) {
+        const { data: recentRows } = await supabase
+          .from('payment_transactions')
+          .select('id, amount_paid, created_at')
+          .eq('invoice_id', inv.id)
+          .order('created_at', { ascending: false })
+          .limit(3);
+        const nowMs = Date.now();
+        const hasRecentDup = (recentRows || []).some((row: any) => {
+          const amt = Number(row?.amount_paid || 0);
+          const ms = row?.created_at ? new Date(row.created_at).getTime() : 0;
+          return Math.abs(amt - enteredVal) < 0.01 && ms > 0 && nowMs - ms <= 15_000;
+        });
+        if (hasRecentDup) {
+          const msg = `Duplicate payment blocked: Rs. ${enteredVal} for Invoice #${inv.invoice_no} was already recorded moments ago.`;
+          setPaymentWalletError(msg);
+          showToast(msg, 'error');
+          await fetchAllProfileData();
+          return;
+        }
+      }
+
       const newPaidTotal = previousPaid + enteredVal;
       const remaining = totalAmount - newPaidTotal;
 
       // Strictly evaluate PAID vs PARTIAL
       const newStatus = remaining <= 0 ? 'PAID' : 'PARTIAL';
-      const finalPaidAmount = remaining <= 0 ? totalAmount : newPaidTotal;
       const cleanPayYmd = paymentDateInput.trim();
 
-      // 1. Recharge +1 exact calendar month & switch MikroTik from Expiry Pool to active package ONLY on PAID
+      // 1. Recharge +1 exact calendar month & switch MikroTik from Expiry Pool to active package ONLY when transitioning to PAID
       const exactPayCalc = computeExactCalendarMonthRechargeExpiry({
         currentExpiryRaw: user?.expiry_date || (user as any)?.next_billing_date || null,
         referenceDate: cleanPayYmd,
@@ -1642,7 +1711,10 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
             .trim()
             .toUpperCase()
         : null;
-      if (newStatus === 'PAID') {
+
+      const shouldAdvanceValidity = newStatus === 'PAID' && alreadyPaidUpper !== 'PAID';
+
+      if (shouldAdvanceValidity) {
         if (paymentWalletStatus?.blocked) {
           const msg =
             paymentWalletStatus.error || 'Insufficient Dealer Wallet Balance. Renewal blocked.';
@@ -1699,7 +1771,9 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
 
       // 3. Record invoice payment & transaction atomically with selectable payment_date
       const agentObj = portalAgents.find(a => a.id === collectingAgentInput);
-      const resolvedPaidNextDue = newStatus === 'PAID' ? (rechargedExpiryYmd || exactPayCalc.expiryYmd) : null;
+      const resolvedPaidNextDue = shouldAdvanceValidity
+        ? rechargedExpiryYmd || exactPayCalc.expiryYmd
+        : extractYmdString(inv.due_date || undefined) || null;
       await recordInvoicePaymentViaApi({
         invoiceId: inv.id,
         invoiceNo: inv.invoice_no,
@@ -1711,13 +1785,14 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
         paymentDateYmd: cleanPayYmd,
         cycleDay: anchorDay,
         nextDueDateYmd: resolvedPaidNextDue,
-        previousExpiryDate: newStatus === 'PAID' ? capturedPrevExpiryYmd : undefined,
-        previousStatus: newStatus === 'PAID' ? capturedPrevStatus : undefined,
+        previousExpiryDate: shouldAdvanceValidity ? capturedPrevExpiryYmd : undefined,
+        previousStatus: shouldAdvanceValidity ? capturedPrevStatus : undefined,
         collectorId: collectingAgentInput || null,
         collectorName: agentObj?.full_name || agentFullName || 'NOC Billing Desk',
         notes: `Recorded via Subscriber 360 Profile (${newStatus})`,
+        allowExtraPayment: allowExtraPaymentOnPaid,
       });
-      if (newStatus === 'PAID' && resolvedPaidNextDue) {
+      if (shouldAdvanceValidity && resolvedPaidNextDue) {
         setUser((prev) =>
           prev
             ? {
@@ -1769,9 +1844,13 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
       );
       setIsRecordPaymentModalOpen(false);
       setSelectedInvoiceForPayment(null);
+      setAllowExtraPaymentOnPaid(false);
       await fetchAllProfileData();
     } catch (err: any) {
       showToast(`Payment error: ${err.message}`, 'error');
+    } finally {
+      paymentSubmitLockRef.current = false;
+      setIsSubmittingPayment(false);
     }
   };
 
@@ -2184,6 +2263,146 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
       showToast(msg, 'error');
     } finally {
       setIsDeletingInvoice(false);
+    }
+  };
+
+  // Action 14: Open Edit Payment Transaction Modal (Tab 2)
+  const handleOpenEditTx = (tx: SupabasePaymentTransaction) => {
+    if (!canEditDeleteLedger) {
+      showToast('Permission required: Edit & Delete Invoice / Payment is disabled for your account.', 'error');
+      return;
+    }
+    setEditTxError(null);
+    setTxToEdit(tx);
+    const txDateYmd =
+      toPktDateKey(tx.payment_date || tx.created_at) || getTodayPktDateKey();
+    const curUserExpYmd =
+      extractYmdString(user?.expiry_date || (user as any)?.next_billing_date || undefined) ||
+      getTodayPktDateKey();
+    setEditTxForm({
+      amountPaid: Number(tx.amount_paid) || 0,
+      paymentMode: tx.payment_mode || tx.payment_method || 'Cash Handover',
+      paymentDate: txDateYmd,
+      collectedById: tx.collected_by_id || '',
+      collectedByName: tx.collected_by_name || 'NOC Billing',
+      notes: tx.notes || '',
+      adjustExpiry: false,
+      expiryDate: curUserExpYmd,
+    });
+  };
+
+  // Action 15: Save Edited Payment Transaction (+ Recalculate Invoice & Optional Expiry Update)
+  const handleUpdateTx = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!canEditDeleteLedger || !txToEdit?.id) return;
+    setEditTxError(null);
+
+    const amtNum = Number(editTxForm.amountPaid);
+    if (!Number.isFinite(amtNum) || amtNum <= 0) {
+      setEditTxError('Amount paid must be greater than 0.');
+      return;
+    }
+    if (!isValidYmdDate(editTxForm.paymentDate)) {
+      setEditTxError('Please choose a valid Receipt Date (YYYY-MM-DD).');
+      return;
+    }
+    if (editTxForm.adjustExpiry && !isValidYmdDate(editTxForm.expiryDate)) {
+      setEditTxError('Please choose a valid Subscriber Expiry Date (YYYY-MM-DD).');
+      return;
+    }
+
+    setIsUpdatingTx(true);
+    try {
+      const selectedAgent = portalAgents.find((a) => a.id === editTxForm.collectedById);
+      const resolvedCollectorName = selectedAgent
+        ? selectedAgent.full_name
+        : editTxForm.collectedByName.trim() || 'NOC Billing';
+
+      const res = await updatePaymentTransactionViaApi({
+        txId: txToEdit.id,
+        amountPaid: amtNum,
+        paymentMode: editTxForm.paymentMode,
+        paymentDateYmd: editTxForm.paymentDate.trim(),
+        collectedById: editTxForm.collectedById || null,
+        collectedByName: resolvedCollectorName,
+        notes: editTxForm.notes.trim(),
+        ...(editTxForm.adjustExpiry ? { expiryDateYmd: editTxForm.expiryDate.trim() } : {}),
+      });
+
+      const rbNote =
+        res.rollback?.restoredExpiryYmd
+          ? ` Subscriber expiry adjusted to ${res.rollback.restoredExpiryYmd}.`
+          : '';
+      showToast(`Payment receipt updated (${formatCurrency(amtNum)}).${rbNote}`);
+      setEditTxError(null);
+      setTxToEdit(null);
+      await fetchAllProfileData();
+    } catch (err: any) {
+      const msg = err?.message || 'Failed to update payment transaction.';
+      setEditTxError(msg);
+      showToast(msg, 'error');
+    } finally {
+      setIsUpdatingTx(false);
+    }
+  };
+
+  // Action 16: Open Delete Payment Transaction Modal (Tab 2)
+  const handleOpenDeleteTx = (tx: SupabasePaymentTransaction) => {
+    if (!canEditDeleteLedger) {
+      showToast('Permission required: Edit & Delete Invoice / Payment is disabled for your account.', 'error');
+      return;
+    }
+    setDeleteTxError(null);
+    setTxToDelete(tx);
+  };
+
+  // Action 17: Confirm Delete Payment Transaction (+ Recalculate Invoice & Roll Back Expiry)
+  const handleDeleteTx = async () => {
+    if (!canEditDeleteLedger || !txToDelete?.id) return;
+    setDeleteTxError(null);
+    setIsDeletingTx(true);
+    try {
+      const targetId = txToDelete.id;
+      const amt = Number(txToDelete.amount_paid) || 0;
+      const res = await deletePaymentTransactionViaApi(targetId);
+      setTransactions((prev) => prev.filter((row) => row.id !== targetId));
+
+      if (res.rollback?.rolledBack && res.rollback.restoredExpiryYmd) {
+        const isExp =
+          res.rollback.restoredStatus === 'EXPIRED' ||
+          res.rollback.restoredStatus === 'SUSPENDED';
+        setUser((prev) =>
+          prev
+            ? {
+                ...prev,
+                expiry_date: `${res.rollback!.restoredExpiryYmd}T14:00:00+05:00`,
+                next_billing_date: res.rollback!.restoredExpiryYmd || null,
+                account_status: (isExp
+                  ? res.rollback!.restoredStatus === 'SUSPENDED'
+                    ? 'SUSPENDED'
+                    : 'EXPIRED'
+                  : 'ACTIVE') as SupabasePortalUser['account_status'],
+                billing_status: isExp ? 'SUSPENDED_EXPIRED' : 'ACTIVE',
+                is_suspended: isExp,
+              }
+            : prev
+        );
+      }
+
+      const rbNote =
+        res.rollback?.rolledBack && res.rollback.restoredExpiryYmd
+          ? ` Expiry rolled back to ${res.rollback.restoredExpiryYmd}.`
+          : '';
+      showToast(`Deleted receipt of ${formatCurrency(amt)}.${rbNote}`);
+      setDeleteTxError(null);
+      setTxToDelete(null);
+      await fetchAllProfileData();
+    } catch (err: any) {
+      const msg = err?.message || 'Failed to delete payment transaction.';
+      setDeleteTxError(msg);
+      showToast(msg, 'error');
+    } finally {
+      setIsDeletingTx(false);
     }
   };
 
@@ -3235,6 +3454,8 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
                                         setSelectedInvoiceForPayment(inv);
                                         setPaymentAmountInput(balance);
                                         setPaymentDateInput(getTodayPktDateKey());
+                                        setPaymentWalletError(null);
+                                        setAllowExtraPaymentOnPaid(false);
                                         setIsRecordPaymentModalOpen(true);
                                       }}
                                       className="px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-slate-950 font-bold text-[11px] transition cursor-pointer"
@@ -3297,7 +3518,7 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
                 <span>Verified Payment Transactions (`payment_transactions`)</span>
               </h4>
 
-              <div className="rounded-xl border border-slate-800 overflow-hidden bg-slate-900/60">
+              <div className="rounded-xl border border-slate-800 overflow-x-auto bg-slate-900/60">
                 <table className="w-full text-left text-xs text-slate-300">
                   <thead className="bg-slate-900 text-slate-400 border-b border-slate-800 uppercase font-mono text-[11px]">
                     <tr>
@@ -3306,33 +3527,79 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
                       <th className="py-3 px-4">Payment Mode</th>
                       <th className="py-3 px-4">Collected By</th>
                       <th className="py-3 px-4">Notes</th>
+                      <th className="py-3 px-4 text-right">Action</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-800/60 font-sans">
                     {transactions.length === 0 ? (
                       <tr>
-                        <td colSpan={5} className="py-6 text-center text-slate-500 font-mono">
+                        <td colSpan={6} className="py-6 text-center text-slate-500 font-mono">
                           No payment transactions recorded yet.
                         </td>
                       </tr>
                     ) : (
-                      transactions.map((tx) => (
-                        <tr key={tx.id || Math.random()} className="hover:bg-slate-800/40 transition">
-                          <td className="py-3 px-4 font-mono text-slate-400">
-                            {tx.payment_date || tx.created_at ? new Date(tx.payment_date || tx.created_at || '').toLocaleString() : 'N/A'}
-                          </td>
-                          <td className="py-3 px-4 text-right font-mono font-bold text-emerald-400">
-                            {formatCurrency(tx.amount_paid)}
-                          </td>
-                          <td className="py-3 px-4 font-mono">
-                            <span className="px-2 py-0.5 rounded bg-slate-800 border border-slate-700 text-slate-300 text-[10px]">
-                              {tx.payment_mode || tx.payment_method || 'Cash Handover'}
-                            </span>
-                          </td>
-                          <td className="py-3 px-4 font-mono text-cyan-400">{tx.collected_by_name || 'NOC Billing'}</td>
-                          <td className="py-3 px-4 text-slate-400 text-xs">{tx.notes || 'Settlement verified'}</td>
-                        </tr>
-                      ))
+                      transactions.map((tx) => {
+                        const linkedInv = invoices.find((i) => i.id === tx.invoice_id);
+                        return (
+                          <tr key={tx.id || Math.random()} className="hover:bg-slate-800/40 transition">
+                            <td className="py-3 px-4 font-mono text-slate-400 whitespace-nowrap">
+                              <div>
+                                {tx.payment_date || tx.created_at
+                                  ? new Date(tx.payment_date || tx.created_at || '').toLocaleString('en-GB', {
+                                      timeZone: 'Asia/Karachi',
+                                      day: '2-digit',
+                                      month: 'short',
+                                      year: 'numeric',
+                                      hour: '2-digit',
+                                      minute: '2-digit',
+                                    })
+                                  : 'N/A'}
+                              </div>
+                              {linkedInv?.invoice_no && (
+                                <div className="text-[10px] text-cyan-400 mt-0.5">
+                                  #{linkedInv.invoice_no}
+                                </div>
+                              )}
+                            </td>
+                            <td className="py-3 px-4 text-right font-mono font-bold text-emerald-400 whitespace-nowrap">
+                              {formatCurrency(tx.amount_paid)}
+                            </td>
+                            <td className="py-3 px-4 font-mono whitespace-nowrap">
+                              <span className="px-2 py-0.5 rounded bg-slate-800 border border-slate-700 text-slate-300 text-[10px]">
+                                {tx.payment_mode || tx.payment_method || 'Cash Handover'}
+                              </span>
+                            </td>
+                            <td className="py-3 px-4 font-mono text-cyan-400 whitespace-nowrap">
+                              {tx.collected_by_name || 'NOC Billing'}
+                            </td>
+                            <td className="py-3 px-4 text-slate-400 text-xs">{tx.notes || 'Settlement verified'}</td>
+                            <td className="py-3 px-4 text-right whitespace-nowrap">
+                              {canEditDeleteLedger && tx.id ? (
+                                <div className="flex items-center justify-end gap-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={() => handleOpenEditTx(tx)}
+                                    title="Edit Payment Transaction"
+                                    className="p-1.5 rounded-lg bg-slate-800 hover:bg-indigo-600/30 border border-slate-700 hover:border-indigo-500/60 text-indigo-300 transition cursor-pointer"
+                                  >
+                                    <Edit className="w-3.5 h-3.5" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleOpenDeleteTx(tx)}
+                                    title="Delete Payment Transaction & Recalculate"
+                                    className="p-1.5 rounded-lg bg-slate-800 hover:bg-rose-600/30 border border-slate-700 hover:border-rose-500/60 text-rose-300 transition cursor-pointer"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  </button>
+                                </div>
+                              ) : (
+                                <span className="text-[11px] font-mono text-slate-600">Locked</span>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })
                     )}
                   </tbody>
                 </table>
@@ -4945,6 +5212,31 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
                   />
                 )}
 
+                {String(selectedInvoiceForPayment.status || '').toUpperCase() === 'PAID' &&
+                  Math.max(
+                    0,
+                    Number(selectedInvoiceForPayment.amount || 0) -
+                      Number(selectedInvoiceForPayment.paid_amount || 0)
+                  ) <= 0 && (
+                    <div className="rounded-xl border border-amber-500/60 bg-amber-950/50 p-3 space-y-2">
+                      <div className="flex items-start gap-2 text-xs text-amber-200 font-semibold">
+                        <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                        <span>
+                          This invoice is already <strong>PAID</strong> with Rs. 0 balance. Recording another payment is blocked to prevent duplicate entries.
+                        </span>
+                      </div>
+                      <label className="flex items-center gap-2 text-xs text-amber-100 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={allowExtraPaymentOnPaid}
+                          onChange={(e) => setAllowExtraPaymentOnPaid(e.target.checked)}
+                          className="w-4 h-4 rounded bg-slate-900 border-amber-600 text-amber-500 cursor-pointer"
+                        />
+                        <span>Explicitly allow extra / overpayment (won&apos;t double-bump expiry)</span>
+                      </label>
+                    </div>
+                  )}
+
                 {paymentWalletError && (
                   <div className="rounded-xl border border-rose-500/70 bg-rose-950/90 px-3 py-2.5 text-xs font-semibold text-rose-200 flex items-start gap-2">
                     <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
@@ -4957,7 +5249,15 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
                     type="button"
                     onClick={handleConfirmPayment}
                     disabled={
+                      isSubmittingPayment ||
                       Number(paymentAmountInput) <= 0 ||
+                      (String(selectedInvoiceForPayment.status || '').toUpperCase() === 'PAID' &&
+                        Math.max(
+                          0,
+                          Number(selectedInvoiceForPayment.amount || 0) -
+                            Number(selectedInvoiceForPayment.paid_amount || 0)
+                        ) <= 0 &&
+                        !allowExtraPaymentOnPaid) ||
                       Boolean(
                         Number(selectedInvoiceForPayment.paid_amount || 0) +
                           (Number(paymentAmountInput) || 0) >=
@@ -4967,7 +5267,12 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
                     }
                     className="w-full min-w-0 py-3 px-4 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 disabled:cursor-not-allowed text-white font-bold rounded-xl text-base transition shadow flex items-center justify-center gap-1.5 cursor-pointer"
                   >
-                    {Number(selectedInvoiceForPayment.paid_amount || 0) +
+                    {isSubmittingPayment ? (
+                      <>
+                        <RefreshCw className="w-4 h-4 shrink-0 animate-spin" />
+                        <span>Saving Payment...</span>
+                      </>
+                    ) : Number(selectedInvoiceForPayment.paid_amount || 0) +
                       (Number(paymentAmountInput) || 0) >=
                       Number(selectedInvoiceForPayment.amount || 0) &&
                     paymentWalletStatus?.blocked ? (
@@ -4984,11 +5289,13 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
                   </button>
                   <button
                     type="button"
+                    disabled={isSubmittingPayment}
                     onClick={() => {
                       setPaymentWalletError(null);
+                      setAllowExtraPaymentOnPaid(false);
                       setIsRecordPaymentModalOpen(false);
                     }}
-                    className="w-full min-w-0 py-2.5 px-4 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-xl text-base transition cursor-pointer"
+                    className="w-full min-w-0 py-2.5 px-4 bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-slate-300 rounded-xl text-base transition cursor-pointer"
                   >
                     Cancel
                   </button>
@@ -5775,6 +6082,295 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
           </div>
         </div>
       )}
+
+      {/* MODAL 12: EDIT PAYMENT TRANSACTION (TAB 2) */}
+      {txToEdit &&
+        typeof document !== 'undefined' &&
+        ReactDOM.createPortal(
+          <div className="fixed inset-0 z-[999999] flex items-center justify-center bg-black/80 backdrop-blur-sm p-3 overflow-y-auto font-sans">
+            <div className="w-[95vw] sm:w-full max-w-lg max-h-[90vh] overflow-y-auto mx-auto rounded-2xl box-border bg-[#111A2E] border border-indigo-700/70 p-4 sm:p-5 shadow-2xl relative">
+              <div className="flex items-center justify-between pb-3 border-b border-slate-800">
+                <div>
+                  <h3 className="text-sm font-bold text-white flex items-center gap-2">
+                    <Edit className="w-4 h-4 text-indigo-400" />
+                    <span>Edit Payment Transaction</span>
+                  </h3>
+                  <p className="text-[11px] font-mono text-cyan-400 mt-0.5">
+                    @{cleanUsername}
+                    {(() => {
+                      const linked = invoices.find((i) => i.id === txToEdit.invoice_id);
+                      return linked?.invoice_no ? ` • #${linked.invoice_no}` : '';
+                    })()}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={isUpdatingTx}
+                  onClick={() => {
+                    setEditTxError(null);
+                    setTxToEdit(null);
+                  }}
+                  className="text-slate-400 hover:text-white cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <form onSubmit={handleUpdateTx} className="space-y-3.5 mt-4 text-xs">
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="block font-medium text-slate-300 mb-1">
+                      Amount Paid ({currencySymbol})
+                    </label>
+                    <input
+                      type="number"
+                      min="1"
+                      step="any"
+                      required
+                      value={editTxForm.amountPaid}
+                      onChange={(e) =>
+                        setEditTxForm({ ...editTxForm, amountPaid: Number(e.target.value) })
+                      }
+                      className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-white font-mono focus:outline-none focus:border-cyan-500"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-medium text-emerald-300 mb-1">
+                      Receipt Date (PKT)
+                    </label>
+                    <input
+                      type="date"
+                      required
+                      value={editTxForm.paymentDate}
+                      onChange={(e) =>
+                        setEditTxForm({ ...editTxForm, paymentDate: e.target.value })
+                      }
+                      className="w-full px-3 py-2 bg-slate-900 border border-emerald-700/70 rounded-lg text-emerald-200 font-mono focus:outline-none focus:border-emerald-500"
+                    />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="block font-medium text-slate-300 mb-1">Payment Method</label>
+                    <select
+                      value={editTxForm.paymentMode}
+                      onChange={(e) =>
+                        setEditTxForm({ ...editTxForm, paymentMode: e.target.value })
+                      }
+                      className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-white focus:outline-none focus:border-cyan-500"
+                    >
+                      <option value="Cash Handover">Cash Handover</option>
+                      <option value="JazzCash">JazzCash</option>
+                      <option value="EasyPaisa">EasyPaisa</option>
+                      <option value="Bank Transfer">Bank Transfer</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block font-medium text-slate-300 mb-1">Collected By</label>
+                    <select
+                      value={editTxForm.collectedById}
+                      onChange={(e) => {
+                        const cid = e.target.value;
+                        const found = portalAgents.find((a) => a.id === cid);
+                        setEditTxForm({
+                          ...editTxForm,
+                          collectedById: cid,
+                          collectedByName: found ? found.full_name : 'NOC Billing Desk',
+                        });
+                      }}
+                      className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-white focus:outline-none focus:border-cyan-500"
+                    >
+                      <option value="">-- Direct NOC / Bank --</option>
+                      {portalAgents.map((ag) => (
+                        <option key={ag.id} value={ag.id}>
+                          {ag.full_name} {ag.area ? `(${ag.area})` : ''}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block font-medium text-slate-300 mb-1">Notes</label>
+                  <textarea
+                    rows={2}
+                    value={editTxForm.notes}
+                    onChange={(e) => setEditTxForm({ ...editTxForm, notes: e.target.value })}
+                    placeholder="Payment remark or reference..."
+                    className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-white focus:outline-none focus:border-cyan-500"
+                  />
+                </div>
+
+                <div className="p-3 rounded-xl bg-slate-900/90 border border-slate-800 space-y-2">
+                  <label className="flex items-center gap-2 text-xs text-cyan-200 font-semibold cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={editTxForm.adjustExpiry}
+                      onChange={(e) =>
+                        setEditTxForm({ ...editTxForm, adjustExpiry: e.target.checked })
+                      }
+                      className="w-4 h-4 rounded bg-slate-900 border-slate-700 text-cyan-500 cursor-pointer"
+                    />
+                    <span>Also adjust subscriber expiry date (Valid / Due)</span>
+                  </label>
+                  {editTxForm.adjustExpiry && (
+                    <div>
+                      <label className="block text-[11px] font-mono text-slate-400 mb-1">
+                        Subscriber Expiry Date (YYYY-MM-DD)
+                      </label>
+                      <input
+                        type="date"
+                        required={editTxForm.adjustExpiry}
+                        value={editTxForm.expiryDate}
+                        onChange={(e) =>
+                          setEditTxForm({ ...editTxForm, expiryDate: e.target.value })
+                        }
+                        className="w-full px-3 py-2 bg-slate-950 border border-cyan-700/70 rounded-lg text-cyan-200 font-mono focus:outline-none focus:border-cyan-500"
+                      />
+                    </div>
+                  )}
+                </div>
+
+                {editTxError && (
+                  <div className="rounded-xl border border-rose-500/70 bg-rose-950/90 px-3 py-2.5 text-xs font-semibold text-rose-200 flex items-start gap-2">
+                    <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+                    <span>{editTxError}</span>
+                  </div>
+                )}
+
+                <div className="flex items-center justify-end gap-2.5 pt-2 border-t border-slate-800">
+                  <button
+                    type="button"
+                    disabled={isUpdatingTx}
+                    onClick={() => {
+                      setEditTxError(null);
+                      setTxToEdit(null);
+                    }}
+                    className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-lg transition cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={isUpdatingTx}
+                    className="px-5 py-2 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white font-bold rounded-lg transition shadow flex items-center gap-1.5 cursor-pointer"
+                  >
+                    {isUpdatingTx ? (
+                      <>
+                        <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                        <span>Saving...</span>
+                      </>
+                    ) : (
+                      <span>Save Payment Changes</span>
+                    )}
+                  </button>
+                </div>
+              </form>
+            </div>
+          </div>,
+          document.body
+        )}
+
+      {/* MODAL 13: DELETE PAYMENT TRANSACTION CONFIRMATION (TAB 2) */}
+      {txToDelete &&
+        typeof document !== 'undefined' &&
+        ReactDOM.createPortal(
+          (() => {
+            const linkedInv = invoices.find((i) => i.id === txToDelete.invoice_id);
+            return (
+              <div className="fixed inset-0 z-[999999] flex items-center justify-center bg-black/80 backdrop-blur-sm p-3 overflow-y-auto font-sans">
+                <div className="w-[95vw] sm:w-full max-w-md mx-auto rounded-2xl box-border bg-[#111A2E] border border-rose-800/80 p-5 shadow-2xl space-y-4">
+                  <div className="flex items-center gap-3 pb-3 border-b border-slate-800">
+                    <div className="p-2.5 bg-rose-950 border border-rose-700 text-rose-400 rounded-xl shrink-0">
+                      <Trash2 className="w-5 h-5" />
+                    </div>
+                    <div className="min-w-0">
+                      <h3 className="text-base font-bold text-white">
+                        Delete Payment Receipt?
+                      </h3>
+                      <p className="text-xs text-rose-300 font-mono truncate">
+                        @{cleanUsername}
+                        {linkedInv?.invoice_no ? ` • #${linkedInv.invoice_no}` : ''}
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="p-3 rounded-xl bg-slate-900 border border-slate-800 text-xs font-mono space-y-1">
+                    <div className="flex justify-between">
+                      <span className="text-slate-400">Amount Paid:</span>
+                      <span className="text-emerald-400 font-bold">
+                        {formatCurrency(txToDelete.amount_paid)}
+                      </span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span className="text-slate-400">Payment Mode:</span>
+                      <span className="text-white">
+                        {txToDelete.payment_mode || txToDelete.payment_method || 'Cash Handover'}
+                      </span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span className="text-slate-400">Collected By:</span>
+                      <span className="text-cyan-300">
+                        {txToDelete.collected_by_name || 'NOC Billing'}
+                      </span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span className="text-slate-400">Receipt Date:</span>
+                      <span className="text-slate-300">
+                        {toPktDateKey(txToDelete.payment_date || txToDelete.created_at) || 'N/A'}
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="p-3 rounded-xl bg-amber-950/35 border border-amber-700/60 text-xs text-amber-200 leading-relaxed flex items-start gap-2">
+                    <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                    <span>
+                      Deleting this row removes it from <code className="text-cyan-300">payment_transactions</code>, recalculates the linked invoice&apos;s Paid / Balance / Status, reconciles agent cash-in-hand, and automatically rolls back subscriber validity if the invoice reverts or was double-extended.
+                    </span>
+                  </div>
+
+                  {deleteTxError && (
+                    <div className="rounded-xl border border-rose-500/70 bg-rose-950/90 px-3 py-2.5 text-xs font-semibold text-rose-200 flex items-start gap-2">
+                      <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+                      <span>{deleteTxError}</span>
+                    </div>
+                  )}
+
+                  <div className="flex items-center justify-end gap-2.5 pt-2 border-t border-slate-800">
+                    <button
+                      type="button"
+                      disabled={isDeletingTx}
+                      onClick={() => {
+                        setDeleteTxError(null);
+                        setTxToDelete(null);
+                      }}
+                      className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-lg text-xs transition cursor-pointer"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleDeleteTx}
+                      disabled={isDeletingTx}
+                      className="px-4 py-2 bg-rose-600 hover:bg-rose-500 disabled:opacity-50 text-white font-bold rounded-lg text-xs transition flex items-center gap-1.5 cursor-pointer"
+                    >
+                      {isDeletingTx ? (
+                        <>
+                          <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                          <span>Deleting...</span>
+                        </>
+                      ) : (
+                        <span>Delete Receipt &amp; Roll Back</span>
+                      )}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            );
+          })(),
+          document.body
+        )}
     </div>
   );
 };

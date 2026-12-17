@@ -573,6 +573,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
 
   // 4. "Record Payment / Mark Paid" API + Supabase UPDATE & Agent cash_in_hand Increment
   const handleConfirmMarkPaid = async () => {
+    if (isSubmitting) return;
     if (!perms.collect_fee) return;
     if (!selectedInvoice) return;
 
@@ -591,8 +592,22 @@ export const BillingView: React.FC<BillingViewProps> = ({
     setIsSubmitting(true);
     try {
       const invoiceId = selectedInvoice.id;
-      const totalAmount = Number(selectedInvoice.amount || 0);
-      const previousPaid = Number(selectedInvoice.paid_amount || 0);
+      const { data: freshInv } = await supabase
+        .from('invoices')
+        .select('id, status, amount, paid_amount, invoice_no')
+        .eq('id', invoiceId)
+        .maybeSingle();
+      const totalAmount = Number((freshInv as any)?.amount ?? selectedInvoice.amount ?? 0);
+      const previousPaid = Number((freshInv as any)?.paid_amount ?? selectedInvoice.paid_amount ?? 0);
+      const freshRemaining = Math.max(0, totalAmount - previousPaid);
+      if (String((freshInv as any)?.status || selectedInvoice.status || '').toUpperCase() === 'PAID' && freshRemaining <= 0) {
+        const msg = `Invoice #${selectedInvoice.invoice_no} is already PAID (Rs. 0 balance remaining).`;
+        setMarkPaidError(msg);
+        setActionNotice(msg);
+        setIsMarkPaidModalOpen(false);
+        return;
+      }
+
       const collectedNow = Number(enteredVal || 0);
       const newPaidTotal = previousPaid + collectedNow;
       const remaining = totalAmount - newPaidTotal;

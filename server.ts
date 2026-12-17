@@ -189,8 +189,14 @@ registerGoogleDriveBackupApi(app, serverSupabase);
 // Register Unified Expenses, Commission Payouts & Ledger API (/api/expenses, /api/commissions/payouts, /api/ledger)
 registerExpensesLedgerApi(app, serverSupabase);
 
-// Register Invoice Payment Date & Payment Transaction Date Sync API (/api/invoices/:id/pay, /api/payment-transactions/:id)
-registerInvoicesPaymentApi(app, serverSupabase);
+// Register Invoice Payment Date & Payment Transaction Sync API (/api/invoices/:id/pay, /api/payment-transactions/:id)
+registerInvoicesPaymentApi(app, serverSupabase, {
+  getAllRouters,
+  getRouterCredentials,
+  updatePppoeSecretInMikrotik,
+  kickPppoeSessionByUsername,
+  routerOSPool,
+});
 
 /**
  * Authoritatively resolves the caller's multi-tier Dealer / Sub-Dealer isolation scope
