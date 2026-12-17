@@ -53,6 +53,7 @@ import {
 import {
   computeExactCalendarMonthRechargeExpiry,
   previewNextCalendarMonthExpiry,
+  resolveInvoiceDueDateFromInstallation,
 } from '../lib/calendarMonth';
 import { triggerAutoWhatsAppNotification } from '../lib/whatsappRouting';
 import { normalizePaymentTransactionMode } from '../lib/ledgerCanonical';
@@ -872,6 +873,13 @@ export const ExpiryAutomationView: React.FC<ExpiryAutomationViewProps> = ({
         } else if ((Number((sub as any).amountDue) || 0) > 0) {
           const dueAmt = Number((sub as any).amountDue) || 0;
           const anchorDay = computeBillingAnchorDay(sub);
+          const alignedDueYmd = resolveInvoiceDueDateFromInstallation({
+            installationDate: sub.installation_date,
+            billingAnchorDay: anchorDay,
+            createdAt: sub.created_at,
+            expiryDate: sub.expiry_date || (sub as any).next_billing_date,
+            referenceDate: nowIso.slice(0, 10),
+          });
           const genNo = `INV-${nowIso.slice(0, 7).replace('-', '')}-${Math.floor(1000 + Math.random() * 9000)}`;
           const { data: createdInv, error: createErr } = await supabase
             .from('invoices')
@@ -883,7 +891,7 @@ export const ExpiryAutomationView: React.FC<ExpiryAutomationViewProps> = ({
                 assigned_agent_name: payload.agentId ? payload.agentName : null,
                 amount: dueAmt,
                 paid_amount: 0,
-                due_date: nowIso.slice(0, 10),
+                due_date: alignedDueYmd,
                 status: 'DUE',
                 cycle_day: anchorDay,
                 created_at: nowIso,
@@ -1256,6 +1264,8 @@ export const ExpiryAutomationView: React.FC<ExpiryAutomationViewProps> = ({
     const expectedExact = computeExactCalendarMonthRechargeExpiry({
       currentExpiryRaw: sub.expiry_date || (sub as any).next_billing_date || null,
       referenceDate: cleanPayYmd,
+      installationDate: sub.installation_date || null,
+      anchorDay: computeBillingAnchorDay(sub),
       months: 1,
     });
 
@@ -1285,7 +1295,7 @@ export const ExpiryAutomationView: React.FC<ExpiryAutomationViewProps> = ({
       }
 
       const resolvedNextDue = restoreRes.newExpiryIso || expectedExact.expiryYmd;
-      const resolvedNextDay = Number(resolvedNextDue.slice(8, 10)) || expectedExact.billingDay;
+      const resolvedNextDay = expectedExact.billingDay || Number(resolvedNextDue.slice(8, 10)) || 1;
 
       // 2. Settle any open invoices in Supabase for this subscriber after wallet & restore check succeeds
       const rawSubPrevExp = sub.expiry_date || (sub as any).next_billing_date || null;
@@ -2854,6 +2864,8 @@ export const ExpiryAutomationView: React.FC<ExpiryAutomationViewProps> = ({
                       (collectConfirmTarget as any).next_billing_date ||
                       null,
                     referenceDate: collectPaymentDate || getTodayPktDateKey(),
+                    installationDate: collectConfirmTarget.installation_date || null,
+                    anchorDay: computeBillingAnchorDay(collectConfirmTarget),
                     months: 1,
                   });
                   return (

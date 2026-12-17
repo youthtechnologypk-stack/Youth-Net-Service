@@ -635,7 +635,7 @@ export const useSubscribers = () => {
       } catch {}
 
       // 3. Register subscriber in billing repository as PENDING_RECHARGE / expired until paid
-      const billingDay = 5;
+      const billingDay = Number(today.slice(8, 10)) || 1;
       const nextBillingDate = today;
 
       // Determine assigned field agent
@@ -678,7 +678,7 @@ export const useSubscribers = () => {
       const monthStr = now.toLocaleString('en-US', { month: 'short' }).toUpperCase();
       const yearStr = now.getFullYear();
       const initialInvoiceNumber = `INV-${monthStr}${yearStr}-${cleanUsername.toUpperCase()}`;
-      const dueDate = new Date(now.getFullYear(), now.getMonth() + 1, 5).toISOString().split('T')[0];
+      const dueDate = today;
 
       const initialInvoice: Invoice = {
         id: `inv-${Date.now()}-${cleanUsername}`,
@@ -751,7 +751,7 @@ export const useSubscribers = () => {
         routerId: targetRouterId || routers[0]?.id || '',
         status: 'active',
         installationDate: today,
-        billingDay: 1,
+        billingDay,
         balanceDue: initialInvoice.totalAmount,
         ontSignalDbm: -18.8,
         createdDate: today,

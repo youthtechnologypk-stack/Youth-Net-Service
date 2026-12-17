@@ -48,6 +48,7 @@ import {
 import {
   computeExactCalendarMonthRechargeExpiry,
   previewNextCalendarMonthExpiry,
+  resolveInstallationAnchorDay,
 } from '../lib/calendarMonth';
 import { normalizePaymentTransactionMode } from '../lib/ledgerCanonical';
 import { dispatchDualPaymentReceiptWhatsApp } from '../lib/whatsappRouting';
@@ -546,6 +547,16 @@ export const FieldAgentPortal: React.FC<FieldAgentPortalProps> = ({
     const subKeyPre = (inv.subscriber_username || '').trim().toLowerCase();
     const subDirMatch = subscriberDirectory[subKeyPre];
     const customerMatchPre = customers.find((c) => c.pppoeUsername?.toLowerCase() === subKeyPre);
+    const installAnchor = resolveInstallationAnchorDay({
+      installationDate: (subDirMatch as any)?.installation_date || customerMatchPre?.installationDate,
+      billingAnchorDay: (subDirMatch as any)?.billing_anchor_day,
+      createdAt: (subDirMatch as any)?.created_at,
+      expiryDate:
+        subDirMatch?.expiry_date ||
+        subDirMatch?.next_billing_date ||
+        customerMatchPre?.expiryDate,
+      fallbackDate: inv.due_date || cleanPayYmd,
+    });
     const exactNext = computeExactCalendarMonthRechargeExpiry({
       currentExpiryRaw:
         subDirMatch?.expiry_date ||
@@ -553,6 +564,9 @@ export const FieldAgentPortal: React.FC<FieldAgentPortalProps> = ({
         customerMatchPre?.expiryDate ||
         null,
       referenceDate: cleanPayYmd,
+      installationDate:
+        (subDirMatch as any)?.installation_date || customerMatchPre?.installationDate || null,
+      anchorDay: installAnchor,
       months: 1,
     });
     const anchorDay = exactNext.billingDay;
@@ -712,7 +726,7 @@ export const FieldAgentPortal: React.FC<FieldAgentPortalProps> = ({
                 ...(restoreRes.previousStatus
                   ? { previous_status: restoreRes.previousStatus }
                   : {}),
-                cycle_day: Number(restoreRes.newExpiryIso.slice(8, 10)) || anchorDay,
+                cycle_day: anchorDay,
               }
             ).catch(() => {});
             setAssignedInvoices((prev) =>
@@ -1812,6 +1826,16 @@ export const FieldAgentPortal: React.FC<FieldAgentPortalProps> = ({
                     const subKey = (selectedInvForCollection.subscriber_username || '').trim().toLowerCase();
                     const subDir = subscriberDirectory[subKey];
                     const cust = customers.find((c) => c.pppoeUsername?.toLowerCase() === subKey);
+                    const subAnchor = resolveInstallationAnchorDay({
+                      installationDate: (subDir as any)?.installation_date || cust?.installationDate,
+                      billingAnchorDay: (subDir as any)?.billing_anchor_day,
+                      createdAt: (subDir as any)?.created_at,
+                      expiryDate:
+                        subDir?.expiry_date ||
+                        subDir?.next_billing_date ||
+                        cust?.expiryDate,
+                      fallbackDate: selectedInvForCollection.due_date || collectionPaymentDate,
+                    });
                     const previewExp = previewNextCalendarMonthExpiry({
                       currentExpiryRaw:
                         subDir?.expiry_date ||
@@ -1819,6 +1843,9 @@ export const FieldAgentPortal: React.FC<FieldAgentPortalProps> = ({
                         cust?.expiryDate ||
                         null,
                       referenceDate: collectionPaymentDate || getTodayPktDateKey(),
+                      installationDate:
+                        (subDir as any)?.installation_date || cust?.installationDate || null,
+                      anchorDay: subAnchor,
                       months: 1,
                     });
                     return (

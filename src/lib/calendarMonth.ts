@@ -98,27 +98,123 @@ export interface ExactCalendarMonthRechargeResult {
 }
 
 /**
+ * Extracts day-of-month anchor (1..31) prioritizing `installation_date` first.
+ * Never defaults to the 1st or 5th unless that is the actual installation/fallback PKT day.
+ */
+export function resolveInstallationAnchorDay(options?: {
+  installationDate?: string | null;
+  billingAnchorDay?: number | null;
+  createdAt?: string | null;
+  expiryDate?: string | null;
+  fallbackDate?: Date | string | null;
+}): number {
+  const installYmd = normalizeToYmd(options?.installationDate);
+  if (installYmd) {
+    const d = parseInt(installYmd.slice(8, 10), 10);
+    if (d >= 1 && d <= 31) return d;
+  }
+
+  const explicit = Number(options?.billingAnchorDay);
+  if (Number.isFinite(explicit) && explicit >= 1 && explicit <= 31) {
+    return Math.floor(explicit);
+  }
+
+  const createdYmd = normalizeToYmd(options?.createdAt);
+  if (createdYmd) {
+    const d = parseInt(createdYmd.slice(8, 10), 10);
+    if (d >= 1 && d <= 31) return d;
+  }
+
+  const expYmd = normalizeToYmd(options?.expiryDate);
+  if (expYmd) {
+    const d = parseInt(expYmd.slice(8, 10), 10);
+    if (d >= 1 && d <= 31) return d;
+  }
+
+  const refYmd = normalizeToYmd(options?.fallbackDate) || getTodayPktDateKey();
+  const refDay = parseInt(refYmd.slice(8, 10), 10);
+  return refDay >= 1 && refDay <= 31 ? refDay : 1;
+}
+
+/**
+ * Single Source of Truth for Invoice `due_date`:
+ * Sets the invoice `due_date` directly to the subscriber's `installation_date` day of the
+ * target billing month (`YYYY-MM`, defaulting to PKT today's month), clamping only to the
+ * last day of shorter months (e.g., 31st -> Feb 28/29).
+ * Never adds any grace offset, never defaults to the 1st or 5th.
+ */
+export function resolveInvoiceDueDateFromInstallation(options?: {
+  installationDate?: string | null;
+  billingAnchorDay?: number | null;
+  createdAt?: string | null;
+  expiryDate?: string | null;
+  targetYearMonth?: string | null;
+  referenceDate?: Date | string | null;
+}): string {
+  const refYmd = normalizeToYmd(options?.referenceDate) || getTodayPktDateKey();
+  const rawTargetYm = String(options?.targetYearMonth || '').trim();
+  const targetYm = /^\d{4}-\d{2}$/.test(rawTargetYm) ? rawTargetYm : refYmd.slice(0, 7);
+  const [yStr, mStr] = targetYm.split('-');
+  const targetYear = parseInt(yStr, 10) || parseInt(refYmd.slice(0, 4), 10);
+  const targetMonth1 = parseInt(mStr, 10) || parseInt(refYmd.slice(5, 7), 10);
+
+  const anchorDay = resolveInstallationAnchorDay({
+    installationDate: options?.installationDate,
+    billingAnchorDay: options?.billingAnchorDay,
+    createdAt: options?.createdAt,
+    expiryDate: options?.expiryDate,
+    fallbackDate: refYmd,
+  });
+
+  const maxDay = getDaysInCalendarMonth(targetYear, targetMonth1);
+  const clampedDay = Math.min(Math.max(1, anchorDay), maxDay);
+  return `${targetYear}-${String(targetMonth1).padStart(2, '0')}-${String(clampedDay).padStart(2, '0')}`;
+}
+
+function resolveOptionalAnchorOverride(options?: {
+  installationDate?: string | null;
+  anchorDay?: number | null;
+}): number | undefined {
+  const installYmd = normalizeToYmd(options?.installationDate);
+  if (installYmd) {
+    const d = parseInt(installYmd.slice(8, 10), 10);
+    if (d >= 1 && d <= 31) return d;
+  }
+  const explicit = Number(options?.anchorDay);
+  if (Number.isFinite(explicit) && explicit >= 1 && explicit <= 31) {
+    return Math.floor(explicit);
+  }
+  return undefined;
+}
+
+/**
  * Single Source of Truth for Exact Calendar Month (+1 Month) Recharge / Payment Expiry:
  * - Never resets or forces validity to the 1st of next month (`YYYY-MM-01`).
  * - Anchor Date Rule (Asia/Karachi PKT):
  *   1. If `customExpiryDate` (`YYYY-MM-DD`) is provided, uses it directly.
  *   2. If subscriber is active and `currentExpiryRaw >= referenceDate` (payment/recharge date, defaulting to PKT today),
- *      adds `+N` exact calendar months to `currentExpiryRaw` (e.g. `2026-12-20` -> `2027-01-20`).
+ *      adds `+N` exact calendar months to `currentExpiryRaw` preserving `installationDate` day.
  *   3. Otherwise (expired or no valid future expiry), adds `+N` exact calendar months to `referenceDate`
- *      (e.g. `2026-12-16` -> `2027-01-16`, `2026-04-16` -> `2026-05-16`).
- *   4. Only clamps to the last day of the target month when the starting day exceeds the target month's days
- *      (e.g. `2026-01-31` -> `2026-02-28`, `2024-01-31` -> `2024-02-29`).
+ *      preserving `installationDate` day (e.g. `installation_date = 2026-12-08` -> `2027-01-08`).
+ *   4. Only clamps to the last day of the target month when the anchor day exceeds the target month's days
+ *      (e.g. `2026-01-31` -> `2026-02-28`, `2024-01-31` -> `2024-02-29`, then `2026-03-31`).
  */
 export function computeExactCalendarMonthRechargeExpiry(options?: {
   currentExpiryRaw?: string | null;
   referenceDate?: Date | string | null;
   customExpiryDate?: string | null;
+  installationDate?: string | null;
+  anchorDay?: number | null;
   months?: number;
 }): ExactCalendarMonthRechargeResult {
   const refYmd = normalizeToYmd(options?.referenceDate) || getTodayPktDateKey();
   const currentYmd = normalizeToYmd(options?.currentExpiryRaw);
   const customYmd = normalizeToYmd(options?.customExpiryDate);
   const months = Math.max(1, Math.round(Number(options?.months ?? 1)));
+  const resolvedAnchorDay = resolveOptionalAnchorOverride({
+    installationDate: options?.installationDate,
+    anchorDay: options?.anchorDay,
+  });
 
   if (customYmd) {
     return {
@@ -126,20 +222,20 @@ export function computeExactCalendarMonthRechargeExpiry(options?: {
       expiryIso: `${customYmd}T14:00:00+05:00`,
       baseYmd: currentYmd && currentYmd >= refYmd ? currentYmd : refYmd,
       anchorSource: 'custom',
-      billingDay: Number(customYmd.slice(8, 10)) || 1,
+      billingDay: resolvedAnchorDay ?? (Number(customYmd.slice(8, 10)) || 1),
     };
   }
 
   const isActiveFromExpiry = Boolean(currentYmd && currentYmd >= refYmd);
   const baseYmd = isActiveFromExpiry ? currentYmd! : refYmd;
-  const expiryYmd = addCalendarMonths(baseYmd, months, undefined);
+  const expiryYmd = addCalendarMonths(baseYmd, months, resolvedAnchorDay);
 
   return {
     expiryYmd,
     expiryIso: `${expiryYmd}T14:00:00+05:00`,
     baseYmd,
     anchorSource: isActiveFromExpiry ? 'current_expiry' : 'payment_date',
-    billingDay: Number(expiryYmd.slice(8, 10)) || 1,
+    billingDay: resolvedAnchorDay ?? (Number(expiryYmd.slice(8, 10)) || 1),
   };
 }
 
@@ -151,6 +247,8 @@ export function previewNextCalendarMonthExpiry(options?: {
   currentExpiryRaw?: string | null;
   referenceDate?: Date | string | null;
   customExpiryDate?: string | null;
+  installationDate?: string | null;
+  anchorDay?: number | null;
   months?: number;
 }): ExactCalendarMonthRechargeResult {
   return computeExactCalendarMonthRechargeExpiry(options);
@@ -160,17 +258,20 @@ export function previewNextCalendarMonthExpiry(options?: {
  * Computes exact +1 calendar month (or N calendar months) prepaid renewal expiry:
  * - Active subscriber whose current_expiry >= referenceDate: extends +N calendar months from current_expiry
  * - Expired subscriber or new activation: extends +N calendar months from referenceDate (payment/activation date)
- * Never snaps or overrides to the 1st of next month.
+ * Preserves `installationDate` day and never snaps or overrides to the 1st of next month.
  */
 export function computeCalendarMonthRenewalExpiry(options?: {
   currentExpiryRaw?: string | null;
   referenceDate?: Date | string | null;
+  installationDate?: string | null;
   anchorDay?: number | null;
   months?: number;
 }): { expiryYmd: string; expiryIso: string; baseYmd: string } {
   const res = computeExactCalendarMonthRechargeExpiry({
     currentExpiryRaw: options?.currentExpiryRaw,
     referenceDate: options?.referenceDate,
+    installationDate: options?.installationDate,
+    anchorDay: options?.anchorDay,
     months: options?.months,
   });
   return {
@@ -182,19 +283,22 @@ export function computeCalendarMonthRenewalExpiry(options?: {
 
 /**
  * Computes +1 exact calendar month recharge expiry on invoice settlement:
- * Uses the same active-expiry / payment-date anchor rule so marking an invoice PAID
- * never resets a subscriber's validity to the 1st of next month (`YYYY-MM-01`).
+ * Uses the same active-expiry / payment-date anchor rule anchored to `installationDate`
+ * so marking an invoice PAID never resets a subscriber's validity to the 1st of next month (`YYYY-MM-01`).
  */
 export function computeInvoiceAnchoredCalendarMonthExpiry(options?: {
   invoiceDueDateRaw?: string | null;
   currentExpiryRaw?: string | null;
   referenceDate?: Date | string | null;
+  installationDate?: string | null;
   anchorDay?: number | null;
   months?: number;
 }): { expiryYmd: string; expiryIso: string; anchoredDueYmd: string | null } {
   const res = computeExactCalendarMonthRechargeExpiry({
     currentExpiryRaw: options?.currentExpiryRaw,
     referenceDate: options?.referenceDate,
+    installationDate: options?.installationDate,
+    anchorDay: options?.anchorDay,
     months: options?.months,
   });
   return {

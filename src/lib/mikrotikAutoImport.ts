@@ -334,8 +334,14 @@ export function buildAutoImportPayloads(
       : `mk-sub-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
 
   const nowIso = options.nowIso || new Date().toISOString();
-  const anchorDay = Math.max(1, Math.min(31, Math.round(options.billingCycleDay || 1)));
-  const expiryYmd = computeDefaultExpiryYmd(candidate.status, options.validityDays, new Date(), anchorDay);
+  const todayPktYmd = getTodayPktDateKey();
+  const todayPktDay = Number(todayPktYmd.slice(8, 10)) || 1;
+  const rawBillingDay = Number(options.billingCycleDay);
+  const anchorDay =
+    Number.isFinite(rawBillingDay) && rawBillingDay >= 1 && rawBillingDay <= 31
+      ? Math.round(rawBillingDay)
+      : todayPktDay;
+  const expiryYmd = computeDefaultExpiryYmd(candidate.status, options.validityDays, todayPktYmd, anchorDay);
   const isExpired = candidate.status === 'EXPIRED';
 
   const fullPayload: Record<string, any> = {
@@ -349,6 +355,7 @@ export function buildAutoImportPayloads(
     account_status: candidate.status,
     billing_status: isExpired ? 'SUSPENDED_EXPIRED' : 'ACTIVE',
     is_suspended: isExpired,
+    installation_date: todayPktYmd,
     package_speed: candidate.profile,
     package_name: candidate.profile,
     package_profile_name: candidate.profile,

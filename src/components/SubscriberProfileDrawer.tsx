@@ -58,6 +58,7 @@ import {
 import {
   computeExactCalendarMonthRechargeExpiry,
   previewNextCalendarMonthExpiry,
+  resolveInstallationAnchorDay,
 } from '../lib/calendarMonth';
 import { getTodayPktDateKey } from '../lib/dateFilter';
 
@@ -652,9 +653,17 @@ export const SubscriberProfileDrawer: React.FC<SubscriberProfileDrawerProps> = (
       dt.setUTCDate(dt.getUTCDate() + opts.days);
       return dt.toISOString().slice(0, 10);
     }
+    const installAnchor = resolveInstallationAnchorDay({
+      installationDate: customer?.installationDate,
+      createdAt: customer?.createdDate,
+      expiryDate: baseExpiry || customer?.expiryDate,
+      fallbackDate: todayYmd,
+    });
     return computeExactCalendarMonthRechargeExpiry({
       currentExpiryRaw: baseExpiry,
       referenceDate: todayYmd,
+      installationDate: customer?.installationDate || null,
+      anchorDay: installAnchor,
       months: opts?.months ?? 1,
     }).expiryYmd;
   };
@@ -1448,9 +1457,17 @@ export const SubscriberProfileDrawer: React.FC<SubscriberProfileDrawerProps> = (
                     </button>
                   </div>
                   {(() => {
+                    const installAnchor = resolveInstallationAnchorDay({
+                      installationDate: customer?.installationDate,
+                      createdAt: customer?.createdDate,
+                      expiryDate: customer?.expiryDate,
+                      fallbackDate: getTodayPktDateKey(),
+                    });
                     const oneMonthPreview = previewNextCalendarMonthExpiry({
                       currentExpiryRaw: customer?.expiryDate || null,
                       referenceDate: getTodayPktDateKey(),
+                      installationDate: customer?.installationDate || null,
+                      anchorDay: installAnchor,
                       months: 1,
                     });
                     const shownDate = customExpiryDate || oneMonthPreview.expiryYmd;

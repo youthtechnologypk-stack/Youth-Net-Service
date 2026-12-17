@@ -1,5 +1,6 @@
 import * as XLSX from 'xlsx';
 import { sanitizeSpreadsheetCell } from './settlementLedgerExport';
+import { computeBillingAnchorDay } from './anniversaryBilling';
 import { lookupPackageTariffPrice } from './packageTariffs';
 import { SupabaseInvoice, SupabasePortalUser } from '../services/supabaseClient';
 
@@ -530,7 +531,7 @@ export function buildSubscriberExportRows(params: {
       'Monthly Rate (Rs.)': monthlyRate,
       Status: resolvedStatus,
       'Expiry Date': sanitizeSpreadsheetCell(u.expiry_date || u.next_billing_date || '—'),
-      'Billing Cycle Day': Number(u.billing_anchor_day) || 1,
+      'Billing Cycle Day': computeBillingAnchorDay(u),
       'Coverage Area': sanitizeSpreadsheetCell(u.area || u.assignedArea || '—'),
       Address: sanitizeSpreadsheetCell(u.address || ''),
       'Assigned Dealer': sanitizeSpreadsheetCell(assignedDealerLabel),

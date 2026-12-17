@@ -20,7 +20,10 @@ import {
   isValidYmdDate,
   pktYmdToIsoTimestamp,
 } from '../lib/dateFilter';
-import { computeExactCalendarMonthRechargeExpiry } from '../lib/calendarMonth';
+import {
+  computeExactCalendarMonthRechargeExpiry,
+  resolveInstallationAnchorDay,
+} from '../lib/calendarMonth';
 import { updatePaymentReceivedDateViaApi } from '../lib/invoicePaymentClient';
 
 interface EditInvoiceModalProps {
@@ -104,7 +107,7 @@ export const EditInvoiceModal: React.FC<EditInvoiceModalProps> = ({
       supabase
         .from('portal_users')
         .select(
-          'id, username, full_name, phone, original_package_profile, package_name, package_profile_name, package_speed, monthly_fee'
+          'id, username, full_name, phone, installation_date, created_at, billing_anchor_day, expiry_date, next_billing_date, original_package_profile, package_name, package_profile_name, package_speed, monthly_fee'
         )
         .eq('role', 'CLIENT'),
     ])
@@ -224,11 +227,33 @@ export const EditInvoiceModal: React.FC<EditInvoiceModalProps> = ({
         ? String(custMatch.status).trim().toUpperCase()
         : null;
 
+      const portalClientMatch = targetUser
+        ? portalClients.find(
+            (c) => String(c.username || '').trim().toLowerCase() === targetUser.toLowerCase()
+          )
+        : undefined;
+      const subAnchorDay = resolveInstallationAnchorDay({
+        installationDate: (portalClientMatch as any)?.installation_date || custMatch?.installationDate,
+        billingAnchorDay: (portalClientMatch as any)?.billing_anchor_day,
+        createdAt: (portalClientMatch as any)?.created_at,
+        expiryDate:
+          (portalClientMatch as any)?.expiry_date ||
+          (portalClientMatch as any)?.next_billing_date ||
+          custMatch?.expiryDate,
+        fallbackDate: dueDate || cleanPaymentYmd,
+      });
+
       let effectiveDueDate = dueDate;
       if (becomingPaid && targetUser) {
         effectiveDueDate = computeExactCalendarMonthRechargeExpiry({
-          currentExpiryRaw: custMatch?.expiryDate || null,
+          currentExpiryRaw:
+            (portalClientMatch as any)?.expiry_date ||
+            (portalClientMatch as any)?.next_billing_date ||
+            custMatch?.expiryDate ||
+            null,
           referenceDate: cleanPaymentYmd,
+          installationDate: (portalClientMatch as any)?.installation_date || custMatch?.installationDate || null,
+          anchorDay: subAnchorDay,
           months: 1,
         }).expiryYmd;
       }
@@ -299,6 +324,7 @@ export const EditInvoiceModal: React.FC<EditInvoiceModalProps> = ({
         {
           amount: totalAmount,
           due_date: effectiveDueDate,
+          cycle_day: subAnchorDay,
           ...(becomingPaid
             ? {
                 next_due_date: effectiveDueDate,

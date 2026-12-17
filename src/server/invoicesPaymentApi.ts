@@ -15,6 +15,8 @@ import {
   addOneCalendarMonth,
   computeExactCalendarMonthRechargeExpiry,
   normalizeToYmd,
+  resolveInstallationAnchorDay,
+  resolveInvoiceDueDateFromInstallation,
   subtractOneCalendarMonth,
 } from '../lib/calendarMonth.ts';
 import {
@@ -482,7 +484,7 @@ export function registerInvoicesPaymentApi(app: Express, primaryDb: SupabaseClie
           ? await db
               .from('portal_users')
               .select(
-                'id, expiry_date, next_billing_date, billing_cycle_mode, billing_anchor_day, account_status, billing_status, is_suspended, scheduled_plan, permissions'
+                'id, installation_date, created_at, expiry_date, next_billing_date, billing_cycle_mode, billing_anchor_day, account_status, billing_status, is_suspended, scheduled_plan, permissions'
               )
               .ilike('username', subUsername)
               .limit(1)
@@ -517,10 +519,19 @@ export function registerInvoicesPaymentApi(app: Express, primaryDb: SupabaseClie
         const reqNextDueRaw = req.body?.next_due_date
           ? String(req.body.next_due_date).trim().slice(0, 10)
           : '';
+        const installAnchorDay = resolveInstallationAnchorDay({
+          installationDate: (subRow as any)?.installation_date,
+          billingAnchorDay: (subRow as any)?.billing_anchor_day || existing.cycle_day,
+          createdAt: (subRow as any)?.created_at,
+          expiryDate: (subRow as any)?.expiry_date || (subRow as any)?.next_billing_date || existing.due_date,
+          fallbackDate: rawPaymentDate,
+        });
         const computed = computeExactCalendarMonthRechargeExpiry({
           currentExpiryRaw: (subRow as any)?.expiry_date || (subRow as any)?.next_billing_date || null,
           referenceDate: rawPaymentDate,
           customExpiryDate: isValidYmdDate(reqNextDueRaw) ? reqNextDueRaw : undefined,
+          installationDate: (subRow as any)?.installation_date || null,
+          anchorDay: installAnchorDay,
           months: 1,
         });
         nextExpiryYmd = computed.expiryYmd;
@@ -802,7 +813,23 @@ export function registerInvoicesPaymentApi(app: Express, primaryDb: SupabaseClie
         return res.status(400).json({ success: false, error: 'Valid invoice amount >= 0 is required.' });
       }
 
-      const dueDate = String(req.body?.due_date || getTodayPktDateKey()).trim().slice(0, 10);
+      const { data: subForCreate } = await db
+        .from('portal_users')
+        .select('id, installation_date, created_at, billing_anchor_day, expiry_date')
+        .ilike('username', subUsername)
+        .limit(1)
+        .maybeSingle();
+
+      const dueDate = req.body?.due_date
+        ? String(req.body.due_date).trim().slice(0, 10)
+        : resolveInvoiceDueDateFromInstallation({
+            installationDate: (subForCreate as any)?.installation_date,
+            billingAnchorDay: (subForCreate as any)?.billing_anchor_day,
+            createdAt: (subForCreate as any)?.created_at,
+            expiryDate: (subForCreate as any)?.expiry_date,
+            targetYearMonth: req.body?.target_month ? String(req.body.target_month).trim() : null,
+            referenceDate: getTodayPktDateKey(),
+          });
       if (!isValidYmdDate(dueDate)) {
         return res.status(400).json({ success: false, error: 'Valid due_date (YYYY-MM-DD) is required.' });
       }
@@ -828,10 +855,20 @@ export function registerInvoicesPaymentApi(app: Express, primaryDb: SupabaseClie
       const defaultBillingMonth = new Date(Date.UTC(yr || new Date().getUTCFullYear(), Math.max(0, (mo || 1) - 1), 15))
         .toLocaleString('en-US', { month: 'short', year: 'numeric', timeZone: 'UTC' });
 
+      const resolvedCycleDay =
+        Number(req.body?.cycle_day) ||
+        resolveInstallationAnchorDay({
+          installationDate: (subForCreate as any)?.installation_date,
+          billingAnchorDay: (subForCreate as any)?.billing_anchor_day,
+          createdAt: (subForCreate as any)?.created_at,
+          expiryDate: dueDate,
+          fallbackDate: dueDate,
+        });
+
       const insertPayload: Record<string, any> = {
         invoice_no: invoiceNo,
         subscriber_username: subUsername,
-        subscriber_id: req.body?.subscriber_id || null,
+        subscriber_id: req.body?.subscriber_id || (subForCreate as any)?.id || null,
         assigned_agent_id: req.body?.assigned_agent_id || null,
         assigned_agent_name: req.body?.assigned_agent_name || null,
         amount,
@@ -842,7 +879,7 @@ export function registerInvoicesPaymentApi(app: Express, primaryDb: SupabaseClie
         status,
         due_date: dueDate,
         billing_month: req.body?.billing_month ? String(req.body.billing_month).trim() : defaultBillingMonth,
-        cycle_day: Number(req.body?.cycle_day || dueDate.split('-')[2] || 1),
+        cycle_day: resolvedCycleDay,
         package_profile: req.body?.package_profile || req.body?.package_name || undefined,
         package_name: req.body?.package_name || req.body?.package_profile || undefined,
         notes: req.body?.notes ? String(req.body.notes).trim().slice(0, 500) : undefined,
@@ -903,22 +940,20 @@ export function registerInvoicesPaymentApi(app: Express, primaryDb: SupabaseClie
       }
 
       const baseDue = String(sourceInv.due_date || getTodayPktDateKey()).slice(0, 10);
-      const [, , bd] = baseDue.split('-').map(Number);
       const { data: subRow } = await db
         .from('portal_users')
-        .select('billing_cycle_mode, billing_anchor_day')
+        .select('installation_date, created_at, expiry_date, billing_cycle_mode, billing_anchor_day')
         .ilike('username', String(sourceInv.subscriber_username || '').trim().toLowerCase())
         .limit(1)
         .maybeSingle();
-      const isExplicitFixedDay =
-        String((subRow as any)?.billing_cycle_mode || '').toLowerCase() === 'fixed_day';
-      const newDueDate = addOneCalendarMonth(
-        baseDue,
-        isExplicitFixedDay ? Number((subRow as any)?.billing_anchor_day || sourceInv.cycle_day || bd || 1) : undefined
-      );
-      const anchorDay = isExplicitFixedDay
-        ? Math.max(1, Math.min(31, Number((subRow as any)?.billing_anchor_day || sourceInv.cycle_day || bd || 1)))
-        : Number(newDueDate.slice(8, 10)) || bd || 1;
+      const anchorDay = resolveInstallationAnchorDay({
+        installationDate: (subRow as any)?.installation_date,
+        billingAnchorDay: (subRow as any)?.billing_anchor_day || sourceInv.cycle_day,
+        createdAt: (subRow as any)?.created_at,
+        expiryDate: baseDue,
+        fallbackDate: baseDue,
+      });
+      const newDueDate = addOneCalendarMonth(baseDue, anchorDay);
       const [ny, nm] = newDueDate.split('-').map(Number);
       const billingMonthLabel = new Date(Date.UTC(ny, nm - 1, 15)).toLocaleString('en-US', {
         month: 'short',
@@ -1119,7 +1154,12 @@ export async function rollbackSubscriberValidityServer(
   const currentSubExpiry = normalizeToYmd(
     (userRow as any)?.expiry_date || (userRow as any)?.next_billing_date
   );
-  const anchorOverride = (userRow as any)?.billing_anchor_day || inv.cycle_day || undefined;
+  const anchorOverride = resolveInstallationAnchorDay({
+    installationDate: (userRow as any)?.installation_date,
+    billingAnchorDay: (userRow as any)?.billing_anchor_day || inv.cycle_day,
+    createdAt: (userRow as any)?.created_at,
+    expiryDate: currentSubExpiry || inv.due_date,
+  });
 
   const restoredExpiryYmd =
     snapshotPrevExpiry ||
@@ -1144,7 +1184,9 @@ export async function rollbackSubscriberValidityServer(
       ? 'EXPIRED'
       : 'ACTIVE';
   const restoredBillingStatus = shouldBeExpiredOrSuspended ? 'SUSPENDED_EXPIRED' : 'ACTIVE';
-  const restoredDay = Number(restoredExpiryYmd.slice(8, 10)) || 1;
+  const restoredDay = (userRow as any)?.installation_date
+    ? anchorOverride
+    : Number(restoredExpiryYmd.slice(8, 10)) || anchorOverride;
   const restoredExpiryIso = `${restoredExpiryYmd}T14:00:00+05:00`;
 
   if (userRow?.id) {

@@ -4,7 +4,7 @@ import { verifyJwtToken } from './authMiddleware.ts';
 import { resolveStaffPermissions } from '../lib/staffPermissions.ts';
 import type { ResellerScope } from '../lib/resellerEngine.ts';
 import { getTodayPktDateKey, pktYmdToIsoTimestamp } from '../lib/dateFilter.ts';
-import { normalizeToYmd } from '../lib/calendarMonth.ts';
+import { normalizeToYmd, resolveInstallationAnchorDay } from '../lib/calendarMonth.ts';
 import { lookupPackageTariffPrice } from '../lib/packageTariffs.ts';
 import {
   isExpiryOrBlockedProfile,
@@ -323,9 +323,13 @@ export function registerSubscriberPlanApi(app: Express, deps: SubscriberPlanApiD
       const todayYmd = getTodayPktDateKey();
       const expiryRaw = subscriber.expiry_date || subscriber.next_billing_date || null;
       const expiryYmd = normalizeToYmd(expiryRaw);
-      const billingDay =
-        Number(subscriber.billing_anchor_day || subscriber.billing_day || 0) ||
-        (expiryYmd ? Number(expiryYmd.slice(8, 10)) : null);
+      const billingDay = resolveInstallationAnchorDay({
+        installationDate: subscriber.installation_date,
+        billingAnchorDay: subscriber.billing_anchor_day || subscriber.billing_day,
+        createdAt: subscriber.created_at,
+        expiryDate: expiryYmd,
+        fallbackDate: todayYmd,
+      });
 
       const proRata = computeMidCycleProRata({
         currentPackageName,

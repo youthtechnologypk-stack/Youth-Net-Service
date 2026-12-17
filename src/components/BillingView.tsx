@@ -82,7 +82,10 @@ import {
   fetchAutoBillingCronStatus,
   type AutoBillingCronStatus,
 } from '../lib/billingAndNetwork';
-import { previewNextCalendarMonthExpiry } from '../lib/calendarMonth';
+import {
+  previewNextCalendarMonthExpiry,
+  resolveInstallationAnchorDay,
+} from '../lib/calendarMonth';
 import {
   buildLiveMikrotikPlanOptions,
   resolvePreselectedInvoiceProfile,
@@ -604,10 +607,20 @@ export const BillingView: React.FC<BillingViewProps> = ({
           (c.username || '').trim().toLowerCase() ===
           (selectedInvoice.subscriber_username || '').trim().toLowerCase()
       );
+      const installAnchorDay = resolveInstallationAnchorDay({
+        installationDate: (clientForRenewal as any)?.installation_date,
+        billingAnchorDay: (clientForRenewal as any)?.billing_anchor_day,
+        createdAt: (clientForRenewal as any)?.created_at,
+        expiryDate:
+          clientForRenewal?.expiry_date || (clientForRenewal as any)?.next_billing_date,
+        fallbackDate: selectedInvoice.due_date || cleanPaymentYmd,
+      });
       const expectedExactExpiry = previewNextCalendarMonthExpiry({
         currentExpiryRaw:
           clientForRenewal?.expiry_date || (clientForRenewal as any)?.next_billing_date || null,
         referenceDate: cleanPaymentYmd,
+        installationDate: (clientForRenewal as any)?.installation_date || null,
+        anchorDay: installAnchorDay,
         months: 1,
       });
       const renewalAnchorDay = expectedExactExpiry.billingDay;
@@ -1086,12 +1099,22 @@ export const BillingView: React.FC<BillingViewProps> = ({
       }
 
       if (editStatus === 'PAID' && !wasAlreadyPaid) {
+        const editInstallAnchor = resolveInstallationAnchorDay({
+          installationDate: (preEditClient as any)?.installation_date,
+          billingAnchorDay: (preEditClient as any)?.billing_anchor_day,
+          createdAt: (preEditClient as any)?.created_at,
+          expiryDate:
+            preEditClient?.expiry_date || (preEditClient as any)?.next_billing_date,
+          fallbackDate: editDueDate || invoiceToEdit.due_date || cleanEditPayYmd,
+        });
         const exactDue =
           resolvedPaidExpiry ||
           previewNextCalendarMonthExpiry({
             currentExpiryRaw:
               preEditClient?.expiry_date || (preEditClient as any)?.next_billing_date || null,
             referenceDate: cleanEditPayYmd,
+            installationDate: (preEditClient as any)?.installation_date || null,
+            anchorDay: editInstallAnchor,
             months: 1,
           }).expiryYmd;
         resolvedPaidExpiry = exactDue;
@@ -1164,7 +1187,12 @@ export const BillingView: React.FC<BillingViewProps> = ({
                   ...c,
                   expiry_date: `${resolvedPaidExpiry}T14:00:00+05:00`,
                   next_billing_date: resolvedPaidExpiry,
-                  billing_anchor_day: Number(resolvedPaidExpiry.slice(8, 10)) || c.billing_anchor_day,
+                  billing_anchor_day: resolveInstallationAnchorDay({
+                    installationDate: (c as any).installation_date,
+                    billingAnchorDay: c.billing_anchor_day,
+                    createdAt: c.created_at,
+                    expiryDate: resolvedPaidExpiry,
+                  }),
                   account_status: 'ACTIVE',
                   billing_status: 'ACTIVE',
                   is_suspended: false,
@@ -1185,9 +1213,12 @@ export const BillingView: React.FC<BillingViewProps> = ({
                     ? `${rollback.restoredExpiryYmd}T14:00:00+05:00`
                     : null,
                   next_billing_date: rollback.restoredExpiryYmd || null,
-                  billing_anchor_day: rollback.restoredExpiryYmd
-                    ? Number(rollback.restoredExpiryYmd.slice(8, 10)) || c.billing_anchor_day
-                    : c.billing_anchor_day,
+                  billing_anchor_day: resolveInstallationAnchorDay({
+                    installationDate: (c as any).installation_date,
+                    billingAnchorDay: c.billing_anchor_day,
+                    createdAt: c.created_at,
+                    expiryDate: rollback.restoredExpiryYmd || undefined,
+                  }),
                   account_status: (isExpiredAfterRollback
                     ? rollback.restoredStatus === 'SUSPENDED'
                       ? 'SUSPENDED'
@@ -1261,9 +1292,12 @@ export const BillingView: React.FC<BillingViewProps> = ({
                     ? `${rollback.restoredExpiryYmd}T14:00:00+05:00`
                     : null,
                   next_billing_date: rollback.restoredExpiryYmd || null,
-                  billing_anchor_day: rollback.restoredExpiryYmd
-                    ? Number(rollback.restoredExpiryYmd.slice(8, 10)) || c.billing_anchor_day
-                    : c.billing_anchor_day,
+                  billing_anchor_day: resolveInstallationAnchorDay({
+                    installationDate: (c as any).installation_date,
+                    billingAnchorDay: c.billing_anchor_day,
+                    createdAt: c.created_at,
+                    expiryDate: rollback.restoredExpiryYmd || undefined,
+                  }),
                   account_status: (isExpiredAfterRollback
                     ? rollback.restoredStatus === 'SUSPENDED'
                       ? 'SUSPENDED'
@@ -4003,10 +4037,19 @@ export const BillingView: React.FC<BillingViewProps> = ({
                         .trim()
                         .toLowerCase();
                       const subRec = clientByUsername[subKey];
+                      const subAnchor = resolveInstallationAnchorDay({
+                        installationDate: (subRec as any)?.installation_date,
+                        billingAnchorDay: (subRec as any)?.billing_anchor_day,
+                        createdAt: (subRec as any)?.created_at,
+                        expiryDate: subRec?.expiry_date || (subRec as any)?.next_billing_date,
+                        fallbackDate: selectedInvoice.due_date || paymentReceivedDate,
+                      });
                       const previewExp = previewNextCalendarMonthExpiry({
                         currentExpiryRaw:
                           subRec?.expiry_date || (subRec as any)?.next_billing_date || null,
                         referenceDate: paymentReceivedDate,
+                        installationDate: (subRec as any)?.installation_date || null,
+                        anchorDay: subAnchor,
                         months: 1,
                       });
                       return (

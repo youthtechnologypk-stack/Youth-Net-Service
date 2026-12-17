@@ -2318,6 +2318,7 @@ export const ISPProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     const taxAmount = Math.round(basePrice * taxRate);
     const totalAmount = basePrice + taxAmount;
     const nextBillingDate = today;
+    const installAnchorDay = Number(today.slice(8, 10)) || 1;
 
     // Determine assigned field agent
     const assignedAgentObj = agents.find((a) => a.id === (newCustomer as any).assignedAgentId) || agents[0];
@@ -2336,7 +2337,7 @@ export const ISPProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       cnic,
       profile: selectedProfile,
       packagePriceMonthly: basePrice,
-      billingDay: 5,
+      billingDay: installAnchorDay,
       nextBillingDate,
       status: 'expired',
       lastInvoiceNumber: '',
@@ -2359,11 +2360,11 @@ export const ISPProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       localStorage.setItem('youthnet_billing_subscribers', JSON.stringify(updatedBilling));
     } catch {}
 
-    // 5. Generate first initial invoice automatically (INV-[MONTH]-[USERNAME])
+    // 5. Generate first initial invoice automatically (INV-[MONTH]-[USERNAME]) anchored strictly to installation_date
     const monthStr = now.toLocaleString('en-US', { month: 'short' }).toUpperCase();
     const yearStr = now.getFullYear();
     const invoiceNum = `INV-${monthStr}${yearStr}-${username.toUpperCase()}`;
-    const dueDate = new Date(now.getFullYear(), now.getMonth() + 1, 5).toISOString().split('T')[0];
+    const dueDate = today;
     const billingMonthName = now.toLocaleString('default', { month: 'long', year: 'numeric' });
 
     const newAutoInvoice: Invoice = {
@@ -2401,7 +2402,7 @@ export const ISPProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       dueDate,
       status: 'DUE',
       createdDate: today,
-      cycleDay: 5,
+      cycleDay: installAnchorDay,
       subtotal: basePrice,
       taxAmount,
     });
@@ -4580,7 +4581,10 @@ export const ISPProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         amount: Number(newInv.totalAmount) || 0,
         due_date: newInv.dueDate,
         status: (newInv.status || 'unpaid').toUpperCase() === 'PAID' ? 'PAID' : 'DUE',
-        cycle_day: 5,
+        cycle_day:
+          Number(String(newInv.dueDate || '').slice(8, 10)) ||
+          Number(getTodayPktDateKey().slice(8, 10)) ||
+          1,
         created_at: new Date().toISOString(),
       };
       supabase.from('invoices').insert([newInvoicePayload]).then(({ error }) => {

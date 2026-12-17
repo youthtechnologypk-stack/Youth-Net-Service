@@ -637,7 +637,7 @@ export const AddUserModal: React.FC<AddUserModalProps> = ({ isOpen, onClose, onS
                 </div>
                 <div className="flex justify-between">
                   <span className="text-slate-400">Recurring Billing:</span>
-                  <span className="text-emerald-300">Enrolled (1st of Month Cycle)</span>
+                  <span className="text-emerald-300">Enrolled (Install Date Anniversary Cycle)</span>
                 </div>
                 <div className="flex justify-between">
                   <span className="text-slate-400">Optical Infrastructure:</span>

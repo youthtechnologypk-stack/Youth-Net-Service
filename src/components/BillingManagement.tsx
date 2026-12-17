@@ -60,7 +60,11 @@ import {
   shiftBillToNextMonth,
 } from '../lib/billingAndNetwork';
 import { deleteInvoiceApi, updateInvoiceApi, type RollbackSummary } from '../lib/inventoryInvoiceSync';
-import { computeExactCalendarMonthRechargeExpiry } from '../lib/calendarMonth';
+import {
+  computeExactCalendarMonthRechargeExpiry,
+  resolveInstallationAnchorDay,
+  resolveInvoiceDueDateFromInstallation,
+} from '../lib/calendarMonth';
 import { getTodayPktDateKey, toPktDateKey } from '../lib/dateFilter';
 import {
   formatShortGraceDate,
@@ -559,6 +563,19 @@ export const BillingManagement: React.FC<BillingManagementProps> = ({
       if (isResellerSession && !allowedSet?.has(u)) return;
       seen.add(u);
       const pkg = packages?.find((p) => p.id === c.packageId || p.mikrotikProfile === c.packageId);
+      const installYmd = c.installationDate ? String(c.installationDate).slice(0, 10) : null;
+      const subAnchorDay = resolveInstallationAnchorDay({
+        installationDate: installYmd,
+        expiryDate: c.expiryDate,
+        fallbackDate: getTodayPktDateKey(),
+      });
+      const computedNextBilling =
+        (c.expiryDate ? String(c.expiryDate).slice(0, 10) : '') ||
+        resolveInvoiceDueDateFromInstallation({
+          installationDate: installYmd,
+          expiryDate: c.expiryDate,
+          referenceDate: getTodayPktDateKey(),
+        });
       list.push({
         id: `bill-${u}`,
         username: c.pppoeUsername || u,
@@ -571,12 +588,12 @@ export const BillingManagement: React.FC<BillingManagementProps> = ({
         cnic: (c as any).cnic || '',
         profile: pkg?.mikrotikProfile || 'default',
         packagePriceMonthly: pkg?.priceMonthly || 2500,
-        billingDay: 1,
-        nextBillingDate: '2026-12-01',
+        billingDay: subAnchorDay,
+        nextBillingDate: computedNextBilling,
         status: 'active',
         lastInvoiceNumber: `INV-NOV2026-${u.toUpperCase()}`,
         balanceDue: c.balanceDue || 0,
-        createdAt: c.installationDate || '2026-10-30',
+        createdAt: c.installationDate || getTodayPktDateKey(),
       });
     });
 
@@ -857,9 +874,18 @@ export const BillingManagement: React.FC<BillingManagementProps> = ({
       portalSub?.username ||
       (invoice?.customerName && !invoice.customerName.includes(' ') ? invoice.customerName : '');
     const cleanPaidYmd = toPktDateKey(details.paidAt) || getTodayPktDateKey();
+    const installAnchorDay = resolveInstallationAnchorDay({
+      installationDate: portalSub?.installation_date || linkedCust?.installationDate,
+      billingAnchorDay: portalSub?.billing_anchor_day,
+      createdAt: portalSub?.created_at,
+      expiryDate: portalSub?.expiry_date || (portalSub as any)?.next_billing_date || linkedCust?.expiryDate,
+      fallbackDate: invoice.dueDate || cleanPaidYmd,
+    });
     const expectedPaidExact = computeExactCalendarMonthRechargeExpiry({
       currentExpiryRaw: portalSub?.expiry_date || (portalSub as any)?.next_billing_date || linkedCust?.expiryDate || null,
       referenceDate: cleanPaidYmd,
+      installationDate: portalSub?.installation_date || linkedCust?.installationDate || null,
+      anchorDay: installAnchorDay,
       months: 1,
     });
 
@@ -953,7 +979,7 @@ export const BillingManagement: React.FC<BillingManagementProps> = ({
                     ? {
                         due_date: restoreRes.newExpiryIso,
                         next_due_date: restoreRes.newExpiryIso,
-                        cycle_day: Number(restoreRes.newExpiryIso.slice(8, 10)) || expectedPaidExact.billingDay,
+                        cycle_day: installAnchorDay || expectedPaidExact.billingDay,
                       }
                     : {}),
                   ...(restoreRes?.previousExpiryDate
@@ -1019,7 +1045,13 @@ export const BillingManagement: React.FC<BillingManagementProps> = ({
     setShiftingInvoiceId(inv.id);
     setStudioNotice(null);
     try {
-      const dueDay = Number((inv.dueDate || '').split('-')[2]) || new Date().getDate();
+      const dueDay = resolveInstallationAnchorDay({
+        installationDate: portalSub?.installation_date || linkedCust?.installationDate,
+        billingAnchorDay: portalSub?.billing_anchor_day,
+        createdAt: portalSub?.created_at,
+        expiryDate: portalSub?.expiry_date || (portalSub as any)?.next_billing_date,
+        fallbackDate: inv.dueDate || getTodayPktDateKey(),
+      });
       const targetInvoiceRow: SupabaseInvoice = {
         id: inv.id,
         invoice_no: inv.invoiceNumber,
@@ -1028,8 +1060,8 @@ export const BillingManagement: React.FC<BillingManagementProps> = ({
         amount: inv.totalAmount,
         paid_amount: 0,
         status: inv.status === 'overdue' ? 'OVERDUE' : 'DUE',
-        due_date: inv.dueDate || new Date().toISOString().slice(0, 10),
-        cycle_day: portalSub?.billing_anchor_day || dueDay,
+        due_date: inv.dueDate || getTodayPktDateKey(),
+        cycle_day: dueDay,
         shifted_to_next_month: Boolean(inv.shiftedToNextMonth),
       };
 
@@ -2326,10 +2358,10 @@ export const BillingManagement: React.FC<BillingManagementProps> = ({
                           {sub.feederLine && <div className="text-slate-500 text-[10px]">{sub.feederLine}</div>}
                         </td>
                         <td className="py-3 px-4 text-slate-300 font-mono">
-                          Day {sub.billingDay || 1}
+                          Day {sub.billingDay}
                         </td>
                         <td className="py-3 px-4 text-amber-300 font-mono">
-                          {sub.nextBillingDate || '2026-12-01'}
+                          {sub.nextBillingDate || '-'}
                         </td>
                         <td className="py-3 px-4 font-mono text-[11px]">
                           {sub.lastInvoiceNumber ? (

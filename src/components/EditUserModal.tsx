@@ -271,7 +271,7 @@ export const EditUserModal: React.FC<EditUserModalProps> = ({
       if (role === 'CLIENT') {
         try {
           const safeCycleDay = Math.min(31, Math.max(1, Math.round(Number(billingCycleDay) || 1)));
-          const anchorValue = billingCycleMode === 'rolling_31' ? 0 : safeCycleDay;
+          const anchorValue = safeCycleDay;
           const workingPatch: Record<string, any> = {
             ...(linkedCustomerId ? { area: assignedArea || 'Sector G-11' } : {}),
             ...(cleanPackageSpeed

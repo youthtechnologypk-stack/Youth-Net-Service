@@ -31,7 +31,11 @@ import {
   safeInsertInvoiceInSupabase,
   syncSubscriberPackageAndRestoreIfPaid,
 } from '../lib/billingAndNetwork';
-import { computeExactCalendarMonthRechargeExpiry } from '../lib/calendarMonth';
+import {
+  computeExactCalendarMonthRechargeExpiry,
+  resolveInstallationAnchorDay,
+  resolveInvoiceDueDateFromInstallation,
+} from '../lib/calendarMonth';
 import { getTodayPktDateKey, pktYmdToIsoTimestamp } from '../lib/dateFilter';
 import {
   buildLiveMikrotikPlanOptions,
@@ -172,8 +176,8 @@ export const GenerateInvoiceModal: React.FC<GenerateInvoiceModalProps> = ({
     return `INV-${year}${month}-${rand4}`;
   };
 
-  const getSevenDaysLater = () => {
-    return addCalendarMonthDateString(new Date());
+  const getDefaultDueDatePkt = () => {
+    return getTodayPktDateKey();
   };
 
   const getCurrentMonthName = () => {
@@ -186,7 +190,7 @@ export const GenerateInvoiceModal: React.FC<GenerateInvoiceModalProps> = ({
 
     setInvoiceNumber(generateNewInvoiceNumber());
     setBillingMonth(getCurrentMonthName());
-    setDueDate(getSevenDaysLater());
+    setDueDate(getDefaultDueDatePkt());
     setStatus('unpaid');
     setToastMessage(null);
 
@@ -213,7 +217,7 @@ export const GenerateInvoiceModal: React.FC<GenerateInvoiceModalProps> = ({
       supabase
         .from('portal_users')
         .select(
-          'id, username, full_name, phone, original_package_profile, package_name, package_profile_name, package_speed, monthly_fee'
+          'id, username, full_name, phone, installation_date, created_at, billing_anchor_day, expiry_date, next_billing_date, original_package_profile, package_name, package_profile_name, package_speed, monthly_fee'
         )
         .eq('role', 'CLIENT'),
       loadPackageTariffsFromSupabase().catch(() => null),
@@ -240,6 +244,20 @@ export const GenerateInvoiceModal: React.FC<GenerateInvoiceModalProps> = ({
               (c) => String(c.username || '').trim().toLowerCase() === targetUser.trim().toLowerCase()
             ) || null
           : null;
+
+        if (clientMatch || initialSub) {
+          const alignedDue = resolveInvoiceDueDateFromInstallation({
+            installationDate: (clientMatch as any)?.installation_date || (initialSub as any)?.installationDate,
+            billingAnchorDay: (clientMatch as any)?.billing_anchor_day,
+            createdAt: (clientMatch as any)?.created_at || (initialSub as any)?.createdAt,
+            expiryDate:
+              (clientMatch as any)?.expiry_date ||
+              (clientMatch as any)?.next_billing_date ||
+              initialSub?.expiryDate,
+            referenceDate: getTodayPktDateKey(),
+          });
+          setDueDate(alignedDue);
+        }
 
         const preselected = resolvePreselectedInvoiceProfile({
           username: targetUser,
@@ -363,11 +381,26 @@ export const GenerateInvoiceModal: React.FC<GenerateInvoiceModalProps> = ({
     setCustomerName(displayName);
     setCustomerPhone(sub.phone && sub.phone !== '+92 ' ? sub.phone : '+92 300 0000000');
 
-    // Auto-preselect subscriber's exact MikroTik secret profile
+    // Auto-preselect subscriber's exact MikroTik secret profile & installation-date due anchor
     const clientMatch =
       portalClients.find(
         (c) => String(c.username || '').trim().toLowerCase() === (sub.username || '').trim().toLowerCase()
-      ) || null;
+      ) ||
+      allPortalUsers.find(
+        (c) => String(c.username || '').trim().toLowerCase() === (sub.username || '').trim().toLowerCase()
+      ) ||
+      null;
+    const alignedDue = resolveInvoiceDueDateFromInstallation({
+      installationDate: (clientMatch as any)?.installation_date || (sub as any).installationDate,
+      billingAnchorDay: (clientMatch as any)?.billing_anchor_day,
+      createdAt: (clientMatch as any)?.created_at || (sub as any).createdAt,
+      expiryDate:
+        (clientMatch as any)?.expiry_date ||
+        (clientMatch as any)?.next_billing_date ||
+        sub.expiryDate,
+      referenceDate: getTodayPktDateKey(),
+    });
+    setDueDate(alignedDue);
     const preselected = resolvePreselectedInvoiceProfile({
       username: sub.username,
       invoicePackage: sub.profile,
@@ -434,6 +467,16 @@ export const GenerateInvoiceModal: React.FC<GenerateInvoiceModalProps> = ({
 
     const cleanPayYmd = getTodayPktDateKey();
     const paidIso = pktYmdToIsoTimestamp(cleanPayYmd);
+    const subAnchorDay = resolveInstallationAnchorDay({
+      installationDate: (matchedPortalSub as any)?.installation_date,
+      billingAnchorDay: (matchedPortalSub as any)?.billing_anchor_day,
+      createdAt: (matchedPortalSub as any)?.created_at,
+      expiryDate:
+        (matchedPortalSub as any)?.expiry_date ||
+        (matchedPortalSub as any)?.next_billing_date ||
+        selectedSub?.expiryDate,
+      fallbackDate: dueDate || cleanPayYmd,
+    });
     const paidComputedExpiry =
       status === 'paid'
         ? computeExactCalendarMonthRechargeExpiry({
@@ -443,6 +486,8 @@ export const GenerateInvoiceModal: React.FC<GenerateInvoiceModalProps> = ({
               selectedSub?.expiryDate ||
               null,
             referenceDate: cleanPayYmd,
+            installationDate: (matchedPortalSub as any)?.installation_date || null,
+            anchorDay: subAnchorDay,
             months: 1,
           }).expiryYmd
         : dueDate;
@@ -549,9 +594,7 @@ export const GenerateInvoiceModal: React.FC<GenerateInvoiceModalProps> = ({
           ...(status === 'paid' && prePaidExpirySnap ? { previous_expiry_date: prePaidExpirySnap } : {}),
           ...(status === 'paid' && prePaidStatusSnap ? { previous_status: prePaidStatusSnap } : {}),
           status: status === 'paid' ? 'PAID' : 'DUE',
-          cycle_day: paidComputedExpiry
-            ? Number(paidComputedExpiry.split('-')[2]) || new Date().getDate()
-            : new Date().getDate(),
+          cycle_day: subAnchorDay,
           ...(status === 'paid' ? { payment_date: cleanPayYmd, paid_at: paidIso } : { paid_at: null }),
           created_at: new Date().toISOString(),
           ...ownershipStamp,

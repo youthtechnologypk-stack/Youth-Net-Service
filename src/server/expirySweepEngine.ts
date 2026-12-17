@@ -20,7 +20,11 @@ import {
   upsertOrigPkgComment,
 } from '../lib/mikrotikProfileSync';
 import { baileysManager } from './baileysManager';
-import { addOneCalendarMonth } from '../lib/calendarMonth';
+import {
+  addOneCalendarMonth,
+  resolveInstallationAnchorDay,
+  resolveInvoiceDueDateFromInstallation,
+} from '../lib/calendarMonth';
 import { computeSubscriberPreviousArrears } from '../lib/billingArrears';
 import {
   buildScheduledAndCreditPermissionsPatch,
@@ -1161,22 +1165,46 @@ function resolveUpcomingDueYmdForSubscriber(
   todayUtcMs: number
 ): string | null {
   const directExpiry = extractYmdString(sub.expiry_date || sub.next_billing_date);
-  if (directExpiry) return directExpiry;
-
+  const hasInstallDate = Boolean(extractYmdString(sub.installation_date));
   const rawBillingDay = Number(sub.billing_day ?? sub.billing_anchor_day ?? 0);
-  if (!Number.isFinite(rawBillingDay) || rawBillingDay < 1 || rawBillingDay > 31) {
+
+  if (directExpiry) {
+    if (hasInstallDate) {
+      return resolveInvoiceDueDateFromInstallation({
+        installationDate: sub.installation_date,
+        billingAnchorDay: rawBillingDay || undefined,
+        createdAt: sub.created_at,
+        expiryDate: directExpiry,
+        targetYearMonth: directExpiry.slice(0, 7),
+        referenceDate: todayYmd,
+      });
+    }
+    return directExpiry;
+  }
+
+  if (!hasInstallDate && (!Number.isFinite(rawBillingDay) || rawBillingDay < 1 || rawBillingDay > 31)) {
     return null;
   }
-  const [ty, tm] = todayYmd.split('-').map(Number);
-  const daysInThisMonth = new Date(Date.UTC(ty, tm, 0)).getUTCDate();
-  const clampedThis = Math.min(Math.round(rawBillingDay), daysInThisMonth);
-  const candidateThis = `${ty}-${String(tm).padStart(2, '0')}-${String(clampedThis).padStart(2, '0')}`;
+
+  const anchorDay = resolveInstallationAnchorDay({
+    installationDate: sub.installation_date,
+    billingAnchorDay: rawBillingDay || undefined,
+    createdAt: sub.created_at,
+    fallbackDate: todayYmd,
+  });
+  const candidateThis = resolveInvoiceDueDateFromInstallation({
+    installationDate: sub.installation_date,
+    billingAnchorDay: anchorDay,
+    createdAt: sub.created_at,
+    targetYearMonth: todayYmd.slice(0, 7),
+    referenceDate: todayYmd,
+  });
   const candidateThisMs = ymdToUtcMs(candidateThis);
   if (candidateThisMs !== null && candidateThisMs >= todayUtcMs - 3 * 86_400_000) {
     return candidateThis;
   }
 
-  return addOneCalendarMonth(candidateThis, Math.round(rawBillingDay));
+  return addOneCalendarMonth(candidateThis, anchorDay);
 }
 
 async function safeInsertDueInvoiceServer(
@@ -1478,13 +1506,21 @@ export async function runAutoBillingCycle(options?: {
       const compactYm = expiryYmd.slice(0, 7).replace('-', '');
       const invoiceNo = `INV-${compactYm}-${Math.floor(1000 + Math.random() * 9000)}`;
       const anchorDay = computeBillingAnchorDay(sub as any);
+      const invoiceDueYmd = resolveInvoiceDueDateFromInstallation({
+        installationDate: sub.installation_date,
+        billingAnchorDay: anchorDay,
+        createdAt: sub.created_at,
+        expiryDate: expiryYmd,
+        targetYearMonth: expiryYmd.slice(0, 7),
+        referenceDate: todayYmd,
+      });
       const subTenantId = String(sub.tenant_id || cleanTenantFilter || 'youth-net').trim().toLowerCase();
 
       const { previousArrears } = computeSubscriberPreviousArrears({
         subscriberUsername: uname,
         invoices: openInvoicesByUser.get(uname) || [],
         excludeInvoiceNo: invoiceNo,
-        targetDueDateYmd: expiryYmd,
+        targetDueDateYmd: invoiceDueYmd,
       });
 
       const noteParts: string[] = [];
@@ -1518,7 +1554,7 @@ export async function runAutoBillingCycle(options?: {
         ...(finalPayable === 0 && creditApplied > 0
           ? { payment_date: todayYmd, paid_at: nowIso }
           : {}),
-        due_date: expiryYmd,
+        due_date: invoiceDueYmd,
         cycle_day: anchorDay,
         package_profile: pkgName,
         package_name: pkgName,
@@ -1585,7 +1621,7 @@ export async function runAutoBillingCycle(options?: {
               amountDue: finalPayable,
               totalAmount: finalPayable,
               previousUnpaidBalance: previousArrears,
-              dueDate: expiryYmd,
+              dueDate: invoiceDueYmd,
               expiryDate: expiryYmd,
               daysRemaining: Math.max(0, daysUntilExpiry),
             },

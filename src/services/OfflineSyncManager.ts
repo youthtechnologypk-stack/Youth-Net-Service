@@ -8,7 +8,10 @@ import {
   restoreSubscriberOnInvoicePaid,
   safeUpdateInvoiceInSupabase,
 } from '../lib/billingAndNetwork';
-import { computeExactCalendarMonthRechargeExpiry } from '../lib/calendarMonth';
+import {
+  computeExactCalendarMonthRechargeExpiry,
+  resolveInstallationAnchorDay,
+} from '../lib/calendarMonth';
 import { sqliteOfflineAdapter } from '../lib/sqliteOfflineAdapter';
 import { normalizePaymentTransactionMode } from '../lib/ledgerCanonical';
 import { getTodayPktDateKey, toPktDateKey } from '../lib/dateFilter';
@@ -543,6 +546,25 @@ class OfflineSyncManager {
             let prevStatusSnap: string | null = null;
 
             if (newStatus === 'PAID') {
+              let subSnap: Record<string, any> | null = null;
+              try {
+                const { data } = await supabase
+                  .from('portal_users')
+                  .select('installation_date, created_at, billing_anchor_day, expiry_date, next_billing_date')
+                  .ilike('username', p.subscriberUsername.trim().toLowerCase())
+                  .limit(1)
+                  .maybeSingle();
+                subSnap = (data as Record<string, any>) || null;
+              } catch {}
+
+              const installAnchorDay = resolveInstallationAnchorDay({
+                installationDate: subSnap?.installation_date,
+                billingAnchorDay: subSnap?.billing_anchor_day,
+                createdAt: subSnap?.created_at,
+                expiryDate: subSnap?.expiry_date || subSnap?.next_billing_date || liveInv?.due_date,
+                fallbackDate: payYmd,
+              });
+
               const restoreRes = await restoreSubscriberOnInvoicePaid(p.subscriberUsername, {
                 triggeredBy: 'AGENT_PAYMENT_SYNC',
                 performedBy: p.agentName || 'Field Agent (Offline Sync)',
@@ -557,10 +579,14 @@ class OfflineSyncManager {
               resolvedNextDueYmd =
                 restoreRes.newExpiryIso ||
                 computeExactCalendarMonthRechargeExpiry({
+                  currentExpiryRaw:
+                    subSnap?.expiry_date || subSnap?.next_billing_date || liveInv?.due_date || null,
                   referenceDate: payYmd,
+                  installationDate: subSnap?.installation_date || null,
+                  anchorDay: installAnchorDay,
                   months: 1,
                 }).expiryYmd;
-              payDay = Number(resolvedNextDueYmd.slice(8, 10)) || payDay;
+              payDay = installAnchorDay || Number(resolvedNextDueYmd.slice(8, 10)) || payDay;
             }
 
             const invoiceUpdateData: Partial<SupabaseInvoice> & Record<string, any> = {

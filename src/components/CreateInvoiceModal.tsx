@@ -67,6 +67,8 @@ import {
   addOneCalendarMonth,
   computeExactCalendarMonthRechargeExpiry,
   previewNextCalendarMonthExpiry,
+  resolveInstallationAnchorDay,
+  resolveInvoiceDueDateFromInstallation,
 } from '../lib/calendarMonth';
 import {
   buildScheduledAndCreditPermissionsPatch,
@@ -107,26 +109,17 @@ export const resolvePackageRate = (profileOrSpeed?: string, monthlyFee?: number)
   return lookupPackageTariffPrice(profileOrSpeed).pricePkr;
 };
 
-function addDaysYmd(base: Date | string, days: number): string {
-  let d: Date;
-  if (typeof base === 'string') {
-    const clean = base.trim().slice(0, 10);
-    d = /^\d{4}-\d{2}-\d{2}$/.test(clean) ? new Date(`${clean}T12:00:00Z`) : new Date(base);
-  } else {
-    d = new Date(base.getTime());
-  }
-  if (Number.isNaN(d.getTime())) d = new Date();
-  d.setUTCDate(d.getUTCDate() + days);
-  return d.toISOString().slice(0, 10);
-}
-
 function computeRechargedCalendarMonthExpiry(
   currentExpiryRaw?: string | null,
-  paymentDateRaw?: string | null
+  paymentDateRaw?: string | null,
+  installationDate?: string | null,
+  anchorDay?: number | null
 ): string {
   return computeExactCalendarMonthRechargeExpiry({
     currentExpiryRaw,
     referenceDate: paymentDateRaw || getTodayPktDateKey(),
+    installationDate,
+    anchorDay,
     months: 1,
   }).expiryYmd;
 }
@@ -150,13 +143,13 @@ export const CreateInvoiceModal: React.FC<CreateInvoiceModalProps> = ({
   const lockedSubscriber = defaultSubscriberUsername || defaultCustomerId || '';
   const isLocked = Boolean(lockedSubscriber);
 
-  // Form states - default Due Date = Current Date + 3 days (editable)
+  // Form states - default Due Date = Subscriber installation_date anchor in current PKT month (fallback today PKT)
   const [selectedSubscriberUsername, setSelectedSubscriberUsername] = useState<string>(lockedSubscriber);
   const [selectedPackageProfile, setSelectedPackageProfile] = useState<string>('');
   const [baseRate, setBaseRate] = useState<number | string>(2000);
   const [discountAmount, setDiscountAmount] = useState<number | string>(0);
-  const [anchorDay, setAnchorDay] = useState<number>(() => new Date().getDate());
-  const [dueDate, setDueDate] = useState<string>(() => addDaysYmd(new Date(), 3));
+  const [anchorDay, setAnchorDay] = useState<number>(() => Number(getTodayPktDateKey().slice(8, 10)) || 1);
+  const [dueDate, setDueDate] = useState<string>(() => getTodayPktDateKey());
   const [initialStatus, setInitialStatus] = useState<'DUE' | 'PAID'>('DUE');
   const [paymentReceivedDate, setPaymentReceivedDate] = useState<string>(() => getTodayPktDateKey());
   const [paymentMethod, setPaymentMethod] = useState<string>('Cash');
@@ -377,6 +370,23 @@ export const CreateInvoiceModal: React.FC<CreateInvoiceModalProps> = ({
           mikrotikProfiles: fetchedProfiles,
         });
         if (clientMatch) {
+          const todayPkt = getTodayPktDateKey();
+          const subAnchor = resolveInstallationAnchorDay({
+            installationDate: (clientMatch as any).installation_date,
+            billingAnchorDay: (clientMatch as any).billing_anchor_day,
+            createdAt: (clientMatch as any).created_at,
+            expiryDate: (clientMatch as any).expiry_date || (clientMatch as any).next_billing_date,
+            fallbackDate: todayPkt,
+          });
+          const alignedDue = resolveInvoiceDueDateFromInstallation({
+            installationDate: (clientMatch as any).installation_date,
+            billingAnchorDay: (clientMatch as any).billing_anchor_day,
+            createdAt: (clientMatch as any).created_at,
+            expiryDate: (clientMatch as any).expiry_date || (clientMatch as any).next_billing_date,
+            referenceDate: todayPkt,
+          });
+          setAnchorDay(subAnchor);
+          setDueDate(alignedDue);
           const subDiscount = resolveSubscriberDiscountAmount(clientMatch as any);
           setDiscountAmount(subDiscount);
           const subBase =
@@ -444,9 +454,37 @@ export const CreateInvoiceModal: React.FC<CreateInvoiceModalProps> = ({
 
       let schedPlan: string | null = null;
       let schedRate: number | null = null;
-      if (data) {
-        const subAnchor = computeBillingAnchorDay(data as any);
+      const todayPkt = getTodayPktDateKey();
+      const matchedFallbackClient =
+        data ||
+        portalClients.find((c) => String(c.username || '').trim().toLowerCase() === clean) ||
+        null;
+      if (matchedFallbackClient) {
+        const subAnchor = resolveInstallationAnchorDay({
+          installationDate: (matchedFallbackClient as any).installation_date,
+          billingAnchorDay: (matchedFallbackClient as any).billing_anchor_day,
+          createdAt: (matchedFallbackClient as any).created_at,
+          expiryDate:
+            (matchedFallbackClient as any).expiry_date ||
+            (matchedFallbackClient as any).next_billing_date,
+          fallbackDate: todayPkt,
+        });
+        const alignedDue = resolveInvoiceDueDateFromInstallation({
+          installationDate: (matchedFallbackClient as any).installation_date,
+          billingAnchorDay: (matchedFallbackClient as any).billing_anchor_day,
+          createdAt: (matchedFallbackClient as any).created_at,
+          expiryDate:
+            (matchedFallbackClient as any).expiry_date ||
+            (matchedFallbackClient as any).next_billing_date,
+          referenceDate: todayPkt,
+        });
         setAnchorDay(subAnchor);
+        setDueDate(alignedDue);
+      } else {
+        setAnchorDay(Number(todayPkt.slice(8, 10)) || 1);
+        setDueDate(todayPkt);
+      }
+      if (data) {
         setDiscountAmount(resolveSubscriberDiscountAmount(data as any));
         schedPlan = readSubscriberScheduledPlan(data as any);
         schedRate = readSubscriberScheduledPlanRate(data as any);
@@ -531,7 +569,7 @@ export const CreateInvoiceModal: React.FC<CreateInvoiceModalProps> = ({
       setToastMessage(null);
       setErrorMessage(null);
       setIsSubmitting(false);
-      setDueDate(addDaysYmd(new Date(), 3));
+      setDueDate(getTodayPktDateKey());
       setInitialStatus('DUE');
       setPaymentReceivedDate(getTodayPktDateKey());
       setPaymentMethod('Cash');
@@ -722,9 +760,19 @@ export const CreateInvoiceModal: React.FC<CreateInvoiceModalProps> = ({
             .toUpperCase()
         : null;
 
+      const subAnchorDay = resolveInstallationAnchorDay({
+        installationDate: (matchedClient as any)?.installation_date,
+        billingAnchorDay: (matchedClient as any)?.billing_anchor_day,
+        createdAt: (matchedClient as any)?.created_at,
+        expiryDate: (matchedClient as any)?.expiry_date || (matchedClient as any)?.next_billing_date,
+        fallbackDate: dueDate || cleanPayYmd,
+      });
+
       let paidComputedExpiry = computeRechargedCalendarMonthExpiry(
         matchedClient?.expiry_date || (matchedClient as any)?.next_billing_date || null,
-        cleanPayYmd
+        cleanPayYmd,
+        (matchedClient as any)?.installation_date || null,
+        subAnchorDay
       );
 
       // 3. Exact database schema payload - net payable + base/discount breakdown
@@ -744,7 +792,7 @@ export const CreateInvoiceModal: React.FC<CreateInvoiceModalProps> = ({
         ...(isInitiallyPaid ? { next_due_date: paidComputedExpiry } : {}),
         ...(isInitiallyPaid && prePaidExpirySnap ? { previous_expiry_date: prePaidExpirySnap } : {}),
         ...(isInitiallyPaid && prePaidStatusSnap ? { previous_status: prePaidStatusSnap } : {}),
-        cycle_day: isInitiallyPaid ? Number(paidComputedExpiry.slice(8, 10)) || anchorDay : anchorDay,
+        cycle_day: subAnchorDay || anchorDay,
         ...(isInitiallyPaid ? { payment_date: cleanPayYmd, paid_at: paidIso } : {}),
         ...(ownershipStamp.dealer_id ? { dealer_id: ownershipStamp.dealer_id } : {}),
         ...(ownershipStamp.sub_dealer_id ? { sub_dealer_id: ownershipStamp.sub_dealer_id } : {}),
@@ -828,7 +876,7 @@ export const CreateInvoiceModal: React.FC<CreateInvoiceModalProps> = ({
               })
             : undefined;
 
-        const paidAnchorDay = Number(paidComputedExpiry.slice(8, 10)) || anchorDay;
+        const paidAnchorDay = subAnchorDay || Number(paidComputedExpiry.slice(8, 10)) || anchorDay;
         const subPatch: Record<string, any> = {
           monthly_fee: numBaseAmount,
           package_rate: numBaseAmount,
@@ -1312,10 +1360,19 @@ export const CreateInvoiceModal: React.FC<CreateInvoiceModalProps> = ({
                   const subObj = portalClients.find(
                     (c) => String(c.username || '').trim().toLowerCase() === activeSub
                   );
+                  const subAnchorPreview = resolveInstallationAnchorDay({
+                    installationDate: (subObj as any)?.installation_date,
+                    billingAnchorDay: (subObj as any)?.billing_anchor_day,
+                    createdAt: (subObj as any)?.created_at,
+                    expiryDate: subObj?.expiry_date || (subObj as any)?.next_billing_date,
+                    fallbackDate: dueDate || paymentReceivedDate,
+                  });
                   const previewExp = previewNextCalendarMonthExpiry({
                     currentExpiryRaw:
                       subObj?.expiry_date || (subObj as any)?.next_billing_date || null,
                     referenceDate: paymentReceivedDate,
+                    installationDate: (subObj as any)?.installation_date || null,
+                    anchorDay: subAnchorPreview,
                     months: 1,
                   });
                   return (

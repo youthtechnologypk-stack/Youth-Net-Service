@@ -2,7 +2,10 @@ import { buildPortalAuthHeaders } from './whatsappRouting';
 import { supabase } from '../services/supabaseClient';
 import { getTodayPktDateKey, isValidYmdDate, pktYmdToIsoTimestamp } from './dateFilter';
 import { normalizePaymentTransactionMode } from './ledgerCanonical';
-import { computeExactCalendarMonthRechargeExpiry } from './calendarMonth';
+import {
+  computeExactCalendarMonthRechargeExpiry,
+  resolveInstallationAnchorDay,
+} from './calendarMonth';
 
 export interface RecordInvoicePaymentInput {
   invoiceId: string;
@@ -121,14 +124,23 @@ export async function recordInvoicePaymentViaApi(input: RecordInvoicePaymentInpu
     const { data: subRow } = uname
       ? await supabase
           .from('portal_users')
-          .select('expiry_date, next_billing_date')
+          .select('installation_date, created_at, billing_anchor_day, expiry_date, next_billing_date')
           .ilike('username', uname)
           .limit(1)
           .maybeSingle()
       : { data: null };
+    const anchorDay = resolveInstallationAnchorDay({
+      installationDate: (subRow as any)?.installation_date,
+      billingAnchorDay: (subRow as any)?.billing_anchor_day || existing.cycle_day,
+      createdAt: (subRow as any)?.created_at,
+      expiryDate: (subRow as any)?.expiry_date || (subRow as any)?.next_billing_date || existing.due_date,
+      fallbackDate: cleanYmd,
+    });
     resolvedNextDueYmd = computeExactCalendarMonthRechargeExpiry({
       currentExpiryRaw: (subRow as any)?.expiry_date || (subRow as any)?.next_billing_date || null,
       referenceDate: cleanYmd,
+      installationDate: (subRow as any)?.installation_date || null,
+      anchorDay,
       months: 1,
     }).expiryYmd;
   }

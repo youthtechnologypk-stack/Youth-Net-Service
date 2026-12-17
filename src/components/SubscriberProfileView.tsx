@@ -118,6 +118,8 @@ import {
   computeCalendarMonthRenewalExpiry,
   computeExactCalendarMonthRechargeExpiry,
   previewNextCalendarMonthExpiry,
+  resolveInstallationAnchorDay,
+  resolveInvoiceDueDateFromInstallation,
 } from '../lib/calendarMonth';
 import { isMissingTableOrColumnError } from '../lib/expiryUtils';
 import { getStoredToken, getStoredUser } from '../lib/auth';
@@ -1266,7 +1268,7 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
         ...baseUpdatePayload,
         net_balance: Number(editForm.monthlyFee),
         billing_cycle_mode: selectedCycleMode,
-        billing_anchor_day: selectedCycleMode === 'rolling_31' ? 0 : anchorDay,
+        billing_anchor_day: anchorDay,
         next_billing_date: nextBillingDate,
         permissions: updatedPerms as any,
       };
@@ -1372,9 +1374,12 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
           const newAmount = Number(unpaidInv.amount) + totalCharge;
           await supabase.from('invoices').update({ amount: newAmount }).eq('id', unpaidInv.id);
         } else {
+          const matAnchor = computeBillingAnchorDay(user || {});
           const exactMatDue = computeExactCalendarMonthRechargeExpiry({
             currentExpiryRaw: user?.expiry_date || (user as any)?.next_billing_date || null,
             referenceDate: getTodayPktDateKey(),
+            installationDate: user?.installation_date || null,
+            anchorDay: matAnchor,
             months: 1,
           });
           const anchorDay = exactMatDue.billingDay;
@@ -1496,6 +1501,8 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
     const defaultExpiry = computeExactCalendarMonthRechargeExpiry({
       currentExpiryRaw: user?.expiry_date || (user as any)?.next_billing_date || null,
       referenceDate: getTodayPktDateKey(),
+      installationDate: user?.installation_date || null,
+      anchorDay: computeBillingAnchorDay(user || {}),
       months: 1,
     }).expiryYmd;
     setManualRechargeCustomDate(defaultExpiry);
@@ -1509,6 +1516,8 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
       presetYmd = computeExactCalendarMonthRechargeExpiry({
         currentExpiryRaw: user?.expiry_date || (user as any)?.next_billing_date || null,
         referenceDate: getTodayPktDateKey(),
+        installationDate: user?.installation_date || null,
+        anchorDay: computeBillingAnchorDay(user || {}),
         months: opts.months,
       }).expiryYmd;
     } else {
@@ -1611,6 +1620,8 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
       const exactPayCalc = computeExactCalendarMonthRechargeExpiry({
         currentExpiryRaw: user?.expiry_date || (user as any)?.next_billing_date || null,
         referenceDate: cleanPayYmd,
+        installationDate: user?.installation_date || null,
+        anchorDay: computeBillingAnchorDay(user || {}),
         months: 1,
       });
       const anchorDay = exactPayCalc.billingDay;
@@ -1958,6 +1969,8 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
           computeExactCalendarMonthRechargeExpiry({
             currentExpiryRaw: user?.expiry_date || (user as any)?.next_billing_date || null,
             referenceDate: cleanEditPayYmd,
+            installationDate: user?.installation_date || null,
+            anchorDay: computeBillingAnchorDay(user || {}),
             months: 1,
           }).expiryYmd;
         if (restoreRes.validitySummary) {
@@ -2024,7 +2037,12 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
                 ...prev,
                 expiry_date: `${paidDueYmd}T14:00:00+05:00`,
                 next_billing_date: paidDueYmd,
-                billing_anchor_day: Number(paidDueYmd.slice(8, 10)) || prev.billing_anchor_day,
+                billing_anchor_day: resolveInstallationAnchorDay({
+                  installationDate: prev.installation_date,
+                  billingAnchorDay: prev.billing_anchor_day,
+                  createdAt: prev.created_at,
+                  expiryDate: paidDueYmd,
+                }),
                 account_status: 'ACTIVE',
                 billing_status: 'ACTIVE',
                 is_suspended: false,
@@ -2042,9 +2060,12 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
                   ? `${rollback.restoredExpiryYmd}T14:00:00+05:00`
                   : null,
                 next_billing_date: rollback.restoredExpiryYmd || null,
-                billing_anchor_day: rollback.restoredExpiryYmd
-                  ? Number(rollback.restoredExpiryYmd.slice(8, 10)) || prev.billing_anchor_day
-                  : prev.billing_anchor_day,
+                billing_anchor_day: resolveInstallationAnchorDay({
+                  installationDate: prev.installation_date,
+                  billingAnchorDay: prev.billing_anchor_day,
+                  createdAt: prev.created_at,
+                  expiryDate: rollback.restoredExpiryYmd || undefined,
+                }),
                 account_status: (isExpiredAfterRollback
                   ? rollback.restoredStatus === 'SUSPENDED'
                     ? 'SUSPENDED'
@@ -2123,9 +2144,12 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
                   ? `${rollback.restoredExpiryYmd}T14:00:00+05:00`
                   : null,
                 next_billing_date: rollback.restoredExpiryYmd || null,
-                billing_anchor_day: rollback.restoredExpiryYmd
-                  ? Number(rollback.restoredExpiryYmd.slice(8, 10)) || prev.billing_anchor_day
-                  : prev.billing_anchor_day,
+                billing_anchor_day: resolveInstallationAnchorDay({
+                  installationDate: prev.installation_date,
+                  billingAnchorDay: prev.billing_anchor_day,
+                  createdAt: prev.created_at,
+                  expiryDate: rollback.restoredExpiryYmd || undefined,
+                }),
                 account_status: (isExpiredAfterRollback
                   ? rollback.restoredStatus === 'SUSPENDED'
                     ? 'SUSPENDED'
@@ -2428,18 +2452,19 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
               <span className="text-cyan-400 font-bold text-right">
                 {(() => {
                   const cycle = resolveSubscriberBillingCycle(user || {});
+                  const anchorOrd = formatOrdinalDay(cycle.cycleDay);
                   const cycleTag =
                     cycle.mode === 'rolling_31'
-                      ? 'Calendar Month (+1M)'
-                      : `Fixed ${formatOrdinalDay(cycle.cycleDay)}`;
+                      ? `Install Anchor (${anchorOrd} · +1M)`
+                      : `Fixed ${anchorOrd}`;
                   const nextDue =
                     extractYmdString(user?.expiry_date || user?.next_billing_date) ||
-                    computeExactCalendarMonthRechargeExpiry({
-                      referenceDate:
-                        extractYmdString(user?.installation_date || user?.created_at) ||
-                        getTodayPktDateKey(),
-                      months: 1,
-                    }).expiryYmd;
+                    resolveInvoiceDueDateFromInstallation({
+                      installationDate: user?.installation_date,
+                      billingAnchorDay: user?.billing_anchor_day,
+                      createdAt: user?.created_at,
+                      referenceDate: getTodayPktDateKey(),
+                    });
                   return `${cycleTag} • Valid/Due: ${nextDue}`;
                 })()}
               </span>
@@ -4881,6 +4906,8 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
                       currentExpiryRaw:
                         user?.expiry_date || (user as any)?.next_billing_date || null,
                       referenceDate: paymentDateInput,
+                      installationDate: user?.installation_date || null,
+                      anchorDay: computeBillingAnchorDay(user || {}),
                       months: 1,
                     });
                     return (
@@ -5595,6 +5622,8 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
                       currentExpiryRaw:
                         user?.expiry_date || (user as any)?.next_billing_date || null,
                       referenceDate: getTodayPktDateKey(),
+                      installationDate: user?.installation_date || null,
+                      anchorDay: computeBillingAnchorDay(user || {}),
                       months: 1,
                     });
                     const displayExpiry = manualRechargeCustomDate || oneMonthPreview.expiryYmd;
