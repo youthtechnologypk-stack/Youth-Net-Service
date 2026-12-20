@@ -12,6 +12,7 @@ import {
   FileText,
   DollarSign,
   Download,
+  FileSpreadsheet,
   FastForward,
   Printer,
   X,
@@ -67,6 +68,10 @@ import {
   recordInvoicePaymentViaApi,
   updatePaymentReceivedDateViaApi,
 } from '../lib/invoicePaymentClient';
+import {
+  BillingExcelExportMode,
+  exportBillingWorkbookToExcel,
+} from '../lib/billingExcelExport';
 import {
   restoreSubscriberOnInvoicePaid,
   enforce31DayAutoExpiry,
@@ -210,10 +215,25 @@ export const BillingView: React.FC<BillingViewProps> = ({
   } | null>(null);
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const [searchTerm, setSearchTerm] = useState<string>('');
+  const [areaFilter, setAreaFilter] = useState<string>('ALL');
+  const [agentFilter, setAgentFilter] = useState<string>('ALL');
   const [statusFilter, setStatusFilter] = useState<'ALL' | 'DUE' | 'PARTIAL' | 'PAID' | 'OVERDUE' | 'GRACE'>('ALL');
   const [shiftingInvoiceId, setShiftingInvoiceId] = useState<string | null>(null);
   const [dateFilter, setDateFilter] = useState<DateFilterState>(() => createDefaultDateFilter('day'));
   const [actionNotice, setActionNotice] = useState<string | null>(null);
+  const [isExportMenuOpen, setIsExportMenuOpen] = useState<boolean>(false);
+  const exportMenuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!isExportMenuOpen) return;
+    const handleClickOutside = (ev: MouseEvent) => {
+      if (exportMenuRef.current && !exportMenuRef.current.contains(ev.target as Node)) {
+        setIsExportMenuOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handleClickOutside);
+    return () => document.removeEventListener('mousedown', handleClickOutside);
+  }, [isExportMenuOpen]);
 
   // Modal States
   const [isGenerateModalOpen, setIsGenerateModalOpen] = useState<boolean>(false);
@@ -1537,13 +1557,89 @@ export const BillingView: React.FC<BillingViewProps> = ({
     adminDealerSelection.mode,
   ]);
 
+  const availableAreas = useMemo(() => {
+    const areaSet = new Set<string>();
+    for (const inv of dateFilteredInvoices) {
+      const c = clientByUsername[(inv?.subscriber_username || '').trim().toLowerCase()];
+      const area = String(c?.area || '').trim();
+      if (area) areaSet.add(area);
+    }
+    for (const c of scopedPortalClients) {
+      const area = String(c?.area || '').trim();
+      if (area) areaSet.add(area);
+    }
+    return Array.from(areaSet).sort((a, b) => a.localeCompare(b));
+  }, [dateFilteredInvoices, scopedPortalClients, clientByUsername]);
+
+  const availableAgentOptions = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const ag of scopedPortalAgents) {
+      if (ag?.id) map.set(ag.id, ag.full_name || ag.username);
+    }
+    for (const inv of dateFilteredInvoices) {
+      const aid = String(inv?.assigned_agent_id || '').trim();
+      const aname = String(inv?.assigned_agent_name || '').trim();
+      if (aid && !map.has(aid)) {
+        map.set(aid, aname || aid);
+      } else if (!aid && aname && !map.has(`name:${aname.toLowerCase()}`)) {
+        map.set(`name:${aname.toLowerCase()}`, aname);
+      }
+    }
+    return Array.from(map.entries())
+      .map(([value, label]) => ({ value, label }))
+      .sort((a, b) => a.label.localeCompare(b.label));
+  }, [scopedPortalAgents, dateFilteredInvoices]);
+
+  // Period + Owner + Area + Agent + Search filtered invoices (shared by status counts and Excel export)
+  const periodAndSearchFilteredInvoices = useMemo(() => {
+    const searchClean = (searchTerm || '').trim().toLowerCase();
+    return dateFilteredInvoices.filter((inv) => {
+      const client = clientByUsername[(inv?.subscriber_username || '').trim().toLowerCase()] || null;
+      const clientName = String(client?.full_name || '').toLowerCase();
+      const clientPhone = String(client?.phone || '').toLowerCase();
+      const clientArea = String(client?.area || '').trim();
+      const clientAreaLower = clientArea.toLowerCase();
+
+      const matchSearch =
+        !searchClean ||
+        (inv?.invoice_no || '').toLowerCase().includes(searchClean) ||
+        (inv?.subscriber_username || '').toLowerCase().includes(searchClean) ||
+        clientName.includes(searchClean) ||
+        clientPhone.includes(searchClean) ||
+        clientAreaLower.includes(searchClean) ||
+        Boolean(inv?.assigned_agent_name && (inv.assigned_agent_name || '').toLowerCase().includes(searchClean));
+
+      const matchArea =
+        areaFilter === 'ALL' || clientAreaLower === areaFilter.trim().toLowerCase();
+
+      let matchAgent = true;
+      if (agentFilter === 'UNASSIGNED') {
+        matchAgent = !inv?.assigned_agent_id && !String(inv?.assigned_agent_name || '').trim();
+      } else if (agentFilter !== 'ALL') {
+        if (agentFilter.startsWith('name:')) {
+          const targetName = agentFilter.slice(5);
+          matchAgent = String(inv?.assigned_agent_name || '').trim().toLowerCase() === targetName;
+        } else {
+          const targetLabel =
+            availableAgentOptions.find((o) => o.value === agentFilter)?.label.toLowerCase() || '';
+          matchAgent =
+            String(inv?.assigned_agent_id || '') === agentFilter ||
+            (Boolean(targetLabel) &&
+              String(inv?.assigned_agent_name || '').trim().toLowerCase() === targetLabel);
+        }
+      }
+
+      return matchSearch && matchArea && matchAgent;
+    });
+  }, [dateFilteredInvoices, searchTerm, areaFilter, agentFilter, clientByUsername, availableAgentOptions]);
+
   const invoiceStatusCounts = useMemo(() => {
     let due = 0;
     let partial = 0;
     let paid = 0;
     let overdue = 0;
     let grace = 0;
-    for (const inv of dateFilteredInvoices) {
+    for (const inv of periodAndSearchFilteredInvoices) {
       const balanceDue = Math.max(0, (Number(inv?.amount) || 0) - (Number(inv?.paid_amount) || 0));
       const displayStatus = balanceDue === 0 ? 'PAID' : (inv?.status || 'DUE').toUpperCase();
       const client = clientByUsername[(inv?.subscriber_username || '').trim().toLowerCase()] || null;
@@ -1568,52 +1664,89 @@ export const BillingView: React.FC<BillingViewProps> = ({
       }
     }
     return {
-      all: dateFilteredInvoices.length,
+      all: periodAndSearchFilteredInvoices.length,
       due,
       partial,
       paid,
       overdue,
       grace,
     };
-  }, [dateFilteredInvoices, clientByUsername]);
+  }, [periodAndSearchFilteredInvoices, clientByUsername]);
 
-  // Filtered Invoices (Date + Search + Status)
+  // Filtered Invoices (Date + Owner + Area + Agent + Search + Status)
   const filteredInvoices = useMemo(() => {
-    const searchClean = (searchTerm || '').trim().toLowerCase();
-    return dateFilteredInvoices.filter((inv) => {
-      const matchSearch =
-        !searchClean ||
-        (inv?.invoice_no || '').toLowerCase().includes(searchClean) ||
-        (inv?.subscriber_username || '').toLowerCase().includes(searchClean) ||
-        Boolean(inv?.assigned_agent_name && (inv.assigned_agent_name || '').toLowerCase().includes(searchClean));
-
+    return periodAndSearchFilteredInvoices.filter((inv) => {
       const balanceDue = Math.max(0, (Number(inv?.amount) || 0) - (Number(inv?.paid_amount) || 0));
       const displayStatus = balanceDue === 0 ? 'PAID' : (inv?.status || 'DUE').toUpperCase();
       const client = clientByUsername[(inv?.subscriber_username || '').trim().toLowerCase()] || null;
 
-      const matchStatus =
-        statusFilter === 'ALL'
-          ? true
-          : statusFilter === 'PAID'
-          ? displayStatus === 'PAID'
-          : statusFilter === 'PARTIAL'
-          ? displayStatus === 'PARTIAL'
-          : statusFilter === 'OVERDUE'
-          ? isInvoiceOverdueOrGraceExpired({
-              status: inv?.status,
-              amount: inv?.amount,
-              paidAmount: inv?.paid_amount,
-              dueDate: inv?.due_date,
-              shiftedToNextMonth: inv?.shifted_to_next_month,
-              subscriber: client,
-            })
-          : statusFilter === 'GRACE'
-          ? balanceDue > 0 && displayStatus !== 'PAID' && hasSubscriberActiveGrace(client)
-          : displayStatus === 'DUE';
-
-      return matchSearch && matchStatus;
+      return statusFilter === 'ALL'
+        ? true
+        : statusFilter === 'PAID'
+        ? displayStatus === 'PAID'
+        : statusFilter === 'PARTIAL'
+        ? displayStatus === 'PARTIAL'
+        : statusFilter === 'OVERDUE'
+        ? isInvoiceOverdueOrGraceExpired({
+            status: inv?.status,
+            amount: inv?.amount,
+            paidAmount: inv?.paid_amount,
+            dueDate: inv?.due_date,
+            shiftedToNextMonth: inv?.shifted_to_next_month,
+            subscriber: client,
+          })
+        : statusFilter === 'GRACE'
+        ? balanceDue > 0 && displayStatus !== 'PAID' && hasSubscriberActiveGrace(client)
+        : displayStatus === 'DUE';
     });
-  }, [dateFilteredInvoices, searchTerm, statusFilter, clientByUsername]);
+  }, [periodAndSearchFilteredInvoices, statusFilter, clientByUsername]);
+
+  const handleExportBillingExcel = (mode: BillingExcelExportMode = 'full') => {
+    setIsExportMenuOpen(false);
+    try {
+      const ownerLabel =
+        dealerFilter === 'ALL'
+          ? 'All Owners'
+          : dealerFilter === 'DIRECT_ISP'
+          ? 'Master Direct ISP'
+          : (() => {
+              const found = allResellers.find((r) => r.id === dealerFilter);
+              return found ? `${found.full_name || found.username} (@${found.username})` : dealerFilter;
+            })();
+      const agentLabel =
+        agentFilter === 'ALL'
+          ? undefined
+          : agentFilter === 'UNASSIGNED'
+          ? 'Unassigned'
+          : availableAgentOptions.find((o) => o.value === agentFilter)?.label || agentFilter;
+
+      const exported = exportBillingWorkbookToExcel({
+        invoices: periodAndSearchFilteredInvoices,
+        paymentTransactions,
+        clientByUsername,
+        dateFilter,
+        searchTerm,
+        areaFilter,
+        agentFilter,
+        agentFilterLabel: agentLabel,
+        ownerFilterLabel: ownerLabel,
+        companyName: 'Youth Net Service',
+        exportedBy: currentUser?.fullName || currentUser?.username || 'Billing Desk',
+        mode,
+      });
+
+      const sheetSummary =
+        mode === 'paid'
+          ? `${exported.paidCount} PAID invoice(s)`
+          : mode === 'due'
+          ? `${exported.dueCount} DUE/PARTIAL invoice(s)`
+          : `Summary + ${exported.paidCount} Paid + ${exported.dueCount} Due/Partial`;
+      setActionNotice(`Exported Excel workbook "${exported.filename}" (${sheetSummary}).`);
+      setTimeout(() => setActionNotice(null), 8000);
+    } catch (err: any) {
+      setActionNotice(`Excel export failed: ${err?.message || 'Unable to generate workbook.'}`);
+    }
+  };
 
   const handleSort = (field: BillingSortField) => {
     if (sortField === field) {
@@ -2330,6 +2463,59 @@ export const BillingView: React.FC<BillingViewProps> = ({
             <span>{isRunningCron ? 'Running Auto-Billing...' : 'Run 3-Day Pre-Expiry Auto-Billing'}</span>
           </button>
 
+          <div ref={exportMenuRef} className="relative flex items-center shrink-0">
+            <button
+              type="button"
+              onClick={() => handleExportBillingExcel('full')}
+              disabled={isLoading}
+              className="px-3.5 py-2.5 rounded-l-xl border border-emerald-600/70 bg-emerald-700/80 hover:bg-emerald-600 text-white font-semibold text-xs flex items-center gap-2 transition cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-50 shadow-sm"
+              title="Export filtered billing report as multi-sheet Excel workbook (Summary, Paid Users, Due Users)"
+            >
+              <FileSpreadsheet className="w-4 h-4 shrink-0" />
+              <span>Export Excel (.xlsx)</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setIsExportMenuOpen((prev) => !prev)}
+              disabled={isLoading}
+              aria-label="More Excel export options"
+              className="px-2 py-2.5 rounded-r-xl border border-l-0 border-emerald-600/70 bg-emerald-800/90 hover:bg-emerald-600 text-white transition cursor-pointer shrink-0 disabled:opacity-50"
+            >
+              <ChevronDown className="w-4 h-4" />
+            </button>
+            {isExportMenuOpen && (
+              <div className="absolute right-0 top-full mt-1.5 z-50 w-60 rounded-xl border border-slate-700 bg-[#0F172A] shadow-2xl overflow-hidden py-1">
+                <button
+                  type="button"
+                  onClick={() => handleExportBillingExcel('full')}
+                  className="w-full px-3.5 py-2.5 text-left text-xs text-slate-100 hover:bg-emerald-600/20 hover:text-emerald-300 flex items-center gap-2 transition cursor-pointer"
+                >
+                  <FileSpreadsheet className="w-4 h-4 text-emerald-400 shrink-0" />
+                  <div>
+                    <div className="font-semibold">Full Workbook (3 Sheets)</div>
+                    <div className="text-[11px] text-slate-400">Summary + Paid Users + Due Users</div>
+                  </div>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleExportBillingExcel('paid')}
+                  className="w-full px-3.5 py-2 text-left text-xs text-slate-200 hover:bg-emerald-600/20 hover:text-emerald-300 flex items-center gap-2 transition cursor-pointer"
+                >
+                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                  <span>Paid Users Sheet Only (.xlsx)</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleExportBillingExcel('due')}
+                  className="w-full px-3.5 py-2 text-left text-xs text-slate-200 hover:bg-amber-600/20 hover:text-amber-300 flex items-center gap-2 transition cursor-pointer"
+                >
+                  <Clock className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                  <span>Due Users Sheet Only (.xlsx)</span>
+                </button>
+              </div>
+            )}
+          </div>
+
           <button
             type="button"
             onClick={fetchInvoices}
@@ -2672,17 +2858,48 @@ export const BillingView: React.FC<BillingViewProps> = ({
 
       {/* Search and Filters Bar */}
       <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3 p-3 bg-[#111A2E] rounded-xl border border-slate-800">
-        <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5 flex-1">
-          <div className="relative flex-1">
+        <div className="flex flex-col sm:flex-row flex-wrap items-stretch sm:items-center gap-2.5 flex-1">
+          <div className="relative flex-1 min-w-[200px]">
             <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
             <input
               type="text"
-              placeholder="Search by Invoice #, subscriber username, or agent..."
+              placeholder="Search Invoice #, username, name, phone, area, or agent..."
               value={searchTerm}
               onChange={(e) => setSearchTerm(e.target.value)}
               className="w-full pl-9 pr-4 py-2 bg-slate-900 border border-slate-700 rounded-lg text-sm text-slate-200 placeholder-slate-500 focus:outline-none focus:border-cyan-500"
             />
           </div>
+
+          {availableAreas.length > 0 && (
+            <select
+              value={areaFilter}
+              onChange={(e) => setAreaFilter(e.target.value)}
+              className="px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-xs text-slate-200 focus:outline-none focus:border-cyan-500 shrink-0"
+              title="Filter invoices and Excel export by Area / Coverage"
+            >
+              <option value="ALL">All Areas</option>
+              {availableAreas.map((area) => (
+                <option key={area} value={area}>
+                  Area: {area}
+                </option>
+              ))}
+            </select>
+          )}
+
+          <select
+            value={agentFilter}
+            onChange={(e) => setAgentFilter(e.target.value)}
+            className="px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-xs text-slate-200 focus:outline-none focus:border-cyan-500 shrink-0"
+            title="Filter invoices and Excel export by Assigned Agent"
+          >
+            <option value="ALL">All Agents</option>
+            <option value="UNASSIGNED">Unassigned</option>
+            {availableAgentOptions.map((opt) => (
+              <option key={opt.value} value={opt.value}>
+                Agent: {opt.label}
+              </option>
+            ))}
+          </select>
 
           {!resellerScope.isIsolated && allResellers.length > 0 && (
             <select
