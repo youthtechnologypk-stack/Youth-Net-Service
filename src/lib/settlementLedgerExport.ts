@@ -2,7 +2,7 @@ import * as XLSX from 'xlsx';
 import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import {
-  DateFilterState,
+  type DateFilterState,
   formatShortPktDate,
   getCurrentPktYearKey,
   getTodayPktDateKey,

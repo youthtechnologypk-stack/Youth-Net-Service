@@ -5,7 +5,7 @@ import type {
   SupabasePortalUser,
 } from '../services/supabaseClient';
 import {
-  DateFilterState,
+  type DateFilterState,
   describeDateFilter,
   getCurrentPktYearKey,
   getTodayPktDateKey,

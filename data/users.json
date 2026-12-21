@@ -2,7 +2,7 @@
   {
     "id": "usr-admin-01",
     "username": "admin",
-    "password_hash": "$2b$12$netpulse.8a3ad33751bd8645f7766df1272bb63b1467e5eaa0e7c703",
+    "password_hash": "$2b$12$netpulse.ae573b2ad4050bdfac507695c0f202c91215fd31d5a1e065",
     "full_name": "NOC Master Administrator",
     "phone": "+92 300 1234567",
     "role": "ADMIN",

@@ -4,21 +4,17 @@ import {
   CreditCard,
   Plus,
   Search,
-  Filter,
   CheckCircle2,
   Clock,
-  AlertCircle,
   AlertTriangle,
   FileText,
   DollarSign,
-  Download,
   FileSpreadsheet,
   FastForward,
   Printer,
   X,
   User,
   Calendar,
-  Layers,
   ChevronDown,
   RefreshCw,
   Timer,
@@ -37,16 +33,16 @@ import {
 } from 'lucide-react';
 import {
   supabase,
-  SupabaseInvoice,
-  SupabasePortalUser,
-  SupabasePaymentTransaction,
-  SupabasePaymentAccount,
-  SupabaseWhatsappBillingConfig,
+  type SupabaseInvoice,
+  type SupabasePortalUser,
+  type SupabasePaymentTransaction,
+  type SupabasePaymentAccount,
+  type SupabaseWhatsappBillingConfig,
   resolveSubscriberDiscountAmount,
 } from '../services/supabaseClient';
 import { useISP } from '../context/ISPContext';
 import { useCurrency } from '../context/CurrencyContext';
-import { SystemRole, UserAccount } from '../types/auth';
+import { type SystemRole, type UserAccount } from '../types/auth';
 import { CreateInvoiceModal } from './CreateInvoiceModal';
 import { ChangePlanModal } from './ChangePlanModal';
 import { readSubscriberCreditBalance, readSubscriberScheduledPlan } from '../lib/planChange';
@@ -54,7 +50,7 @@ import { DateFilterToolbar } from './DateFilterToolbar';
 import { ReceivingVsDuesChart } from './ReceivingVsDuesChart';
 import { WhatsAppBillingCenter } from './WhatsAppBillingCenter';
 import {
-  DateFilterState,
+  type DateFilterState,
   createDefaultDateFilter,
   describeDateFilter,
   formatShortPktDate,
@@ -69,18 +65,15 @@ import {
   updatePaymentReceivedDateViaApi,
 } from '../lib/invoicePaymentClient';
 import {
-  BillingExcelExportMode,
+  type BillingExcelExportMode,
   exportBillingWorkbookToExcel,
 } from '../lib/billingExcelExport';
 import {
   restoreSubscriberOnInvoicePaid,
   enforce31DayAutoExpiry,
   triggerAutoExpirySweep,
-  addCalendarMonthDateString,
   bulkReceivePayments,
   fetchLiveMikrotikProfilesAndSecrets,
-  safeInsertInvoiceInSupabase,
-  safeUpdateInvoiceInSupabase,
   syncSubscriberPackageAndRestoreIfPaid,
   generateNextMonthBillOnShift,
   runAutoBillingCycleClient,
@@ -101,7 +94,6 @@ import {
   WHATSAPP_CONFIG_UPDATED_EVENT,
   buildPreExpiryReminderMessage,
   buildPreExpiryReminderQueue,
-  computeDaysUntilDate,
   fetchPaymentAccounts,
   fetchWhatsappBillingConfig,
   getDefaultWhatsappConfig,
@@ -116,7 +108,7 @@ import {
 import { deleteInvoiceApi, updateInvoiceApi } from '../lib/inventoryInvoiceSync';
 import {
   FIELD_STAFF_ROLES,
-  LiveFieldAgentLedger,
+  type LiveFieldAgentLedger,
   computeBillingAnchorDay,
   extractYmdString,
   fetchLiveFieldStaffWithBalances,
@@ -129,12 +121,11 @@ import {
 } from '../lib/anniversaryBilling';
 
 import {
-  StaffPermissions,
+  type StaffPermissions,
   hasExplicitAdminGracePermission,
   resolveStaffPermissions,
 } from '../lib/staffPermissions';
 import {
-  buildOwnershipStamp,
   doesInvoiceMatchScope,
   doesRecordMatchAdminOwnerFilter,
   filterFieldAgentsForUser,
@@ -143,13 +134,13 @@ import {
   isVisibleToCurrentUser,
   resolveAdminDealerFilterIds,
   resolveResellerScope,
-  WalletGatePreviewResult,
+  type WalletGatePreviewResult,
 } from '../lib/resellerEngine';
 import { AddScopedFieldAgentModal } from './AddScopedFieldAgentModal';
 import { ResellerWalletGatePreview } from './ResellerWalletGatePreview';
 import {
-  BillingSortField,
-  SortDirection,
+  type BillingSortField,
+  type SortDirection,
   sortBillingItems,
 } from '../lib/invoiceSort';
 import { computeSubscriberPreviousArrears } from '../lib/billingArrears';
@@ -176,8 +167,8 @@ export const BillingView: React.FC<BillingViewProps> = ({
     () => hasExplicitAdminGracePermission(currentUser as any, perms),
     [currentUser, perms]
   );
-  const { formatCurrency, currencySymbol } = useCurrency();
-  const { customers, agents, routers, selectedRouterId, packages, profilePriceMap } = useISP();
+  const { formatCurrency } = useCurrency();
+  const { routers, selectedRouterId, packages, profilePriceMap } = useISP();
   const activeRouter = routers.find((r) => r.id === selectedRouterId) || routers[0];
   const activeRouterRef = useRef(activeRouter);
   activeRouterRef.current = activeRouter;
@@ -279,11 +270,6 @@ export const BillingView: React.FC<BillingViewProps> = ({
   const [deleteLinkedPayments, setDeleteLinkedPayments] = useState<boolean>(true);
   const [deleteInvoiceError, setDeleteInvoiceError] = useState<string | null>(null);
 
-  // New Invoice Form State
-  const [newSubUsername, setNewSubUsername] = useState<string>('');
-  const [newAmount, setNewAmount] = useState<number>(2500);
-  const [newDueDate, setNewDueDate] = useState<string>(() => addCalendarMonthDateString());
-  const [newAssignedAgentId, setNewAssignedAgentId] = useState<string>('');
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
 
   // Bulk Receive Amount States
@@ -510,64 +496,6 @@ export const BillingView: React.FC<BillingViewProps> = ({
     };
   }, []);
 
-  // 3. "+ Generate Invoice" Direct Supabase INSERT
-  const handleGenerateInvoice = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!newSubUsername.trim()) {
-      setActionNotice('Please specify a subscriber username.');
-      return;
-    }
-
-    setIsSubmitting(true);
-    try {
-      const selectedAgent = portalAgents.find((a) => a.id === newAssignedAgentId);
-      const subClean = newSubUsername.trim().toLowerCase();
-      const clientMatch = portalClients.find(
-        (c) => (c.username || '').trim().toLowerCase() === subClean
-      );
-      const anchorDay = clientMatch ? computeBillingAnchorDay(clientMatch) : new Date().getDate();
-      const generatedInvoiceNo = `INV-${new Date().getFullYear()}${String(new Date().getMonth() + 1).padStart(2, '0')}-${Math.floor(1000 + Math.random() * 9000)}`;
-
-      const ownershipStamp = isResellerUser(currentUser)
-        ? buildOwnershipStamp(currentUser)
-        : {
-            dealer_id: clientMatch?.dealer_id || null,
-            sub_dealer_id: clientMatch?.sub_dealer_id || null,
-            created_by_id: currentUser?.id || null,
-          };
-
-      const newInvoicePayload: Record<string, any> = {
-        invoice_no: generatedInvoiceNo,
-        subscriber_username: subClean,
-        assigned_agent_id: newAssignedAgentId || null,
-        assigned_agent_name: selectedAgent ? selectedAgent.full_name : null,
-        amount: Number(newAmount) || 0,
-        due_date: newDueDate,
-        status: 'DUE',
-        cycle_day: anchorDay,
-        created_at: new Date().toISOString(),
-        ...(ownershipStamp.dealer_id ? { dealer_id: ownershipStamp.dealer_id } : {}),
-        ...(ownershipStamp.sub_dealer_id ? { sub_dealer_id: ownershipStamp.sub_dealer_id } : {}),
-        ...(ownershipStamp.created_by_id ? { created_by_id: ownershipStamp.created_by_id } : {}),
-      };
-
-      const { error } = await safeInsertInvoiceInSupabase(newInvoicePayload);
-
-      if (error) {
-        throw new Error(error.message);
-      }
-
-      setActionNotice(`Invoice ${generatedInvoiceNo} generated successfully for @${newSubUsername}!`);
-      setTimeout(() => setActionNotice(null), 5000);
-      setIsGenerateModalOpen(false);
-      setNewSubUsername('');
-      await fetchInvoices();
-    } catch (err: any) {
-      setActionNotice(`Failed to generate invoice: ${err.message}`);
-    } finally {
-      setIsSubmitting(false);
-    }
-  };
 
   // Helper to open Record Payment modal with accurate remaining balance
   const handleOpenMarkPaid = (inv: SupabaseInvoice) => {
