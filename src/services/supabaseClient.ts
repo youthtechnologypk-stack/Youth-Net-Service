@@ -7,8 +7,17 @@ import {
   markTableMissingTenantColumn,
 } from '../lib/tenantState';
 
-export const SUPABASE_URL = 'https://qstqegwpibztpirncpga.supabase.co';
-export const SUPABASE_ANON_KEY = 'sb_publishable_Ce_QIF3wHFISjJtTiYGY-Q_qs6miPTU';
+const DEFAULT_SUPABASE_URL = 'https://qstqegwpibztpirncpga.supabase.co';
+const DEFAULT_SUPABASE_ANON_KEY = 'sb_publishable_Ce_QIF3wHFISjJtTiYGY-Q_qs6miPTU';
+
+export const SUPABASE_URL =
+  (typeof import.meta !== 'undefined' && import.meta.env?.VITE_SUPABASE_URL
+    ? String(import.meta.env.VITE_SUPABASE_URL).trim()
+    : '') || DEFAULT_SUPABASE_URL;
+export const SUPABASE_ANON_KEY =
+  (typeof import.meta !== 'undefined' && import.meta.env?.VITE_SUPABASE_ANON_KEY
+    ? String(import.meta.env.VITE_SUPABASE_ANON_KEY).trim()
+    : '') || DEFAULT_SUPABASE_ANON_KEY;
 
 /**
  * Unscoped raw Supabase client used ONLY for:
