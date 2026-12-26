@@ -1,0 +1,68 @@
+name: Sync MikroTik to Supabase
+
+on:
+  schedule:
+    - cron: "*/5 * * * *" # Har 5 minute baad (free tier friendly)
+  workflow_dispatch: {}
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Fetch MikroTik REST & push to Supabase
+        env:
+          MIKROTIK_URL: ${{ secrets.MIKROTIK_URL }}
+          MIKROTIK_AUTH: ${{ secrets.MIKROTIK_AUTH }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
+        run: |
+          node -e '
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), 10000);
+
+          (async () => {
+            let status = "offline";
+            let payload = { error: "unreachable" };
+
+            try {
+              const res = await fetch(process.env.MIKROTIK_URL, {
+                headers: { Authorization: process.env.MIKROTIK_AUTH },
+                signal: controller.signal
+              });
+              const text = await res.text();
+              if (res.ok) {
+                status = "online";
+                try { payload = JSON.parse(text); } catch { payload = { raw: text }; }
+              } else {
+                payload = { httpStatus: res.status, body: text.slice(0, 500) };
+              }
+            } catch (err) {
+              payload = { error: err.message || String(err) };
+            } finally {
+              clearTimeout(timer);
+            }
+
+            const up = await fetch(`${process.env.SUPABASE_URL}/rest/v1/mikrotik_telemetry`, {
+              method: "POST",
+              headers: {
+                "apikey": process.env.SUPABASE_SERVICE_KEY,
+                "Authorization": `Bearer ${process.env.SUPABASE_SERVICE_KEY}`,
+                "Content-Type": "application/json",
+                "Prefer": "resolution=merge-duplicates"
+              },
+              body: JSON.stringify([{
+                router_id: "saddar-202-142-186-150",
+                status,
+                data: payload,
+                updated_at: new Date().toISOString()
+              }])
+            });
+
+            if (!up.ok) {
+              console.error("Supabase upsert failed:", up.status, await up.text());
+              process.exit(1);
+            }
+            console.log("Synced status:", status);
+          })();
+          '
