@@ -78,6 +78,7 @@ import {
   NetworkAreaNode,
   PARENT_FLEET_ROUTER,
   safeInsertInvoiceInSupabase,
+  safeUpdateInvoiceInSupabase,
   syncMikrotikSecretProfile,
   kickMikrotikActiveSessionForUser,
   fetchConfiguredExpiryProfileName,
@@ -122,6 +123,14 @@ import {
   resolveInvoiceDueDateFromInstallation,
 } from '../lib/calendarMonth';
 import { isMissingTableOrColumnError } from '../lib/expiryUtils';
+import {
+  extractMaterialChargesFromInvoice,
+  formatMaterialChargesNoteSegment,
+  insertMaterialLogAdaptive,
+  markMaterialLogsAsBilled,
+  resolvePackagePriceFromInvoice,
+  upsertMaterialChargesInNotes,
+} from '../lib/materialCharges';
 import { getStoredToken, getStoredUser } from '../lib/auth';
 import {
   SESSION_LOG_RETENTION_BANNER_TEXT,
@@ -1375,8 +1384,8 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
       const cost = Number(materialForm.unitCost) || 0;
       const totalCharge = qty * cost;
 
-      // 1. Insert into subscriber_inventory_logs
-      const { error: invErr } = await supabase.from('subscriber_inventory_logs').insert([{
+      // 1. Insert into subscriber_inventory_logs (schema-safe)
+      const { data: insertedMat, error: invErr } = await insertMaterialLogAdaptive(supabase, {
         subscriber_username: cleanUsername,
         item_name: targetItem,
         quantity: qty,
@@ -1384,12 +1393,13 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
         added_to_invoice: materialForm.appendToInvoice,
         installed_by_agent_name: materialForm.installedByAgent || portalAgents[0]?.full_name || 'Field Technician',
         created_at: new Date().toISOString(),
-      }]);
+      });
 
       if (invErr) throw new Error(invErr.message);
 
       // 2. If append to invoice is checked, prefer existing unpaid INV-MAT-* invoice, otherwise append to latest unpaid invoice or create INV-MAT-*
       if (materialForm.appendToInvoice && totalCharge > 0) {
+        const matDetail = `${targetItem}${qty > 1 ? ` x${qty}` : ''} (Rs. ${Math.round(totalCharge).toLocaleString()})`;
         const unpaidMatInv = invoices.find(
           (i) =>
             String(i.invoice_no || '').toUpperCase().startsWith('INV-MAT-') &&
@@ -1397,8 +1407,27 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
         );
         const unpaidInv = unpaidMatInv || invoices.find((i) => (i.status || '').toUpperCase() !== 'PAID');
         if (unpaidInv) {
+          const prevMat = extractMaterialChargesFromInvoice(unpaidInv as any);
+          const nextMat = Math.round((prevMat + totalCharge) * 100) / 100;
           const newAmount = Number(unpaidInv.amount) + totalCharge;
-          await supabase.from('invoices').update({ amount: newAmount }).eq('id', unpaidInv.id);
+          const prevPkgBase = resolvePackagePriceFromInvoice(unpaidInv as any, Number(unpaidInv.amount), prevMat);
+          const updatedNotes = upsertMaterialChargesInNotes(unpaidInv.notes, nextMat, matDetail);
+          await safeUpdateInvoiceInSupabase(
+            { id: unpaidInv.id, invoiceNo: unpaidInv.invoice_no },
+            {
+              amount: newAmount,
+              net_amount: newAmount,
+              ...(prevPkgBase > 0 ? { base_amount: prevPkgBase } : {}),
+              material_charges: nextMat,
+              notes: updatedNotes,
+            }
+          );
+          if (insertedMat?.id) {
+            await markMaterialLogsAsBilled(supabase, [String(insertedMat.id)], {
+              invoiceId: unpaidInv.id,
+              invoiceNo: unpaidInv.invoice_no,
+            }).catch(() => {});
+          }
         } else {
           const matAnchor = computeBillingAnchorDay(user || {});
           const exactMatDue = computeExactCalendarMonthRechargeExpiry({
@@ -1418,10 +1447,15 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
                 sub_dealer_id: user?.sub_dealer_id || null,
                 created_by_id: loggedInActor?.id || null,
               };
-          await safeInsertInvoiceInSupabase({
-            invoice_no: `INV-MAT-${Math.floor(1000 + Math.random() * 9000)}`,
+          const newMatInvNo = `INV-MAT-${Math.floor(1000 + Math.random() * 9000)}`;
+          const { data: createdMatInv } = await safeInsertInvoiceInSupabase({
+            invoice_no: newMatInvNo,
             subscriber_username: cleanUsername,
             amount: totalCharge,
+            base_amount: 0,
+            material_charges: totalCharge,
+            net_amount: totalCharge,
+            notes: formatMaterialChargesNoteSegment(totalCharge, matDetail),
             paid_amount: 0,
             status: 'DUE',
             due_date: nextDue,
@@ -1431,6 +1465,12 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
             ...(matStamp.sub_dealer_id ? { sub_dealer_id: matStamp.sub_dealer_id } : {}),
             ...(matStamp.created_by_id ? { created_by_id: matStamp.created_by_id } : {}),
           });
+          if (insertedMat?.id) {
+            await markMaterialLogsAsBilled(supabase, [String(insertedMat.id)], {
+              invoiceId: (createdMatInv as any)?.id || null,
+              invoiceNo: newMatInvNo,
+            }).catch(() => {});
+          }
         }
       }
 
@@ -1810,6 +1850,8 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
       }
 
       // 4. Dual Payment Receipt Automation (Client + Recovery Agent via Baileys)
+      const invMaterialCharges = extractMaterialChargesFromInvoice(inv as any);
+      const invPackagePrice = resolvePackagePriceFromInvoice(inv as any, totalAmount, invMaterialCharges);
       void dispatchDualPaymentReceiptWhatsApp({
         invoiceNo: inv.invoice_no,
         subscriberUsername: cleanUsername,
@@ -1824,6 +1866,8 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
           'Fiber Broadband',
         amountPaid: enteredVal,
         totalAmount,
+        baseAmount: invPackagePrice,
+        materialCharges: invMaterialCharges > 0 ? invMaterialCharges : undefined,
         remainingBalance: Math.max(0, remaining),
         paymentMethod: paymentModeInput,
         expiryDate: rechargedExpiryYmd || inv.due_date,

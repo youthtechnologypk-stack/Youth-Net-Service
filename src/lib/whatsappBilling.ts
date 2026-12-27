@@ -14,6 +14,10 @@ import {
 } from './anniversaryBilling';
 import { getActiveTenantProfile } from './tenantState';
 import { computeSubscriberPreviousArrears } from './billingArrears';
+import {
+  extractMaterialChargesFromInvoice,
+  resolvePackagePriceFromInvoice,
+} from './materialCharges';
 
 export const DEFAULT_SUPPORT_WHATSAPP = '+923234193599';
 export const WHATSAPP_CONFIG_STORAGE_KEY = 'youthnet_whatsapp_billing_config';
@@ -293,6 +297,7 @@ export function buildPreExpiryReminderMessage(params: {
   invoiceNo: string;
   amountDue: number;
   baseAmount?: number;
+  materialCharges?: number;
   discountAmount?: number;
   previousArrears?: number;
   activePaymentAccounts: SupabasePaymentAccount[];
@@ -307,20 +312,39 @@ export function buildPreExpiryReminderMessage(params: {
   const prevArrears = Math.max(0, Math.round(Number(params.previousArrears || 0)));
   const totalPayable = netPayable + prevArrears;
   const discountAmt = Math.max(0, Math.round(Number(params.discountAmount || 0)));
+  const materialAmt = Math.max(0, Math.round(Number(params.materialCharges || 0)));
   const baseAmt =
     Number(params.baseAmount) > 0
-      ? Math.round(Number(params.baseAmount))
-      : discountAmt > 0
-        ? netPayable + discountAmt
-        : netPayable;
+      ? materialAmt > 0 && Math.abs(Number(params.baseAmount) - netPayable) < 1 && netPayable > materialAmt
+        ? Math.max(0, netPayable - materialAmt)
+        : Math.round(Number(params.baseAmount))
+      : materialAmt > 0
+        ? Math.max(0, netPayable - materialAmt + discountAmt)
+        : discountAmt > 0
+          ? netPayable + discountAmt
+          : netPayable;
 
-  let breakdownLine = '';
-  if (prevArrears > 0 && discountAmt > 0) {
-    breakdownLine = `\n*Billing Breakdown:* Package: Rs. ${baseAmt.toLocaleString()} - Discount: Rs. ${discountAmt.toLocaleString()} = Current Bill: Rs. ${netPayable.toLocaleString()} | Prev Balance: Rs. ${prevArrears.toLocaleString()} | Total Payable: Rs. ${totalPayable.toLocaleString()}`;
-  } else if (prevArrears > 0) {
-    breakdownLine = `\n*Billing Breakdown:* Current Bill: Rs. ${netPayable.toLocaleString()} | Prev Balance: Rs. ${prevArrears.toLocaleString()} | Total Payable: Rs. ${totalPayable.toLocaleString()}`;
-  } else if (discountAmt > 0) {
-    breakdownLine = `\n*Billing Breakdown:* Package: Rs. ${baseAmt.toLocaleString()} | Discount: Rs. ${discountAmt.toLocaleString()} | Net Payable: Rs. ${netPayable.toLocaleString()}`;
+  const amountLines: string[] = [];
+  if (materialAmt > 0) {
+    amountLines.push(`*Monthly Package:* Rs. ${baseAmt.toLocaleString()}`);
+    amountLines.push(`*Material Charges:* Rs. ${materialAmt.toLocaleString()}`);
+    if (discountAmt > 0) {
+      amountLines.push(`*Discount:* -Rs. ${discountAmt.toLocaleString()}`);
+    }
+    if (prevArrears > 0) {
+      amountLines.push(`*Previous Balance:* Rs. ${prevArrears.toLocaleString()}`);
+    }
+    amountLines.push(`*Total Payable:* Rs. ${totalPayable.toLocaleString()}`);
+  } else {
+    let breakdownLine = '';
+    if (prevArrears > 0 && discountAmt > 0) {
+      breakdownLine = `\n*Billing Breakdown:* Package: Rs. ${baseAmt.toLocaleString()} - Discount: Rs. ${discountAmt.toLocaleString()} = Current Bill: Rs. ${netPayable.toLocaleString()} | Prev Balance: Rs. ${prevArrears.toLocaleString()} | Total Payable: Rs. ${totalPayable.toLocaleString()}`;
+    } else if (prevArrears > 0) {
+      breakdownLine = `\n*Billing Breakdown:* Current Bill: Rs. ${netPayable.toLocaleString()} | Prev Balance: Rs. ${prevArrears.toLocaleString()} | Total Payable: Rs. ${totalPayable.toLocaleString()}`;
+    } else if (discountAmt > 0) {
+      breakdownLine = `\n*Billing Breakdown:* Package: Rs. ${baseAmt.toLocaleString()} | Discount: Rs. ${discountAmt.toLocaleString()} | Net Payable: Rs. ${netPayable.toLocaleString()}`;
+    }
+    amountLines.push(`*Total Payable:* Rs. ${totalPayable.toLocaleString()}${breakdownLine}`);
   }
 
   return `*${brandName.toUpperCase()} — Billing & Expiry Reminder* 🌐
@@ -328,7 +352,7 @@ Dear *${params.fullName}* (\`${params.username}\`),
 Your *${params.packageSpeed}* internet package will expire in *${params.daysRemaining} day(s)* on *${params.expiryDate}*.
 
 *Invoice #:* ${params.invoiceNo}
-*Payable Amount:* Rs. ${totalPayable.toLocaleString()}${breakdownLine}
+${amountLines.join('\n')}
 
 *Online Payment Accounts:*
 ${accountsBlock}
@@ -343,6 +367,8 @@ export function buildInstantPaymentReceiptMessage(params: {
   invoiceNo: string;
   amountPaid: number;
   totalAmount: number;
+  baseAmount?: number;
+  materialCharges?: number;
   remainingBalance: number;
   paymentMethod?: string | null;
   collectorName?: string | null;
@@ -357,6 +383,14 @@ export function buildInstantPaymentReceiptMessage(params: {
   const isSettled = params.remainingBalance <= 0;
   const statusLabel = isSettled ? 'PAID IN FULL (ACTIVE)' : 'PARTIAL PAYMENT RECEIVED';
   const accountsBlock = formatPaymentAccountsBulletList(params.activePaymentAccounts);
+  const materialAmt = Math.max(0, Math.round(Number(params.materialCharges || 0)));
+  const totalAmt = Math.max(0, Math.round(Number(params.totalAmount || 0)));
+  const pkgPrice =
+    Number(params.baseAmount) > 0
+      ? materialAmt > 0 && Math.abs(Number(params.baseAmount) - totalAmt) < 1 && totalAmt > materialAmt
+        ? Math.max(0, totalAmt - materialAmt)
+        : Math.round(Number(params.baseAmount))
+      : Math.max(0, totalAmt - materialAmt);
 
   const renewalOrBalanceSection = isSettled
     ? `*Next Expiry (+1 Month):* ${params.nextExpiryDate || 'Extended +1 Calendar Month'}`
@@ -365,13 +399,18 @@ export function buildInstantPaymentReceiptMessage(params: {
 *Online Payment Accounts (For Remaining Balance):*
 ${accountsBlock}`;
 
+  const materialBreakdownLines =
+    materialAmt > 0
+      ? `*Monthly Package:* Rs. ${pkgPrice.toLocaleString()}\n*Material Charges:* Rs. ${materialAmt.toLocaleString()}\n`
+      : '';
+
   return `*${brandName.toUpperCase()} — Official Payment Receipt* ✅
 Dear *${params.fullName}* (\`${params.username}\`),
 Thank you! Your broadband payment has been recorded.
 
 *Invoice #:* ${params.invoiceNo}
-*Amount Paid:* Rs. ${Number(params.amountPaid || 0).toLocaleString()}
-*Total Billed:* Rs. ${Number(params.totalAmount || 0).toLocaleString()}
+${materialBreakdownLines}*Total Paid:* Rs. ${Number(params.amountPaid || 0).toLocaleString()}
+*Total Billed:* Rs. ${totalAmt.toLocaleString()}
 *Status:* ${statusLabel}
 *Method:* ${params.paymentMethod || 'Cash Handover'}
 *Collector:* ${params.collectorName || `${brandName} NOC`}
@@ -395,6 +434,7 @@ export interface PreExpiryReminderItem {
   /** Current cycle net payable amount */
   amountDue: number;
   baseAmount: number;
+  materialCharges?: number;
   discountAmount: number;
   /** Sum of prior unpaid/partial invoices before this cycle */
   previousArrears: number;
@@ -476,6 +516,7 @@ export function buildPreExpiryReminderQueue(params: {
 
     let amountDue = 0;
     let baseAmount = subBase;
+    let materialCharges = 0;
     let discountAmount = 0;
 
     if (windowUnpaidInv) {
@@ -483,21 +524,30 @@ export function buildPreExpiryReminderQueue(params: {
         0,
         (Number(windowUnpaidInv.amount) || 0) - (Number(windowUnpaidInv.paid_amount) || 0)
       );
+      materialCharges = Math.round(extractMaterialChargesFromInvoice(windowUnpaidInv as any));
       const invDiscount = Math.max(0, Number((windowUnpaidInv as any).discount_amount) || 0);
-      const invBase = Number((windowUnpaidInv as any).base_amount) || 0;
       if (invDiscount > 0) {
         discountAmount = invDiscount;
-        baseAmount = invBase > 0 ? invBase : (Number(windowUnpaidInv.amount) || 0) + invDiscount;
+        baseAmount = resolvePackagePriceFromInvoice(
+          windowUnpaidInv as any,
+          Number(windowUnpaidInv.amount) || 0,
+          materialCharges
+        );
       } else if (
         subDiscount > 0 &&
         subBase > 0 &&
+        materialCharges === 0 &&
         Math.round(Number(windowUnpaidInv.amount) || 0) === Math.max(0, Math.round(subBase - subDiscount))
       ) {
         discountAmount = subDiscount;
         baseAmount = subBase;
       } else {
         discountAmount = 0;
-        baseAmount = invBase > 0 ? invBase : Number(windowUnpaidInv.amount) || 0;
+        baseAmount = resolvePackagePriceFromInvoice(
+          windowUnpaidInv as any,
+          Number(windowUnpaidInv.amount) || 0,
+          materialCharges
+        );
       }
     } else {
       const calc = computeNetBillingAmounts(subBase, subDiscount);
@@ -529,6 +579,7 @@ export function buildPreExpiryReminderQueue(params: {
       invoiceNo: windowUnpaidInv?.invoice_no || 'UPCOMING-RENEWAL',
       amountDue,
       baseAmount,
+      materialCharges: materialCharges > 0 ? materialCharges : undefined,
       discountAmount,
       previousArrears,
       totalPayableWithArrears,
@@ -549,12 +600,12 @@ export function buildPreExpiryReminderQueue(params: {
     const sub = subByUsername[uname];
     const amountDue = Math.max(0, (Number(inv.amount) || 0) - (Number(inv.paid_amount) || 0));
     const invDiscount = Math.max(0, Number((inv as any).discount_amount) || 0);
-    const invBase =
-      Number((inv as any).base_amount) > 0
-        ? Number((inv as any).base_amount)
-        : invDiscount > 0
-          ? (Number(inv.amount) || 0) + invDiscount
-          : Number(inv.amount) || 0;
+    const invMaterialCharges = Math.round(extractMaterialChargesFromInvoice(inv as any));
+    const invBase = resolvePackagePriceFromInvoice(
+      inv as any,
+      Number(inv.amount) || 0,
+      invMaterialCharges
+    );
 
     const { previousArrears } = computeSubscriberPreviousArrears({
       subscriberUsername: uname,
@@ -578,6 +629,7 @@ export function buildPreExpiryReminderQueue(params: {
       invoiceNo: inv.invoice_no,
       amountDue,
       baseAmount: invBase,
+      materialCharges: invMaterialCharges > 0 ? invMaterialCharges : undefined,
       discountAmount: invDiscount,
       previousArrears,
       totalPayableWithArrears: Math.max(0, Math.round(amountDue + previousArrears)),

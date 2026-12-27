@@ -110,6 +110,8 @@ export interface PaymentReceiptPayload {
   invoiceNumber: string;
   receiptNumber: string;
   amountPaid: number;
+  packagePrice?: number;
+  materialCharges?: number;
   paymentMethod: string;
   paidDate?: string;
   planName?: string;
@@ -312,6 +314,18 @@ class WhatsAppBusinessService {
       : new Date().toLocaleString('en-PK', { dateStyle: 'medium', timeStyle: 'short' });
     const methodClean = (data.paymentMethod || 'cash').replace('_', ' ').toUpperCase();
 
+    const materialAmt = Math.max(0, Math.round(Number(data.materialCharges || 0)));
+    const pkgAmt =
+      Number(data.packagePrice) > 0
+        ? Math.round(Number(data.packagePrice))
+        : Math.max(0, Math.round(data.amountPaid) - materialAmt);
+    const breakdownText =
+      materialAmt > 0
+        ? `📦 *Monthly Package:* ${curr} ${pkgAmt.toLocaleString()}\n` +
+          `🧰 *Material Charges:* ${curr} ${materialAmt.toLocaleString()}\n` +
+          `💰 *Total Paid:* *${curr} ${data.amountPaid.toLocaleString()}*\n`
+        : `💰 *Total Paid:* *${curr} ${data.amountPaid.toLocaleString()}*\n`;
+
     const renderedText =
       `🧾 *YOUTH NET BROADBAND - OFFICIAL PAYMENT RECEIPT*\n` +
       `────────────────────────────\n` +
@@ -319,7 +333,7 @@ class WhatsAppBusinessService {
       `Thank you! We have received your subscription payment.\n\n` +
       `💳 *Receipt Number:* ${data.receiptNumber}\n` +
       `📄 *Invoice Ref:* ${data.invoiceNumber}\n` +
-      `💰 *Amount Paid:* *${curr} ${data.amountPaid.toLocaleString()}*\n` +
+      breakdownText +
       `🚀 *Plan / Package:* ${data.planName || 'High-Speed Broadband'}\n` +
       `👤 *PPPoE Account:* ${data.pppoeUsername || '@subscriber'}\n` +
       `💵 *Payment Channel:* ${methodClean}\n` +

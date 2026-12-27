@@ -79,11 +79,26 @@ export function buildBilingualPaymentSlip(params: {
   username: string;
   packageLabel: string;
   amountDue: number;
+  packagePrice?: number;
+  materialCharges?: number;
   expiryDateLabel: string;
   settings: IspBillingSettingsRecord;
   supportWhatsapp?: string;
 }): string {
   const support = params.supportWhatsapp || '+923234193599';
+  const matAmt = Math.max(0, Math.round(Number(params.materialCharges || 0)));
+  const totalAmt = Math.max(0, Math.round(Number(params.amountDue || 0)));
+  const pkgAmt =
+    Number(params.packagePrice) > 0
+      ? Math.round(Number(params.packagePrice))
+      : Math.max(0, totalAmt - matAmt);
+  const amountLines: string[] = [];
+  if (matAmt > 0) {
+    amountLines.push(`• *Monthly Package:* Rs. ${pkgAmt.toLocaleString()}`);
+    amountLines.push(`• *Material Charges:* Rs. ${matAmt.toLocaleString()}`);
+  }
+  amountLines.push(`• *Total Payable / واجب الادا رقم:* Rs. ${totalAmt.toLocaleString()}`);
+
   const lines: string[] = [
     `*Youth Net Service — Renewal Reminder / تجدیدِ انٹرنیٹ نوٹس*`,
     `Assalam-o-Alaikum *${params.fullName || params.username}* (\`@${params.username}\`)`,
@@ -91,7 +106,7 @@ export function buildBilingualPaymentSlip(params: {
     `Apka *${params.packageLabel}* internet package *${params.expiryDateLabel}* ko 2:00 PM PKT par expire ho raha hai.`,
     `آپ کا انٹرنیٹ کنکشن مقررہ تاریخ کو دوپہر 2:00 بجے ایکسپائر ہو جائے گا۔`,
     ``,
-    `• *Payable Amount / واجب الادا رقم:* Rs. ${Math.round(params.amountDue).toLocaleString()}`,
+    ...amountLines,
     `• *Grace Period:* ${params.settings.grace_hours} Hours (cut-off ke baad ${params.settings.grace_hours} ghante grace milega, phir line 16.16.16.0/24 expired pool par shift ho jayegi).`,
     ``,
     `*Online Payment Accounts (ادائیگی کے اکاؤنٹس):*`,

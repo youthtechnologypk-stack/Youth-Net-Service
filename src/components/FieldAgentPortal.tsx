@@ -53,6 +53,10 @@ import {
 import { normalizePaymentTransactionMode } from '../lib/ledgerCanonical';
 import { dispatchDualPaymentReceiptWhatsApp } from '../lib/whatsappRouting';
 import {
+  extractMaterialChargesFromInvoice,
+  resolvePackagePriceFromInvoice,
+} from '../lib/materialCharges';
+import {
   DEFAULT_SUPPORT_WHATSAPP,
   WHATSAPP_CONFIG_UPDATED_EVENT,
   buildInstantPaymentReceiptMessage,
@@ -794,12 +798,16 @@ export const FieldAgentPortal: React.FC<FieldAgentPortalProps> = ({
       } catch {}
 
       // 4. Dual Payment Receipt via Baileys (Client Paid Receipt + Agent Cash Collection Confirmation)
+      const invMatCharges = extractMaterialChargesFromInvoice(inv as any);
+      const invPkgPrice = resolvePackagePriceFromInvoice(inv as any, totalAmount, invMatCharges);
       void dispatchDualPaymentReceiptWhatsApp({
         invoiceNo: inv.invoice_no,
         subscriberUsername: inv.subscriber_username,
         packageName: restoredProfileName || inv.package_name || inv.package_profile || 'Fiber Broadband',
         amountPaid: enteredVal,
         totalAmount,
+        baseAmount: invPkgPrice,
+        materialCharges: invMatCharges > 0 ? invMatCharges : undefined,
         remainingBalance: Math.max(0, totalAmount - finalPaidAmount),
         paymentMethod: 'Cash Handover',
         expiryDate: rechargedExpiryYmd,
@@ -924,6 +932,9 @@ export const FieldAgentPortal: React.FC<FieldAgentPortalProps> = ({
     const balanceDue = Math.max(0, totalAmount - paidAmount);
     const isPaid = balanceDue <= 0 || (inv.status || '').toUpperCase() === 'PAID';
 
+    const invMatCharges = extractMaterialChargesFromInvoice(inv as any);
+    const invPkgPrice = resolvePackagePriceFromInvoice(inv as any, totalAmount, invMatCharges);
+
     if (isPaid) {
       const msg = buildInstantPaymentReceiptMessage({
         fullName: subInfo?.full_name || inv.subscriber_username,
@@ -931,6 +942,8 @@ export const FieldAgentPortal: React.FC<FieldAgentPortalProps> = ({
         invoiceNo: inv.invoice_no,
         amountPaid: paidAmount > 0 ? paidAmount : totalAmount,
         totalAmount,
+        baseAmount: invPkgPrice,
+        materialCharges: invMatCharges > 0 ? invMatCharges : undefined,
         remainingBalance: 0,
         paymentMethod: 'Cash Handover',
         collectorName: currentUser.fullName,
@@ -957,6 +970,8 @@ export const FieldAgentPortal: React.FC<FieldAgentPortalProps> = ({
         expiryDate: inv.due_date,
         invoiceNo: inv.invoice_no,
         amountDue: balanceDue,
+        baseAmount: invPkgPrice,
+        materialCharges: invMatCharges > 0 ? invMatCharges : undefined,
         previousArrears,
         activePaymentAccounts,
         supportWhatsapp,

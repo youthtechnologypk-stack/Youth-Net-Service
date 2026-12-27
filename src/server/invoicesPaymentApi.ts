@@ -104,6 +104,7 @@ const SERVER_OPTIONAL_INVOICE_COLS = new Set([
   'assigned_agent_name',
   'shifted_to_next_month',
   'base_amount',
+  'material_charges',
   'discount_amount',
   'net_amount',
   'auto_generated',

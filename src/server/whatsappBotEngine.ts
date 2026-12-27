@@ -7,10 +7,10 @@ export const DEFAULT_VERIFY_TOKEN = 'youthnet_noc_2026';
 export const DEFAULT_SUPPORT_WHATSAPP = '+923234193599';
 
 function getServerSupabase(): SupabaseClient {
-  const url =
-    process.env.SUPABASE_URL ||
-    process.env.VITE_SUPABASE_URL ||
-    DEFAULT_SUPABASE_URL;
+  const rawUrl = String(process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '').trim();
+  const mdMatch = rawUrl.match(/\((https?:\/\/[^\s)]+)\)/i);
+  const candidate = (mdMatch ? mdMatch[1] : rawUrl.replace(/^[\s"'`[\]<>()]+|[\s"'`[\]<>()]+$/g, '')).trim();
+  const url = /^https?:\/\/.+/i.test(candidate) ? candidate.replace(/\/+$/, '') : DEFAULT_SUPABASE_URL;
   const key =
     process.env.SUPABASE_SERVICE_ROLE_KEY ||
     process.env.SUPABASE_ANON_KEY ||

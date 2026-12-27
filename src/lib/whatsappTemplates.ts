@@ -51,6 +51,8 @@ export const WHATSAPP_TEMPLATE_PLACEHOLDERS: Array<{
   { token: '{prev_due}', label: 'Previous Unpaid Arrears (Rs.)', sample: 'Rs. 0' },
   { token: '{bill_amount}', label: 'Bill Amount (Total Rs.)', sample: 'Rs. 2,500' },
   { token: '{base_amount}', label: 'Package Base Rate (Rs.)', sample: 'Rs. 3,000' },
+  { token: '{package_price}', label: 'Monthly Package Price (Rs.)', sample: 'Rs. 3,000' },
+  { token: '{material_charges}', label: 'Material Charges (Rs.)', sample: 'Rs. 500' },
   { token: '{discount_amount}', label: 'Monthly Discount (Rs.)', sample: 'Rs. 500' },
   { token: '{due_date}', label: 'Due Date', sample: '2026-11-28' },
   { token: '{grace_date}', label: 'Grace End Date', sample: '2026-12-01' },
@@ -109,7 +111,8 @@ Your monthly broadband invoice has been generated.
 
 • *Invoice #:* {invoice_no}
 • *Package:* {package}
-• *Amount Due:* {amount}
+• *Monthly Package:* {package_price}
+• *Total Payable:* {amount}
 • *Due Date:* {due_date}
 
 Kindly settle your bill on or before *{due_date}* to recharge your connection for *1 calendar month* and avoid automatic movement to the Expiry Pool.
@@ -197,7 +200,8 @@ Thank you! Your payment has been verified and your broadband package has been re
 
 • *Receipt / Invoice #:* {invoice_no}
 • *Active Package:* {package}
-• *Amount Paid:* {amount}
+• *Monthly Package:* {package_price}
+• *Total Paid:* {amount}
 • *Payment Method:* {payment_method}
 • *Remaining Balance:* {remaining_balance}
 • *Valid Until (+1 Month):* {expiry_date}
@@ -343,6 +347,8 @@ export interface TemplateRenderValues {
   bill_amount?: string | number | null;
   net_amount?: string | number | null;
   base_amount?: string | number | null;
+  package_price?: string | number | null;
+  material_charges?: string | number | null;
   discount_amount?: string | number | null;
   due_date?: string | null;
   grace_date?: string | null;
@@ -393,7 +399,9 @@ export function renderWhatsAppTemplate(
     prev_due: formatMoneyValue(values.prev_due ?? 0),
     bill_amount: formatMoneyValue(values.bill_amount ?? values.total_due ?? values.amount ?? values.net_amount),
     net_amount: formatMoneyValue(values.net_amount ?? values.current_bill ?? values.amount ?? values.bill_amount),
-    base_amount: formatMoneyValue(values.base_amount ?? values.current_bill ?? values.amount),
+    base_amount: formatMoneyValue(values.base_amount ?? values.package_price ?? values.current_bill ?? values.amount),
+    package_price: formatMoneyValue(values.package_price ?? values.base_amount ?? values.current_bill ?? values.amount),
+    material_charges: formatMoneyValue(values.material_charges ?? 0),
     discount_amount: formatMoneyValue(values.discount_amount ?? 0),
     due_date: String(values.due_date || values.expiry_date || 'N/A').trim(),
     grace_date: String(values.grace_date || 'N/A').trim(),
@@ -429,6 +437,9 @@ export function getSampleTemplateValues(overrides?: Partial<TemplateRenderValues
     amount: 2500,
     total_due: 2500,
     current_bill: 2500,
+    base_amount: 2500,
+    package_price: 2500,
+    material_charges: 0,
     prev_due: 0,
     due_date: '2026-11-28',
     grace_date: '2026-12-01',

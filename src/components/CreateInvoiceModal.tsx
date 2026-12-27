@@ -77,6 +77,13 @@ import {
   readSubscriberScheduledPlan,
   readSubscriberScheduledPlanRate,
 } from '../lib/planChange';
+import {
+  fetchUnbilledMaterialChargesForSubscriber,
+  formatMaterialChargesNoteSegment,
+  insertMaterialLogAdaptive,
+  markMaterialLogsAsBilled,
+  type UnbilledMaterialSummary,
+} from '../lib/materialCharges';
 
 export interface PPPoESecretOption {
   name: string;
@@ -159,19 +166,32 @@ export const CreateInvoiceModal: React.FC<CreateInvoiceModalProps> = ({
   const [scheduledPlanHint, setScheduledPlanHint] = useState<string | null>(null);
   const [availableCreditBalance, setAvailableCreditBalance] = useState<number>(0);
   const [applyCreditBalance, setApplyCreditBalance] = useState<boolean>(true);
+  const [pendingMaterials, setPendingMaterials] = useState<UnbilledMaterialSummary>({
+    totalAmount: 0,
+    items: [],
+    itemIds: [],
+    summaryLabel: '',
+  });
+  const [includePendingMaterials, setIncludePendingMaterials] = useState<boolean>(true);
+  const [extraMaterialCharge, setExtraMaterialCharge] = useState<number | string>(0);
+  const [extraMaterialLabel, setExtraMaterialLabel] = useState<string>('');
 
   const billingSummary = useMemo(
     () => computeNetBillingAmounts(Number(baseRate) || 0, Math.max(0, Number(discountAmount) || 0)),
     [baseRate, discountAmount]
   );
 
+  const pendingMaterialAmount = includePendingMaterials ? Math.round(pendingMaterials.totalAmount) : 0;
+  const extraMaterialAmount = Math.max(0, Math.round(Number(extraMaterialCharge) || 0));
+  const totalMaterialCharges = pendingMaterialAmount + extraMaterialAmount;
+
   const creditBilling = useMemo(
     () =>
       computeCreditAppliedBilling({
-        netBillAmount: billingSummary.netAmount,
+        netBillAmount: billingSummary.netAmount + totalMaterialCharges,
         creditBalance: applyCreditBalance ? availableCreditBalance : 0,
       }),
-    [billingSummary.netAmount, applyCreditBalance, availableCreditBalance]
+    [billingSummary.netAmount, totalMaterialCharges, applyCreditBalance, availableCreditBalance]
   );
 
   // Dropdown & Search states for MikroTik PPPoE secrets & live profiles
@@ -448,11 +468,16 @@ export const CreateInvoiceModal: React.FC<CreateInvoiceModalProps> = ({
   const autoFillRateForSubscriber = async (subUsername: string, fallbackProfile?: string) => {
     try {
       const clean = subUsername.trim().toLowerCase();
-      const { data } = await supabase
-        .from('portal_users')
-        .select('*')
-        .eq('username', clean)
-        .maybeSingle();
+      const [{ data }, unbilledMatSummary] = await Promise.all([
+        supabase
+          .from('portal_users')
+          .select('*')
+          .eq('username', clean)
+          .maybeSingle(),
+        fetchUnbilledMaterialChargesForSubscriber(supabase, clean),
+      ]);
+      setPendingMaterials(unbilledMatSummary);
+      setIncludePendingMaterials(unbilledMatSummary.totalAmount > 0);
 
       let schedPlan: string | null = null;
       let schedRate: number | null = null;
@@ -680,8 +705,13 @@ export const CreateInvoiceModal: React.FC<CreateInvoiceModalProps> = ({
     const {
       baseAmount: numBaseAmount,
       discountAmount: numDiscountAmount,
-      netAmount: netBeforeCredit,
+      netAmount: netPackageBeforeMaterial,
     } = computeNetBillingAmounts(rawBaseRate, rawDiscount);
+
+    const activePendingMat = includePendingMaterials ? pendingMaterials : { totalAmount: 0, items: [], itemIds: [], summaryLabel: '' };
+    const extraMatAmt = Math.max(0, Math.round(Number(extraMaterialCharge) || 0));
+    const numMaterialCharges = Math.round(activePendingMat.totalAmount) + extraMatAmt;
+    const netBeforeCredit = netPackageBeforeMaterial + numMaterialCharges;
 
     if (netBeforeCredit <= 0) {
       setErrorMessage('Net payable amount must be greater than 0 after discount.');
@@ -737,6 +767,17 @@ export const CreateInvoiceModal: React.FC<CreateInvoiceModalProps> = ({
       if (scheduledPlanHint) {
         noteSegments.push(`Scheduled plan applied: ${scheduledPlanHint}.`);
       }
+      const matDetailParts: string[] = [];
+      if (activePendingMat.summaryLabel) matDetailParts.push(activePendingMat.summaryLabel);
+      if (extraMatAmt > 0) {
+        const label = (extraMaterialLabel || '').trim() || 'Additional Material Charge';
+        matDetailParts.push(`${label} (Rs. ${extraMatAmt.toLocaleString()})`);
+      }
+      if (numMaterialCharges > 0) {
+        noteSegments.push(
+          formatMaterialChargesNoteSegment(numMaterialCharges, matDetailParts.join(', '))
+        );
+      }
       if (appliedCreditInfo.creditApplied > 0) {
         noteSegments.push(`Credit Balance Applied: -Rs. ${appliedCreditInfo.creditApplied.toLocaleString()}.`);
       }
@@ -786,6 +827,7 @@ export const CreateInvoiceModal: React.FC<CreateInvoiceModalProps> = ({
         assigned_agent_name: selectedAgent ? selectedAgent.full_name : null,
         amount: numNetAmount,
         base_amount: numBaseAmount,
+        ...(numMaterialCharges > 0 ? { material_charges: numMaterialCharges } : {}),
         discount_amount: numDiscountAmount + appliedCreditInfo.creditApplied,
         net_amount: numNetAmount,
         auto_generated: false,
@@ -811,6 +853,29 @@ export const CreateInvoiceModal: React.FC<CreateInvoiceModalProps> = ({
         console.error('Supabase invoice insert error:', error);
         throw new Error(error?.message || 'PostgreSQL invoice insert constraint failed');
       }
+
+      // 4b. Link & mark any pending material logs as billed to this invoice (prevents double-charging next month)
+      if (activePendingMat.itemIds.length > 0) {
+        await markMaterialLogsAsBilled(supabase, activePendingMat.itemIds, {
+          invoiceId: data.id,
+          invoiceNo: generatedInvoiceNo,
+        }).catch(() => {});
+      }
+      if (extraMatAmt > 0) {
+        await insertMaterialLogAdaptive(supabase, {
+          subscriber_username: subUsername,
+          item_name: (extraMaterialLabel || '').trim() || 'Additional Material Charge',
+          quantity: 1,
+          unit_cost: extraMatAmt,
+          added_to_invoice: true,
+          invoice_id: data.id,
+          invoice_no: generatedInvoiceNo,
+          installed_by_agent_name: selectedAgent ? selectedAgent.full_name : 'NOC Billing Desk',
+          created_at: new Date().toISOString(),
+        }).catch(() => {});
+      }
+
+      const persistedTotalAmount = Math.round(Number((data as any).amount ?? numNetAmount));
 
       if (isInitiallyPaid) {
         try {
@@ -957,10 +1022,12 @@ export const CreateInvoiceModal: React.FC<CreateInvoiceModalProps> = ({
           username: subUsername,
           phone: matchedClient?.phone || undefined,
           invoiceNo: generatedInvoiceNo,
-          amountDue: numNetAmount,
-          totalAmount: numNetAmount,
+          amountDue: persistedTotalAmount,
+          amountPaid: isInitiallyPaid ? persistedTotalAmount : 0,
+          totalAmount: persistedTotalAmount,
           baseAmount: numBaseAmount,
-          discountAmount: numDiscountAmount,
+          materialCharges: numMaterialCharges > 0 ? numMaterialCharges : undefined,
+          discountAmount: numDiscountAmount + appliedCreditInfo.creditApplied,
           previousUnpaidBalance: isInitiallyPaid ? 0 : priorArrearsInfo.previousArrears,
           dueDate: isInitiallyPaid ? paidComputedExpiry : dueDate,
           expiryDate: isInitiallyPaid
@@ -1261,6 +1328,60 @@ export const CreateInvoiceModal: React.FC<CreateInvoiceModalProps> = ({
             </div>
           </div>
 
+          {pendingMaterials.totalAmount > 0 && (
+            <label className="flex items-start justify-between gap-2 p-3 rounded-xl bg-amber-950/35 border border-amber-700/60 cursor-pointer">
+              <div className="flex items-start gap-2">
+                <input
+                  type="checkbox"
+                  checked={includePendingMaterials}
+                  onChange={(e) => setIncludePendingMaterials(e.target.checked)}
+                  className="mt-0.5 rounded border-amber-600 bg-slate-950 text-amber-500 cursor-pointer"
+                />
+                <div>
+                  <span className="text-xs font-semibold text-amber-200 block">
+                    Include Pending Material Charges ({pendingMaterials.items.length} unbilled item{pendingMaterials.items.length === 1 ? '' : 's'})
+                  </span>
+                  <span className="text-[10px] text-amber-300/80 font-mono block">
+                    {pendingMaterials.summaryLabel}
+                  </span>
+                </div>
+              </div>
+              <span className="font-mono font-bold text-xs text-amber-300 shrink-0">
+                +{formatCurrency(pendingMaterials.totalAmount, 0)}
+              </span>
+            </label>
+          )}
+
+          {/* Optional Additional Material Charge */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 p-3 rounded-xl bg-slate-900/50 border border-slate-800">
+            <div>
+              <label className="block text-slate-300 font-bold mb-1 font-mono text-[11px]">
+                Add Material Charge (Optional, Rs.)
+              </label>
+              <input
+                type="number"
+                min={0}
+                step="1"
+                value={extraMaterialCharge}
+                onChange={(e) => setExtraMaterialCharge(e.target.value)}
+                placeholder="0"
+                className="w-full bg-slate-950 border border-slate-700 text-slate-100 font-mono px-3 py-1.5 rounded-lg text-xs focus:outline-none focus:border-amber-500"
+              />
+            </div>
+            <div>
+              <label className="block text-slate-300 font-bold mb-1 font-mono text-[11px]">
+                Material Description
+              </label>
+              <input
+                type="text"
+                value={extraMaterialLabel}
+                onChange={(e) => setExtraMaterialLabel(e.target.value)}
+                placeholder="e.g., Patch cord, Drop wire, Connector"
+                className="w-full bg-slate-950 border border-slate-700 text-slate-100 font-mono px-3 py-1.5 rounded-lg text-xs focus:outline-none focus:border-amber-500"
+              />
+            </div>
+          </div>
+
           {availableCreditBalance > 0 && (
             <label className="flex items-center justify-between gap-2 p-3 rounded-xl bg-emerald-950/35 border border-emerald-700/60 cursor-pointer">
               <div className="flex items-center gap-2">
@@ -1411,9 +1532,12 @@ export const CreateInvoiceModal: React.FC<CreateInvoiceModalProps> = ({
               <span className="text-xl font-bold font-mono text-cyan-300">
                 {formatCurrency(creditBilling.finalPayable)}
               </span>
-              {(billingSummary.discountAmount > 0 || creditBilling.creditApplied > 0) && (
+              {(billingSummary.discountAmount > 0 || creditBilling.creditApplied > 0 || totalMaterialCharges > 0) && (
                 <span className="text-[11px] text-emerald-400 font-mono block mt-0.5">
                   Package: Rs. {billingSummary.baseAmount.toLocaleString()}
+                  {totalMaterialCharges > 0
+                    ? ` | Material: +Rs. ${totalMaterialCharges.toLocaleString()}`
+                    : ''}
                   {billingSummary.discountAmount > 0
                     ? ` | Disc: -Rs. ${billingSummary.discountAmount.toLocaleString()}`
                     : ''}

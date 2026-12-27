@@ -56,6 +56,14 @@ import {
   readSubscriberScheduledPlan,
   readSubscriberScheduledPlanRate,
 } from './planChange';
+import {
+  extractMaterialChargesFromInvoice,
+  fetchUnbilledMaterialChargesForSubscriber,
+  fetchUnbilledMaterialChargesMap,
+  formatMaterialChargesNoteSegment,
+  markMaterialLogsAsBilled,
+  resolvePackagePriceFromInvoice,
+} from './materialCharges';
 
 export const PARENT_FLEET_ROUTER = 'SADDAR FLEET ROUTER';
 
@@ -813,6 +821,9 @@ export async function restoreSubscriberOnInvoicePaid(
     performedBy?: string;
     skipWalletDeduction?: boolean;
     amountPaid?: number;
+    baseAmount?: number;
+    materialCharges?: number;
+    totalAmount?: number;
     invoiceNo?: string;
     paymentMethod?: string;
     skipAutoWhatsapp?: boolean;
@@ -1205,6 +1216,30 @@ export async function restoreSubscriberOnInvoicePaid(
     // 6. Zero-click background WhatsApp Paid Receipt & Monthly Recharge Confirmation
     if (!options?.skipAutoWhatsapp && typeof window !== 'undefined') {
       const subData = userRes?.data as any;
+      let waMaterialCharges = Math.max(0, Math.round(Number(options?.materialCharges ?? 0)));
+      let waTotalAmount = Math.max(0, Math.round(Number(options?.totalAmount ?? options?.amountPaid ?? 0)));
+      let waBaseAmount = Math.max(0, Math.round(Number(options?.baseAmount ?? 0)));
+      if (options?.invoiceNo && (waMaterialCharges === 0 || waBaseAmount === 0)) {
+        try {
+          const { data: invRow } = await supabase
+            .from('invoices')
+            .select('amount, base_amount, discount_amount, material_charges, notes')
+            .eq('invoice_no', options.invoiceNo)
+            .limit(1)
+            .maybeSingle();
+          if (invRow) {
+            const parsedMat = extractMaterialChargesFromInvoice(invRow as any);
+            if (waMaterialCharges === 0 && parsedMat > 0) waMaterialCharges = Math.round(parsedMat);
+            if (waTotalAmount === 0 && Number((invRow as any).amount) > 0) {
+              waTotalAmount = Math.round(Number((invRow as any).amount));
+            }
+            if (waBaseAmount === 0) {
+              waBaseAmount = resolvePackagePriceFromInvoice(invRow as any, waTotalAmount, waMaterialCharges);
+            }
+          }
+        } catch {}
+      }
+      const paidVal = options?.amountPaid ?? (waTotalAmount > 0 ? waTotalAmount : Number(subData?.monthly_fee || 0));
       void triggerAutoWhatsAppNotification({
         eventType: 'PAYMENT_RESTORED',
         subscriberUsername: cleanUser,
@@ -1214,7 +1249,10 @@ export async function restoreSubscriberOnInvoicePaid(
           username: cleanUser,
           phone: subData?.phone || undefined,
           packageName: restoredProfile,
-          amountPaid: options?.amountPaid ?? Number(subData?.monthly_fee || 0),
+          amountPaid: paidVal,
+          totalAmount: waTotalAmount > 0 ? waTotalAmount : paidVal,
+          baseAmount: waBaseAmount > 0 ? waBaseAmount : undefined,
+          materialCharges: waMaterialCharges > 0 ? waMaterialCharges : undefined,
           remainingBalance: 0,
           invoiceNo: options?.invoiceNo,
           paymentMethod: options?.paymentMethod || 'Verified Payment',
@@ -1324,6 +1362,7 @@ const OPTIONAL_INVOICE_COLS = new Set([
   'subscriber_id',
   'tenant_id',
   'base_amount',
+  'material_charges',
   'discount_amount',
   'net_amount',
   'auto_generated',
@@ -3623,10 +3662,13 @@ export async function generateNextMonthBillOnShift(params: {
 
   const rawDiscount = resolveSubscriberDiscountAmount(subscriber as any);
   const netBeforeCredit = Math.max(0, baseMonthlyAmount - rawDiscount);
+  const unbilledMaterials = await fetchUnbilledMaterialChargesForSubscriber(supabase, uname);
+  const materialCharges = Math.round(unbilledMaterials.totalAmount);
+  const netWithMaterials = netBeforeCredit + materialCharges;
   const availableCredit = readSubscriberCreditBalance(subscriber);
   const { creditApplied, finalPayable: monthlyAmount, remainingCredit } =
     computeCreditAppliedBilling({
-      netBillAmount: netBeforeCredit,
+      netBillAmount: netWithMaterials,
       creditBalance: availableCredit,
     });
 
@@ -3646,6 +3688,9 @@ export async function generateNextMonthBillOnShift(params: {
 
   const extraNotes: string[] = [];
   if (scheduledPlan) extraNotes.push(`Scheduled plan applied: ${scheduledPlan}.`);
+  if (materialCharges > 0) {
+    extraNotes.push(formatMaterialChargesNoteSegment(materialCharges, unbilledMaterials.summaryLabel));
+  }
   if (creditApplied > 0) extraNotes.push(`Credit Balance Applied: -Rs. ${creditApplied.toLocaleString()}.`);
   if (previousUnpaidBalance > 0) {
     extraNotes.push(`Previous unpaid balance: Rs. ${Math.round(previousUnpaidBalance).toLocaleString()}.`);
@@ -3662,6 +3707,7 @@ export async function generateNextMonthBillOnShift(params: {
     assigned_agent_name: assignedAgentName,
     amount: monthlyAmount,
     base_amount: baseMonthlyAmount,
+    material_charges: materialCharges,
     discount_amount: rawDiscount + creditApplied,
     net_amount: monthlyAmount,
     paid_amount: 0,
@@ -3695,6 +3741,15 @@ export async function generateNextMonthBillOnShift(params: {
     };
   }
 
+  if (unbilledMaterials.itemIds.length > 0) {
+    await markMaterialLogsAsBilled(supabase, unbilledMaterials.itemIds, {
+      invoiceId: (insertedRow as any)?.id || null,
+      invoiceNo,
+    }).catch(() => {});
+  }
+
+  const persistedInvoiceTotal = Math.round(Number((insertedRow as any)?.amount ?? monthlyAmount));
+
   if (creditApplied > 0 && subscriberId) {
     const nextPerms = buildScheduledAndCreditPermissionsPatch(subscriber?.permissions, {
       creditBalance: remainingCredit,
@@ -3718,7 +3773,7 @@ export async function generateNextMonthBillOnShift(params: {
     previous_profile: packageName,
     applied_profile: packageName,
     triggered_by: 'ADMIN',
-    notes: `Generated next-month DUE invoice #${invoiceNo} (${billingMonthLabel}, Due: ${newDueDate}, Rs. ${monthlyAmount.toLocaleString()}) via Shift +1M from #${inv.invoice_no}.`,
+    notes: `Generated next-month DUE invoice #${invoiceNo} (${billingMonthLabel}, Due: ${newDueDate}, Rs. ${persistedInvoiceTotal.toLocaleString()}${materialCharges > 0 ? ` incl. Material Rs. ${materialCharges.toLocaleString()}` : ''}) via Shift +1M from #${inv.invoice_no}.`,
     created_at: nowIso,
   }).catch(() => {});
 
@@ -3742,8 +3797,11 @@ export async function generateNextMonthBillOnShift(params: {
           phone: subPhone,
           packageName,
           invoiceNo,
-          amountDue: monthlyAmount,
-          totalAmount: monthlyAmount,
+          baseAmount: baseMonthlyAmount,
+          materialCharges: materialCharges > 0 ? materialCharges : undefined,
+          discountAmount: rawDiscount + creditApplied > 0 ? rawDiscount + creditApplied : undefined,
+          amountDue: persistedInvoiceTotal,
+          totalAmount: persistedInvoiceTotal,
           dueDate: newDueDate,
           expiryDate: newDueDate,
           previousUnpaidBalance: previousUnpaidBalance > 0 ? previousUnpaidBalance : undefined,
@@ -3959,11 +4017,12 @@ export async function runFiveDayPreExpiryAutoBillingClient(options?: {
     clientQuery = clientQuery.eq('dealer_id', options.dealerId);
   }
 
-  const [{ data: clients }, { data: existingInvoices }] = await Promise.all([
+  const [{ data: clients }, { data: existingInvoices }, unbilledMaterialsMap] = await Promise.all([
     clientQuery,
     supabase
       .from('invoices')
       .select('id, invoice_no, subscriber_username, amount, paid_amount, status, due_date, created_at'),
+    fetchUnbilledMaterialChargesMap(supabase),
   ]);
 
   const activeClients = ((clients || []) as Array<Record<string, any>>).filter((c) => {
@@ -4085,9 +4144,18 @@ export async function runFiveDayPreExpiryAutoBillingClient(options?: {
     );
     if (netBeforeCredit <= 0) continue;
 
+    const subUnbilledMaterials = unbilledMaterialsMap.get(uname) || {
+      totalAmount: 0,
+      items: [],
+      itemIds: [],
+      summaryLabel: '',
+    };
+    const materialCharges = Math.round(subUnbilledMaterials.totalAmount);
+    const totalBeforeCredit = netBeforeCredit + materialCharges;
+
     const availableCredit = readSubscriberCreditBalance(sub as any);
     const { creditApplied, finalPayable, remainingCredit } = computeCreditAppliedBilling({
-      netBillAmount: netBeforeCredit,
+      netBillAmount: totalBeforeCredit,
       creditBalance: availableCredit,
     });
 
@@ -4103,18 +4171,22 @@ export async function runFiveDayPreExpiryAutoBillingClient(options?: {
 
     const noteParts: string[] = [];
     if (scheduledPlan) noteParts.push(`Scheduled plan applied: ${scheduledPlan}.`);
+    if (materialCharges > 0) {
+      noteParts.push(formatMaterialChargesNoteSegment(materialCharges, subUnbilledMaterials.summaryLabel));
+    }
     if (creditApplied > 0) noteParts.push(`Credit Applied: -Rs. ${creditApplied.toLocaleString()}.`);
     if (previousArrears > 0) noteParts.push(`Previous unpaid balance: Rs. ${previousArrears.toLocaleString()}.`);
     const autoNotes =
       noteParts.length > 0 ? `Auto-generated pre-expiry cycle bill. ${noteParts.join(' ')}` : undefined;
 
-    const { error } = await safeInsertInvoiceInSupabase({
+    const { data: insertedAutoInv, error } = await safeInsertInvoiceInSupabase({
       invoice_no: invoiceNo,
       subscriber_username: uname,
       assigned_agent_id: null,
       assigned_agent_name: null,
       amount: finalPayable,
       base_amount: baseAmount,
+      material_charges: materialCharges,
       discount_amount: discountAmount + creditApplied,
       net_amount: finalPayable,
       auto_generated: true,
@@ -4132,6 +4204,13 @@ export async function runFiveDayPreExpiryAutoBillingClient(options?: {
       notes: autoNotes,
       created_at: nowIso,
     });
+
+    if (!error && subUnbilledMaterials.itemIds.length > 0) {
+      await markMaterialLogsAsBilled(supabase, subUnbilledMaterials.itemIds, {
+        invoiceId: (insertedAutoInv as any)?.id || null,
+        invoiceNo,
+      }).catch(() => {});
+    }
 
     if (!error && creditApplied > 0 && sub.id) {
       const nextPerms = buildScheduledAndCreditPermissionsPatch((sub as any).permissions, {
@@ -4154,8 +4233,9 @@ export async function runFiveDayPreExpiryAutoBillingClient(options?: {
       continue;
     }
 
+    const persistedAutoTotal = Math.round(Number((insertedAutoInv as any)?.amount ?? finalPayable));
     invoicesGenerated++;
-    totalBilled += finalPayable;
+    totalBilled += persistedAutoTotal;
     existingCycleKey.add(`${uname}::${targetYm}`);
     const list = existingDueDatesByUser.get(uname) || [];
     list.push(alignedDueMs);
@@ -4174,9 +4254,10 @@ export async function runFiveDayPreExpiryAutoBillingClient(options?: {
             phone: sub.phone,
             packageName: pkgName,
             invoiceNo,
-            amountDue: finalPayable,
-            totalAmount: finalPayable,
+            amountDue: persistedAutoTotal,
+            totalAmount: persistedAutoTotal,
             baseAmount,
+            materialCharges: materialCharges > 0 ? materialCharges : undefined,
             discountAmount,
             previousUnpaidBalance: previousArrears,
             dueDate: alignedDueYmd,

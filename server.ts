@@ -77,6 +77,7 @@ import {
 } from './src/server/expirySweepEngine.ts';
 import { createClient } from '@supabase/supabase-js';
 import {
+  normalizeSupabaseUrl,
   supabase as defaultSupabaseClient,
   unscopedSupabase as defaultUnscopedSupabaseClient,
 } from './src/services/supabaseClient.ts';
@@ -159,9 +160,10 @@ initPostgres()
     console.warn('[DB] Postgres init check completed:', err.message);
   });
 
-const SERVER_SUPABASE_URL = String(
-  process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || ''
-).trim();
+const SERVER_SUPABASE_URL = normalizeSupabaseUrl(
+  process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL,
+  ''
+);
 const SERVER_SUPABASE_SERVICE_ROLE_KEY = String(
   process.env.SUPABASE_SERVICE_ROLE_KEY || ''
 ).trim();

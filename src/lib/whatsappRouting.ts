@@ -349,6 +349,7 @@ export interface AutomatedMessageTemplateVars {
   packageName?: string | null;
   monthlyFee?: number | null;
   baseAmount?: number | null;
+  materialCharges?: number | null;
   discountAmount?: number | null;
   amountDue?: number | null;
   amountPaid?: number | null;
@@ -395,20 +396,32 @@ export function buildAutomatedWhatsAppMessage(vars: AutomatedMessageTemplateVars
   const isReceiptEvent =
     vars.eventType === 'PAYMENT_RESTORED' || vars.eventType === 'AGENT_PAYMENT_RECEIPT';
   const discountAmt = Math.max(0, Math.round(Number(vars.discountAmount ?? 0)));
+  const materialAmt = Math.max(0, Math.round(Number(vars.materialCharges ?? 0)));
+  const rawTotalAmount = Math.max(0, Math.round(Number(vars.totalAmount ?? vars.amountDue ?? vars.monthlyFee ?? 0)));
   const rawCurrentCycleAmount = isReceiptEvent
     ? Math.round(Number(vars.amountPaid ?? vars.totalAmount ?? vars.amountDue ?? 0))
-    : Math.round(Number(vars.amountDue ?? vars.totalAmount ?? vars.monthlyFee ?? 0));
+    : vars.totalAmount !== undefined && vars.totalAmount !== null && Number(vars.totalAmount) > 0
+      ? Math.round(Number(vars.totalAmount))
+      : Math.round(Number(vars.amountDue ?? vars.monthlyFee ?? 0));
   const currentCycleAmount = Math.max(0, rawCurrentCycleAmount);
   const prevUnpaid = isReceiptEvent
     ? 0
     : Math.max(0, Math.round(Number(vars.previousUnpaidBalance ?? 0)));
   const effectiveTotalPayable = currentCycleAmount + prevUnpaid;
+  const invoiceBasisTotal = isReceiptEvent
+    ? (rawTotalAmount > 0 ? rawTotalAmount : currentCycleAmount)
+    : currentCycleAmount;
+  const baseColRaw = Math.max(0, Math.round(Number(vars.baseAmount ?? 0)));
   const baseAmt =
-    Number(vars.baseAmount) > 0
-      ? Math.round(Number(vars.baseAmount))
-      : discountAmt > 0
-        ? currentCycleAmount + discountAmt
-        : currentCycleAmount;
+    baseColRaw > 0
+      ? materialAmt > 0 && Math.abs(baseColRaw - invoiceBasisTotal) < 1 && invoiceBasisTotal > materialAmt
+        ? Math.max(0, invoiceBasisTotal - materialAmt)
+        : baseColRaw
+      : materialAmt > 0
+        ? Math.max(0, invoiceBasisTotal - materialAmt + discountAmt)
+        : discountAmt > 0
+          ? invoiceBasisTotal + discountAmt
+          : invoiceBasisTotal;
 
   const renderValues = {
     client_name: clientName,
@@ -422,6 +435,8 @@ export function buildAutomatedWhatsAppMessage(vars: AutomatedMessageTemplateVars
     net_amount: currentCycleAmount,
     prev_due: prevUnpaid,
     base_amount: baseAmt,
+    package_price: baseAmt,
+    material_charges: materialAmt,
     discount_amount: discountAmt,
     due_date: vars.dueDate || vars.expiryDate || 'Current Cycle',
     grace_date: vars.graceDate || vars.dueDate || 'Within 3 days',
@@ -441,11 +456,29 @@ export function buildAutomatedWhatsAppMessage(vars: AutomatedMessageTemplateVars
     portal_url: vars.portalUrl || '',
   };
 
+  const buildMaterialBreakdownLines = (totalLabel: 'Total Payable' | 'Total Paid', finalVal: number): string => {
+    const lines: string[] = [];
+    lines.push(`• *Monthly Package:* Rs. ${baseAmt.toLocaleString()}`);
+    if (materialAmt > 0) {
+      lines.push(`• *Material Charges:* Rs. ${materialAmt.toLocaleString()}`);
+    }
+    if (discountAmt > 0) {
+      lines.push(`• *Discount:* -Rs. ${discountAmt.toLocaleString()}`);
+    }
+    if (prevUnpaid > 0 && totalLabel === 'Total Payable') {
+      lines.push(`• *Previous Balance:* Rs. ${prevUnpaid.toLocaleString()}`);
+    }
+    lines.push(`• *${totalLabel}:* Rs. ${Math.max(0, Math.round(finalVal)).toLocaleString()}`);
+    return lines.join('\n');
+  };
+
   if (vars.eventType === 'CUSTOM_MESSAGE') {
     const rawCustom = String(vars.customMessage || vars.customNote || '').trim();
     if (rawCustom) {
       let renderedCustom = renderWhatsAppTemplate(rawCustom, renderValues);
-      if (prevUnpaid > 0 && !renderedCustom.includes('Prev Balance:')) {
+      if (materialAmt > 0 && !renderedCustom.includes('Material Charges:')) {
+        renderedCustom += `\n${buildMaterialBreakdownLines(isReceiptEvent ? 'Total Paid' : 'Total Payable', effectiveTotalPayable)}`;
+      } else if (prevUnpaid > 0 && !renderedCustom.includes('Prev Balance:')) {
         renderedCustom += `\n• *Billing Breakdown:* Current Bill: Rs. ${currentCycleAmount.toLocaleString()} | Prev Balance: Rs. ${prevUnpaid.toLocaleString()} | Total Payable: Rs. ${effectiveTotalPayable.toLocaleString()}`;
       }
       return renderedCustom;
@@ -466,7 +499,17 @@ export function buildAutomatedWhatsAppMessage(vars: AutomatedMessageTemplateVars
       vars.eventType === 'GRACE_PERIOD_3D' ||
       vars.eventType === 'AUTO_SUSPENSION';
 
-    if (isBillingNotice && prevUnpaid > 0 && !rendered.includes('Total Payable:')) {
+    if (isBillingNotice && materialAmt > 0) {
+      if (!rendered.includes('Material Charges:')) {
+        const anchorLine = rendered.match(/^(• \*?(?:Amount Due|Total Payable|Outstanding Due|Monthly Package):\*?.*)$/im);
+        const breakdownBlock = buildMaterialBreakdownLines('Total Payable', effectiveTotalPayable);
+        if (anchorLine && !templateBody.includes('{material_charges}')) {
+          rendered = rendered.replace(anchorLine[0], breakdownBlock);
+        } else {
+          rendered += `\n${breakdownBlock}`;
+        }
+      }
+    } else if (isBillingNotice && prevUnpaid > 0 && !rendered.includes('Total Payable:')) {
       if (discountAmt > 0) {
         rendered += `\n• *Billing Breakdown:* Package: Rs. ${baseAmt.toLocaleString()} - Discount: Rs. ${discountAmt.toLocaleString()} = Current Bill: Rs. ${currentCycleAmount.toLocaleString()} | Prev Balance: Rs. ${prevUnpaid.toLocaleString()} | Total Payable: Rs. ${effectiveTotalPayable.toLocaleString()}`;
       } else {
@@ -480,6 +523,16 @@ export function buildAutomatedWhatsAppMessage(vars: AutomatedMessageTemplateVars
       !rendered.includes('Net Payable:')
     ) {
       rendered += `\n• *Billing Breakdown:* Package: Rs. ${baseAmt.toLocaleString()} | Discount: Rs. ${discountAmt.toLocaleString()} | Net Payable: Rs. ${currentCycleAmount.toLocaleString()}`;
+    }
+
+    if (isReceiptEvent && materialAmt > 0 && !rendered.includes('Material Charges:')) {
+      const matLine = `• *Material Charges:* Rs. ${materialAmt.toLocaleString()}`;
+      const pkgLineMatch = rendered.match(/^(• \*?(?:Monthly Package|Active Package|Package):\*?.*)$/im);
+      if (pkgLineMatch && !templateBody.includes('{material_charges}')) {
+        rendered = rendered.replace(pkgLineMatch[0], `${pkgLineMatch[0]}\n${matLine}`);
+      } else {
+        rendered += `\n${buildMaterialBreakdownLines('Total Paid', currentCycleAmount)}`;
+      }
     }
 
     const anchoredDue = String(vars.anchoredDueDate || '').trim();
@@ -1484,6 +1537,9 @@ export async function dispatchDualPaymentReceiptWhatsApp(payload: {
   packageName?: string | null;
   amountPaid: number;
   totalAmount?: number;
+  baseAmount?: number;
+  materialCharges?: number;
+  discountAmount?: number;
   remainingBalance?: number;
   paymentMethod?: string | null;
   expiryDate?: string | null;
@@ -1564,6 +1620,9 @@ export async function dispatchDualPaymentReceiptWhatsApp(payload: {
           invoiceNo: payload.invoiceNo,
           amountPaid: payload.amountPaid,
           totalAmount: payload.totalAmount ?? payload.amountPaid,
+          baseAmount: payload.baseAmount,
+          materialCharges: payload.materialCharges,
+          discountAmount: payload.discountAmount,
           remainingBalance: payload.remainingBalance ?? 0,
           paymentMethod: payload.paymentMethod || 'Cash',
           expiryDate: payload.expiryDate || undefined,

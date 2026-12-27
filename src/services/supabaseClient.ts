@@ -10,13 +10,40 @@ import {
 const DEFAULT_SUPABASE_URL = 'https://qstqegwpibztpirncpga.supabase.co';
 const DEFAULT_SUPABASE_ANON_KEY = 'sb_publishable_Ce_QIF3wHFISjJtTiYGY-Q_qs6miPTU';
 
-export const SUPABASE_URL =
-  (typeof import.meta !== 'undefined' && import.meta.env?.VITE_SUPABASE_URL
-    ? String(import.meta.env.VITE_SUPABASE_URL).trim()
-    : '') || DEFAULT_SUPABASE_URL;
+/**
+ * Normalizes a Supabase URL from env vars (strips wrapping quotes, angle/square brackets,
+ * or markdown link syntax like `[https://...](https://...)`) and validates HTTP(S) protocol.
+ */
+export function normalizeSupabaseUrl(raw: unknown, fallback = DEFAULT_SUPABASE_URL): string {
+  const str = String(raw ?? '').trim();
+  if (!str) return fallback;
+
+  const mdLinkMatch = str.match(/\((https?:\/\/[^\s)]+)\)/i);
+  const unwrapped = (
+    mdLinkMatch
+      ? mdLinkMatch[1]
+      : str.replace(/^[\s"'`[\]<>()]+|[\s"'`[\]<>()]+$/g, '')
+  ).trim();
+
+  try {
+    const parsed = new URL(unwrapped);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return unwrapped.replace(/\/+$/, '');
+    }
+  } catch {
+    // Fall through to fallback
+  }
+
+  return fallback;
+}
+
+export const SUPABASE_URL = normalizeSupabaseUrl(
+  typeof import.meta !== 'undefined' ? import.meta.env?.VITE_SUPABASE_URL : undefined,
+  DEFAULT_SUPABASE_URL
+);
 export const SUPABASE_ANON_KEY =
   (typeof import.meta !== 'undefined' && import.meta.env?.VITE_SUPABASE_ANON_KEY
-    ? String(import.meta.env.VITE_SUPABASE_ANON_KEY).trim()
+    ? String(import.meta.env.VITE_SUPABASE_ANON_KEY).trim().replace(/^["']|["']$/g, '')
     : '') || DEFAULT_SUPABASE_ANON_KEY;
 
 /**
@@ -413,6 +440,7 @@ export interface SupabaseInvoice {
   package_name?: string | null;
   amount: number;
   base_amount?: number | null;
+  material_charges?: number | null;
   discount_amount?: number | null;
   net_amount?: number | null;
   auto_generated?: boolean | null;
@@ -439,6 +467,7 @@ ALTER TABLE public.invoices
   ADD COLUMN IF NOT EXISTS billing_month TEXT,
   ADD COLUMN IF NOT EXISTS notes TEXT,
   ADD COLUMN IF NOT EXISTS base_amount NUMERIC,
+  ADD COLUMN IF NOT EXISTS material_charges NUMERIC DEFAULT 0,
   ADD COLUMN IF NOT EXISTS discount_amount NUMERIC DEFAULT 0,
   ADD COLUMN IF NOT EXISTS net_amount NUMERIC,
   ADD COLUMN IF NOT EXISTS auto_generated BOOLEAN DEFAULT FALSE,
@@ -448,6 +477,10 @@ ALTER TABLE public.invoices
   ADD COLUMN IF NOT EXISTS next_due_date DATE,
   ADD COLUMN IF NOT EXISTS previous_expiry_date DATE,
   ADD COLUMN IF NOT EXISTS previous_status TEXT;
+
+ALTER TABLE public.subscriber_inventory_logs
+  ADD COLUMN IF NOT EXISTS invoice_id UUID,
+  ADD COLUMN IF NOT EXISTS invoice_no TEXT;
 
 NOTIFY pgrst, 'reload schema';`;
 
@@ -527,6 +560,8 @@ export interface SupabaseSubscriberInventoryLog {
   quantity: number;
   unit_cost: number;
   added_to_invoice?: boolean;
+  invoice_id?: string | null;
+  invoice_no?: string | null;
   installed_by_agent_name?: string | null;
   created_at?: string;
 }

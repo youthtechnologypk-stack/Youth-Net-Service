@@ -33,6 +33,11 @@ import {
   readSubscriberScheduledPlan,
   readSubscriberScheduledPlanRate,
 } from '../lib/planChange';
+import {
+  fetchUnbilledMaterialChargesMap,
+  formatMaterialChargesNoteSegment,
+  markMaterialLogsAsBilled,
+} from '../lib/materialCharges';
 
 export {
   DEFAULT_ISP_BILLING_SETTINGS,
@@ -85,10 +90,10 @@ export interface ExpirySweepResult {
 }
 
 export function getServerSupabase(): SupabaseClient {
-  const url =
-    process.env.SUPABASE_URL ||
-    process.env.VITE_SUPABASE_URL ||
-    DEFAULT_SUPABASE_URL;
+  const rawUrl = String(process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '').trim();
+  const mdMatch = rawUrl.match(/\((https?:\/\/[^\s)]+)\)/i);
+  const candidate = (mdMatch ? mdMatch[1] : rawUrl.replace(/^[\s"'`[\]<>()]+|[\s"'`[\]<>()]+$/g, '')).trim();
+  const url = /^https?:\/\/.+/i.test(candidate) ? candidate.replace(/\/+$/, '') : DEFAULT_SUPABASE_URL;
   const key =
     process.env.SUPABASE_SERVICE_ROLE_KEY ||
     process.env.SUPABASE_ANON_KEY ||
@@ -1232,6 +1237,7 @@ async function safeInsertDueInvoiceServer(
     'cycle_day',
     'billing_cycle_day',
     'base_amount',
+    'material_charges',
     'discount_amount',
     'net_amount',
     'auto_generated',
@@ -1435,6 +1441,7 @@ export async function runAutoBillingCycle(options?: {
       return true;
     });
 
+    const unbilledMaterialsMap = await fetchUnbilledMaterialChargesMap(supabase);
     let invoicesGenerated = 0;
     let whatsappSent = 0;
     let skippedExisting = 0;
@@ -1497,9 +1504,18 @@ export async function runAutoBillingCycle(options?: {
 
       if (baseRate <= 0) continue;
 
+      const subUnbilledMaterials = unbilledMaterialsMap.get(uname) || {
+        totalAmount: 0,
+        items: [],
+        itemIds: [],
+        summaryLabel: '',
+      };
+      const materialCharges = Math.round(subUnbilledMaterials.totalAmount);
+      const totalBeforeCredit = netBeforeCredit + materialCharges;
+
       const availableCredit = readSubscriberCreditBalance(sub as any);
       const { creditApplied, finalPayable, remainingCredit } = computeCreditAppliedBilling({
-        netBillAmount: netBeforeCredit,
+        netBillAmount: totalBeforeCredit,
         creditBalance: availableCredit,
       });
 
@@ -1527,6 +1543,9 @@ export async function runAutoBillingCycle(options?: {
       if (scheduledPlan) {
         noteParts.push(`Scheduled plan applied for cycle: ${scheduledPlan}.`);
       }
+      if (materialCharges > 0) {
+        noteParts.push(formatMaterialChargesNoteSegment(materialCharges, subUnbilledMaterials.summaryLabel));
+      }
       if (creditApplied > 0) {
         noteParts.push(`Credit Balance Applied: -Rs. ${creditApplied.toLocaleString()}.`);
       }
@@ -1538,7 +1557,7 @@ export async function runAutoBillingCycle(options?: {
           ? `Auto-generated pre-expiry cycle bill. ${noteParts.join(' ')}`
           : undefined;
 
-      const { error: insertErr } = await safeInsertDueInvoiceServer(supabase, {
+      const { data: insertedAutoInv, error: insertErr } = await safeInsertDueInvoiceServer(supabase, {
         tenant_id: subTenantId,
         invoice_no: invoiceNo,
         subscriber_username: uname,
@@ -1546,6 +1565,7 @@ export async function runAutoBillingCycle(options?: {
         assigned_agent_name: null,
         amount: finalPayable,
         base_amount: baseRate,
+        material_charges: materialCharges,
         discount_amount: discount + creditApplied,
         net_amount: finalPayable,
         auto_generated: true,
@@ -1568,6 +1588,13 @@ export async function runAutoBillingCycle(options?: {
         failed++;
         errors.push(`Invoice insert failed for @${uname}: ${insertErr.message || 'Unknown error'}`);
         continue;
+      }
+
+      if (subUnbilledMaterials.itemIds.length > 0) {
+        await markMaterialLogsAsBilled(supabase, subUnbilledMaterials.itemIds, {
+          invoiceId: insertedAutoInv?.id || null,
+          invoiceNo,
+        }).catch(() => {});
       }
 
       if (creditApplied > 0 && sub.id) {
@@ -1596,8 +1623,9 @@ export async function runAutoBillingCycle(options?: {
         }
       }
 
+      const persistedInvoiceTotal = Math.round(Number(insertedAutoInv?.amount ?? finalPayable));
       invoicesGenerated++;
-      totalBilled += finalPayable;
+      totalBilled += persistedInvoiceTotal;
       existingMonthsByUser.add(targetMonthKey);
       existingDates.push(expUtcMs);
       existingDueMsByUser.set(uname, existingDates);
@@ -1617,9 +1645,10 @@ export async function runAutoBillingCycle(options?: {
               packageName: pkgName,
               invoiceNo,
               baseAmount: baseRate,
+              materialCharges: materialCharges > 0 ? materialCharges : undefined,
               discountAmount: discount,
-              amountDue: finalPayable,
-              totalAmount: finalPayable,
+              amountDue: persistedInvoiceTotal,
+              totalAmount: persistedInvoiceTotal,
               previousUnpaidBalance: previousArrears,
               dueDate: invoiceDueYmd,
               expiryDate: expiryYmd,

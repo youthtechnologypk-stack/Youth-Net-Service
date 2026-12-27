@@ -107,6 +107,10 @@ import {
 } from '../lib/whatsappRouting';
 import { deleteInvoiceApi, updateInvoiceApi } from '../lib/inventoryInvoiceSync';
 import {
+  extractMaterialChargesFromInvoice,
+  resolvePackagePriceFromInvoice,
+} from '../lib/materialCharges';
+import {
   FIELD_STAFF_ROLES,
   type LiveFieldAgentLedger,
   computeBillingAnchorDay,
@@ -199,6 +203,8 @@ export const BillingView: React.FC<BillingViewProps> = ({
     invoiceNo: string;
     amountPaid: number;
     totalAmount: number;
+    baseAmount?: number;
+    materialCharges?: number;
     remainingBalance: number;
     paymentMethod: string;
     collectorName: string;
@@ -747,6 +753,9 @@ export const BillingView: React.FC<BillingViewProps> = ({
       const remainingAfterPay = Math.max(0, totalAmount - finalPaidAmount);
       const invoiceSnapshot = { ...selectedInvoice };
 
+      const snapMaterialCharges = extractMaterialChargesFromInvoice(invoiceSnapshot as any);
+      const snapBaseAmount = resolvePackagePriceFromInvoice(invoiceSnapshot as any, totalAmount, snapMaterialCharges);
+
       setLastPaidReceiptPayload({
         username: invoiceSnapshot.subscriber_username,
         fullName: clientMatch?.full_name || invoiceSnapshot.subscriber_username,
@@ -754,6 +763,8 @@ export const BillingView: React.FC<BillingViewProps> = ({
         invoiceNo: invoiceSnapshot.invoice_no,
         amountPaid: enteredVal,
         totalAmount,
+        baseAmount: snapBaseAmount,
+        materialCharges: snapMaterialCharges > 0 ? snapMaterialCharges : undefined,
         remainingBalance: remainingAfterPay,
         paymentMethod: paidPaymentMethod,
         collectorName,
@@ -814,6 +825,8 @@ export const BillingView: React.FC<BillingViewProps> = ({
             'Fiber Broadband',
           amountPaid: enteredVal,
           totalAmount,
+          baseAmount: snapBaseAmount,
+          materialCharges: snapMaterialCharges > 0 ? snapMaterialCharges : undefined,
           remainingBalance: remainingAfterPay,
           paymentMethod: paidPaymentMethod,
           expiryDate: nextExpiryStr,
@@ -2178,6 +2191,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
       invoiceNo: item.invoiceNo,
       amountDue: item.amountDue,
       baseAmount: item.baseAmount,
+      materialCharges: item.materialCharges,
       discountAmount: item.discountAmount,
       previousArrears: item.previousArrears,
       activePaymentAccounts,
@@ -2246,12 +2260,8 @@ export const BillingView: React.FC<BillingViewProps> = ({
               Math.round(totalAmount) === Math.max(0, Math.round(subProfileBase - subProfileDiscount))
             ? subProfileDiscount
             : 0;
-      const resolvedBaseAmount =
-        Number((inv as any).base_amount) > 0
-          ? Number((inv as any).base_amount)
-          : resolvedDiscount > 0
-            ? totalAmount + resolvedDiscount
-            : totalAmount;
+      const resolvedMaterialCharges = extractMaterialChargesFromInvoice(inv as any);
+      const resolvedBaseAmount = resolvePackagePriceFromInvoice(inv as any, totalAmount, resolvedMaterialCharges);
       const isPaid = balanceDue <= 0 || (inv.status || '').toUpperCase() === 'PAID';
       const { previousArrears } = isPaid
         ? { previousArrears: 0 }
@@ -2299,6 +2309,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
           amountDue: isPaid ? 0 : balanceDue,
           totalAmount,
           baseAmount: resolvedBaseAmount,
+          materialCharges: resolvedMaterialCharges > 0 ? resolvedMaterialCharges : undefined,
           discountAmount: resolvedDiscount,
           previousUnpaidBalance: isPaid ? 0 : previousArrears,
           remainingBalance: balanceDue,
@@ -2508,6 +2519,8 @@ export const BillingView: React.FC<BillingViewProps> = ({
                       invoiceNo: lastPaidReceiptPayload.invoiceNo,
                       amountPaid: lastPaidReceiptPayload.amountPaid,
                       totalAmount: lastPaidReceiptPayload.totalAmount,
+                      baseAmount: lastPaidReceiptPayload.baseAmount,
+                      materialCharges: lastPaidReceiptPayload.materialCharges,
                       remainingBalance: lastPaidReceiptPayload.remainingBalance,
                       paymentMethod: lastPaidReceiptPayload.paymentMethod,
                       expiryDate: lastPaidReceiptPayload.nextExpiryDate,

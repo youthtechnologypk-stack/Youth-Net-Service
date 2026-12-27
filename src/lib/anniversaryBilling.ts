@@ -12,6 +12,13 @@ import {
   resolveInvoiceDueDateFromInstallation,
 } from './calendarMonth';
 import { getTodayPktDateKey, toPktDateKey } from './dateFilter';
+import {
+  extractMaterialChargesFromInvoice,
+  fetchUnbilledMaterialChargesMap,
+  formatMaterialChargesNoteSegment,
+  markMaterialLogsAsBilled,
+  resolvePackagePriceFromInvoice,
+} from './materialCharges';
 
 export type NormalizedTicketPriority = 'LOW' | 'MEDIUM' | 'HIGH' | 'CRITICAL';
 
@@ -780,6 +787,7 @@ export async function runAnniversaryInvoicingCron(
       .from('invoices')
       .select('id, invoice_no, subscriber_username, amount, paid_amount, status, due_date, cycle_day, paid_at, created_at'),
   ]);
+  const unbilledMaterialsMap = await fetchUnbilledMaterialChargesMap(supabase);
 
   const activeClients = ((clients || []) as SupabasePortalUser[]).filter((c) => {
     const st = String(c.account_status || 'ACTIVE').toUpperCase();
@@ -826,6 +834,7 @@ export async function runAnniversaryInvoicingCron(
   }
 
   const toInsert: Array<Record<string, any>> = [];
+  const pendingMaterialLinks: Array<{ invoiceNo: string; itemIds: string[] }> = [];
   const subscriberAdvances: Array<{ id: string; anchorDay: number | null; nextBillingDate: string }> = [];
   let skippedExisting = 0;
   let skippedUpcomingAnchor = 0;
@@ -911,18 +920,33 @@ export async function runAnniversaryInvoicingCron(
       referenceDate: todayYmd,
     });
 
+    const subMaterials = unbilledMaterialsMap.get(uname);
+    const matAmt = subMaterials ? Math.round(subMaterials.totalAmount) : 0;
+    const totalAmountWithMaterials = Math.round(rate + matAmt);
+    const matNotes =
+      matAmt > 0 && subMaterials
+        ? formatMaterialChargesNoteSegment(matAmt, subMaterials.summaryLabel)
+        : undefined;
+
     toInsert.push({
       invoice_no: invoiceNo,
       subscriber_username: uname,
       assigned_agent_id: null,
       assigned_agent_name: null,
-      amount: rate,
+      amount: totalAmountWithMaterials,
+      base_amount: rate,
+      ...(matAmt > 0 ? { material_charges: matAmt } : {}),
+      net_amount: totalAmountWithMaterials,
+      ...(matNotes ? { notes: matNotes } : {}),
       paid_amount: 0,
       status: 'DUE',
       due_date: anchoredInvoiceDueDate,
       cycle_day: anchorDay,
       created_at: nowIso,
     });
+    if (subMaterials && subMaterials.itemIds.length > 0) {
+      pendingMaterialLinks.push({ invoiceNo, itemIds: subMaterials.itemIds });
+    }
 
     if (sub.id) {
       const candidateAdvance = addCalendarMonthsYmd(anchoredInvoiceDueDate, 1, anchorDay);
@@ -946,14 +970,47 @@ export async function runAnniversaryInvoicingCron(
 
   let insertedRows: SupabaseInvoice[] = [];
   if (toInsert.length > 0) {
-    const { data: inserted, error } = await supabase
-      .from('invoices')
-      .insert(toInsert)
-      .select();
+    let workingBatch = toInsert.map((r) => ({ ...r }));
+    let inserted: any = null;
+    let error: any = null;
+    for (let attempt = 0; attempt < 8; attempt++) {
+      const res = await supabase.from('invoices').insert(workingBatch).select();
+      inserted = res.data;
+      error = res.error;
+      if (!error) break;
+      const msg = String(error.message || '');
+      const m =
+        msg.match(/Could not find the ['"]([a-zA-Z0-9_]+)['"] column/i) ||
+        msg.match(/column\s+["']?([a-zA-Z0-9_]+)["']?\s+/i);
+      const col = m?.[1];
+      if (col && ['base_amount', 'material_charges', 'net_amount', 'notes'].includes(col)) {
+        workingBatch = workingBatch.map((row) => {
+          const copy = { ...row };
+          delete copy[col];
+          return copy;
+        });
+        continue;
+      }
+      break;
+    }
     if (error) {
       throw new Error(`Anniversary invoicing insert failed: ${error.message}`);
     }
     insertedRows = (inserted || []) as SupabaseInvoice[];
+
+    if (pendingMaterialLinks.length > 0) {
+      const insertedByNo = new Map<string, SupabaseInvoice>();
+      for (const r of insertedRows) {
+        insertedByNo.set(String(r.invoice_no || '').trim(), r);
+      }
+      for (const link of pendingMaterialLinks) {
+        const matched = insertedByNo.get(link.invoiceNo);
+        await markMaterialLogsAsBilled(supabase, link.itemIds, {
+          invoiceId: matched?.id || null,
+          invoiceNo: link.invoiceNo,
+        }).catch(() => {});
+      }
+    }
   }
 
   // Advance next_billing_date (+1 calendar month) when columns exist
@@ -982,14 +1039,19 @@ export async function runAnniversaryInvoicingCron(
   // Fire zero-click automated WhatsApp monthly invoice alerts in the background (browser context)
   if (typeof window !== 'undefined' && insertedRows.length > 0) {
     for (const invRow of insertedRows) {
+      const rowTotal = Math.round(Number(invRow.amount) || 0);
+      const rowMat = Math.round(extractMaterialChargesFromInvoice(invRow as any));
+      const rowPkg = resolvePackagePriceFromInvoice(invRow as any, rowTotal, rowMat);
       void triggerAutoWhatsAppNotification({
         eventType: 'INVOICE_GENERATED',
         subscriberUsername: invRow.subscriber_username,
         messageVars: {
           username: invRow.subscriber_username,
           invoiceNo: invRow.invoice_no,
-          amountDue: Number(invRow.amount) || 0,
-          totalAmount: Number(invRow.amount) || 0,
+          baseAmount: rowPkg,
+          materialCharges: rowMat > 0 ? rowMat : undefined,
+          amountDue: rowTotal,
+          totalAmount: rowTotal,
           dueDate: invRow.due_date,
           packageName: invRow.package_profile || invRow.package_name || 'Fiber Broadband',
         },
