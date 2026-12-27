@@ -972,6 +972,7 @@ export async function restoreSubscriberOnInvoicePaid(
       validitySummary = `Recharged +${rawDaysParam}d -> Valid till ${rechargedExpiryYmd}`;
     } else {
       const computed = computeExactCalendarMonthRechargeExpiry({
+        invoiceDueDateRaw: options?.invoiceDueDate || null,
         currentExpiryRaw,
         referenceDate: rechargeRefDate,
         installationDate: (userRecord as any)?.installation_date || null,
@@ -981,9 +982,14 @@ export async function restoreSubscriberOnInvoicePaid(
       rechargedExpiryYmd = computed.expiryYmd;
       finalExpiryIso = computed.expiryIso;
       anchorDay = computed.billingDay;
-      anchoredFromDueDate = computed.anchorSource === 'current_expiry' ? computed.baseYmd : null;
+      anchoredFromDueDate =
+        computed.anchorSource === 'invoice_due_date' || computed.anchorSource === 'current_expiry'
+          ? computed.baseYmd
+          : null;
       validitySummary =
-        computed.anchorSource === 'current_expiry'
+        computed.anchorSource === 'invoice_due_date'
+          ? `Invoice due date ${computed.baseYmd} +${rechargeMonths} Calendar Month${rechargeMonths === 1 ? '' : 's'} -> Valid till ${rechargedExpiryYmd}`
+          : computed.anchorSource === 'current_expiry'
           ? `Active expiry ${computed.baseYmd} +${rechargeMonths} Calendar Month${rechargeMonths === 1 ? '' : 's'} -> Valid till ${rechargedExpiryYmd}`
           : `Recharged +${rechargeMonths} Calendar Month${rechargeMonths === 1 ? '' : 's'} from ${computed.baseYmd} -> Valid till ${rechargedExpiryYmd}`;
     }
@@ -1468,6 +1474,7 @@ export async function syncSubscriberPackageAndRestoreIfPaid(params: {
   amountPaid?: number;
   paymentMethod?: string;
   paymentDate?: string | Date | null;
+  invoiceDueDate?: string | null;
   customExpiryDate?: string | null;
   skipAutoWhatsapp?: boolean;
   triggeredBy?: 'ADMIN' | 'AGENT_PAYMENT_SYNC' | 'CRON_2PM';
@@ -1571,6 +1578,7 @@ export async function syncSubscriberPackageAndRestoreIfPaid(params: {
         fallbackDate: params.paymentDate || new Date(),
       });
       const recharged = computeExactCalendarMonthRechargeExpiry({
+        invoiceDueDateRaw: params.invoiceDueDate || null,
         currentExpiryRaw:
           (userRow as any)?.expiry_date || (userRow as any)?.next_billing_date || null,
         referenceDate: params.paymentDate || new Date(),
@@ -1696,6 +1704,8 @@ export async function syncSubscriberPackageAndRestoreIfPaid(params: {
             invoiceNo: params.invoiceNo,
             paymentMethod: params.paymentMethod || 'Verified Payment',
             expiryDate: recharged.expiryYmd,
+            anchoredDueDate:
+              recharged.anchorSource === 'invoice_due_date' ? recharged.baseYmd : undefined,
           },
         });
       }
@@ -2373,6 +2383,7 @@ export async function bulkReceivePayments(params: {
         fallbackDate: cleanPaymentYmd,
       });
       const expectedExact = computeExactCalendarMonthRechargeExpiry({
+        invoiceDueDateRaw: invoice.due_date || null,
         currentExpiryRaw:
           clientMatch?.expiry_date || (clientMatch as any)?.next_billing_date || null,
         referenceDate: cleanPaymentYmd,

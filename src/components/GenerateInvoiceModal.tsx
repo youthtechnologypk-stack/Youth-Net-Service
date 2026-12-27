@@ -480,6 +480,7 @@ export const GenerateInvoiceModal: React.FC<GenerateInvoiceModalProps> = ({
     const paidComputedExpiry =
       status === 'paid'
         ? computeExactCalendarMonthRechargeExpiry({
+            invoiceDueDateRaw: dueDate || null,
             currentExpiryRaw:
               (matchedPortalSub as any)?.expiry_date ||
               (matchedPortalSub as any)?.next_billing_date ||
@@ -608,6 +609,7 @@ export const GenerateInvoiceModal: React.FC<GenerateInvoiceModalProps> = ({
             selectedProfile: cleanProfile,
             isPaid: status === 'paid',
             invoiceNo: finalInvoiceNumber,
+            invoiceDueDate: dueDate || null,
             paymentDate: cleanPayYmd,
             triggeredBy: 'ADMIN',
             activeRouter,

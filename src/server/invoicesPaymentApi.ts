@@ -913,6 +913,7 @@ export function registerInvoicesPaymentApi(
           fallbackDate: rawPaymentDate,
         });
         const computed = computeExactCalendarMonthRechargeExpiry({
+          invoiceDueDateRaw: existing.due_date || null,
           currentExpiryRaw: (subRow as any)?.expiry_date || (subRow as any)?.next_billing_date || null,
           referenceDate: rawPaymentDate,
           customExpiryDate: isValidYmdDate(reqNextDueRaw) ? reqNextDueRaw : undefined,

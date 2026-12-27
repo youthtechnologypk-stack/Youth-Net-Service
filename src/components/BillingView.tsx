@@ -579,6 +579,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
         fallbackDate: selectedInvoice.due_date || cleanPaymentYmd,
       });
       const expectedExactExpiry = previewNextCalendarMonthExpiry({
+        invoiceDueDateRaw: selectedInvoice.due_date || null,
         currentExpiryRaw:
           clientForRenewal?.expiry_date || (clientForRenewal as any)?.next_billing_date || null,
         referenceDate: cleanPaymentYmd,
@@ -1027,6 +1028,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
           selectedProfile: selectedProfileClean,
           isPaid: editStatus === 'PAID',
           invoiceNo: invoiceToEdit.invoice_no,
+          invoiceDueDate: updatedData.due_date || editDueDate || invoiceToEdit.due_date || null,
           paymentDate: cleanEditPayYmd,
           triggeredBy: 'ADMIN',
           activeRouter: activeRouterRef.current,
@@ -1073,6 +1075,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
         const exactDue =
           resolvedPaidExpiry ||
           previewNextCalendarMonthExpiry({
+            invoiceDueDateRaw: editDueDate || invoiceToEdit.due_date || null,
             currentExpiryRaw:
               preEditClient?.expiry_date || (preEditClient as any)?.next_billing_date || null,
             referenceDate: cleanEditPayYmd,
@@ -4205,6 +4208,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
                         fallbackDate: selectedInvoice.due_date || paymentReceivedDate,
                       });
                       const previewExp = previewNextCalendarMonthExpiry({
+                        invoiceDueDateRaw: selectedInvoice.due_date || null,
                         currentExpiryRaw:
                           subRec?.expiry_date || (subRec as any)?.next_billing_date || null,
                         referenceDate: paymentReceivedDate,
@@ -4221,7 +4225,9 @@ export const BillingView: React.FC<BillingViewProps> = ({
                             </span>
                           </div>
                           <p className="text-[11px] text-slate-300 font-mono">
-                            {previewExp.anchorSource === 'current_expiry'
+                            {previewExp.anchorSource === 'invoice_due_date'
+                              ? `Extended +1M from invoice due date (${previewExp.baseYmd})`
+                              : previewExp.anchorSource === 'current_expiry'
                               ? `Extended +1M from active expiry (${previewExp.baseYmd})`
                               : `Activated +1M from payment date (${previewExp.baseYmd})`}
                           </p>

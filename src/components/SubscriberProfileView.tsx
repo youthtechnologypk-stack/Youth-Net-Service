@@ -1687,6 +1687,7 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
 
       // 1. Recharge +1 exact calendar month & switch MikroTik from Expiry Pool to active package ONLY when transitioning to PAID
       const exactPayCalc = computeExactCalendarMonthRechargeExpiry({
+        invoiceDueDateRaw: inv.due_date || null,
         currentExpiryRaw: user?.expiry_date || (user as any)?.next_billing_date || null,
         referenceDate: cleanPayYmd,
         installationDate: user?.installation_date || null,
@@ -2046,6 +2047,7 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
         paidDueYmd =
           restoreRes.newExpiryIso ||
           computeExactCalendarMonthRechargeExpiry({
+            invoiceDueDateRaw: editInvoiceForm.dueDate || invoiceToEdit.due_date || null,
             currentExpiryRaw: user?.expiry_date || (user as any)?.next_billing_date || null,
             referenceDate: cleanEditPayYmd,
             installationDate: user?.installation_date || null,
@@ -5170,6 +5172,7 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
                   Number(selectedInvoiceForPayment.amount || 0) &&
                   (() => {
                     const previewExp = previewNextCalendarMonthExpiry({
+                      invoiceDueDateRaw: selectedInvoiceForPayment.due_date || null,
                       currentExpiryRaw:
                         user?.expiry_date || (user as any)?.next_billing_date || null,
                       referenceDate: paymentDateInput,
@@ -5184,7 +5187,9 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
                           <span>New Expiry Date: {previewExp.expiryYmd} (+1 Calendar Month)</span>
                         </div>
                         <p className="text-[11px] text-slate-300 font-mono">
-                          {previewExp.anchorSource === 'current_expiry'
+                          {previewExp.anchorSource === 'invoice_due_date'
+                            ? `Extended +1M from invoice due date (${previewExp.baseYmd})`
+                            : previewExp.anchorSource === 'current_expiry'
                             ? `Extended +1M from active expiry (${previewExp.baseYmd})`
                             : `Activated +1M from payment date (${previewExp.baseYmd})`}
                         </p>

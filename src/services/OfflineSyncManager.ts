@@ -579,6 +579,7 @@ class OfflineSyncManager {
               resolvedNextDueYmd =
                 restoreRes.newExpiryIso ||
                 computeExactCalendarMonthRechargeExpiry({
+                  invoiceDueDateRaw: liveInv?.due_date || null,
                   currentExpiryRaw:
                     subSnap?.expiry_date || subSnap?.next_billing_date || liveInv?.due_date || null,
                   referenceDate: payYmd,

@@ -565,6 +565,7 @@ export const FieldAgentPortal: React.FC<FieldAgentPortalProps> = ({
       fallbackDate: inv.due_date || cleanPayYmd,
     });
     const exactNext = computeExactCalendarMonthRechargeExpiry({
+      invoiceDueDateRaw: inv.due_date || null,
       currentExpiryRaw:
         subDirMatch?.expiry_date ||
         subDirMatch?.next_billing_date ||
@@ -1844,6 +1845,7 @@ export const FieldAgentPortal: React.FC<FieldAgentPortalProps> = ({
                       fallbackDate: selectedInvForCollection.due_date || collectionPaymentDate,
                     });
                     const previewExp = previewNextCalendarMonthExpiry({
+                      invoiceDueDateRaw: selectedInvForCollection.due_date || null,
                       currentExpiryRaw:
                         subDir?.expiry_date ||
                         subDir?.next_billing_date ||

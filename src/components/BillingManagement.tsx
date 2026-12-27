@@ -882,6 +882,7 @@ export const BillingManagement: React.FC<BillingManagementProps> = ({
       fallbackDate: invoice.dueDate || cleanPaidYmd,
     });
     const expectedPaidExact = computeExactCalendarMonthRechargeExpiry({
+      invoiceDueDateRaw: invoice.dueDate || null,
       currentExpiryRaw: portalSub?.expiry_date || (portalSub as any)?.next_billing_date || linkedCust?.expiryDate || null,
       referenceDate: cleanPaidYmd,
       installationDate: portalSub?.installation_date || linkedCust?.installationDate || null,

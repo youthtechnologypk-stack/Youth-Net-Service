@@ -113,9 +113,11 @@ function computeRechargedCalendarMonthExpiry(
   currentExpiryRaw?: string | null,
   paymentDateRaw?: string | null,
   installationDate?: string | null,
-  anchorDay?: number | null
+  anchorDay?: number | null,
+  invoiceDueDateRaw?: string | null
 ): string {
   return computeExactCalendarMonthRechargeExpiry({
+    invoiceDueDateRaw: invoiceDueDateRaw || null,
     currentExpiryRaw,
     referenceDate: paymentDateRaw || getTodayPktDateKey(),
     installationDate,
@@ -772,7 +774,8 @@ export const CreateInvoiceModal: React.FC<CreateInvoiceModalProps> = ({
         matchedClient?.expiry_date || (matchedClient as any)?.next_billing_date || null,
         cleanPayYmd,
         (matchedClient as any)?.installation_date || null,
-        subAnchorDay
+        subAnchorDay,
+        dueDate || null
       );
 
       // 3. Exact database schema payload - net payable + base/discount breakdown
@@ -834,10 +837,12 @@ export const CreateInvoiceModal: React.FC<CreateInvoiceModalProps> = ({
             selectedProfile: cleanProfile,
             isPaid: isInitiallyPaid,
             invoiceNo: generatedInvoiceNo,
+            invoiceDueDate: dueDate || null,
             paymentDate: cleanPayYmd,
             triggeredBy: 'ADMIN',
             activeRouter,
             preloadedSecrets: liveMikrotikSecrets,
+            skipAutoWhatsapp: true,
           });
           if (syncRes.newExpiryIso) {
             paidComputedExpiry = syncRes.newExpiryIso;
@@ -962,6 +967,7 @@ export const CreateInvoiceModal: React.FC<CreateInvoiceModalProps> = ({
             ? paidComputedExpiry
             : (matchedClient?.expiry_date ? String(matchedClient.expiry_date).slice(0, 10) : '') ||
               dueDate,
+          anchoredDueDate: isInitiallyPaid && dueDate ? dueDate : undefined,
           packageName: cleanProfile || matchedClient?.package_speed || 'Fiber Broadband',
         },
       });
@@ -1368,6 +1374,7 @@ export const CreateInvoiceModal: React.FC<CreateInvoiceModalProps> = ({
                     fallbackDate: dueDate || paymentReceivedDate,
                   });
                   const previewExp = previewNextCalendarMonthExpiry({
+                    invoiceDueDateRaw: dueDate || null,
                     currentExpiryRaw:
                       subObj?.expiry_date || (subObj as any)?.next_billing_date || null,
                     referenceDate: paymentReceivedDate,
@@ -1382,7 +1389,9 @@ export const CreateInvoiceModal: React.FC<CreateInvoiceModalProps> = ({
                         <span>New Expiry Date: {previewExp.expiryYmd} (+1 Calendar Month)</span>
                       </span>
                       <span className="text-[10px] font-mono text-slate-300">
-                        {previewExp.anchorSource === 'current_expiry'
+                        {previewExp.anchorSource === 'invoice_due_date'
+                          ? `From invoice due date ${previewExp.baseYmd}`
+                          : previewExp.anchorSource === 'current_expiry'
                           ? `From active expiry ${previewExp.baseYmd}`
                           : `From payment date ${previewExp.baseYmd}`}
                       </span>

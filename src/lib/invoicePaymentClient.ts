@@ -187,6 +187,7 @@ export async function recordInvoicePaymentViaApi(input: RecordInvoicePaymentInpu
         fallbackDate: cleanYmd,
       });
       resolvedNextDueYmd = computeExactCalendarMonthRechargeExpiry({
+        invoiceDueDateRaw: existing.due_date || null,
         currentExpiryRaw: (subRow as any)?.expiry_date || (subRow as any)?.next_billing_date || null,
         referenceDate: cleanYmd,
         installationDate: (subRow as any)?.installation_date || null,

@@ -246,6 +246,7 @@ export const EditInvoiceModal: React.FC<EditInvoiceModalProps> = ({
       let effectiveDueDate = dueDate;
       if (becomingPaid && targetUser) {
         effectiveDueDate = computeExactCalendarMonthRechargeExpiry({
+          invoiceDueDateRaw: dueDate || invoice.dueDate || null,
           currentExpiryRaw:
             (portalClientMatch as any)?.expiry_date ||
             (portalClientMatch as any)?.next_billing_date ||
@@ -264,6 +265,7 @@ export const EditInvoiceModal: React.FC<EditInvoiceModalProps> = ({
           selectedProfile: cleanProfile,
           isPaid: status === 'paid',
           invoiceNo: invoiceNumber || invoice.invoiceNumber,
+          invoiceDueDate: dueDate || invoice.dueDate || null,
           paymentDate: cleanPaymentYmd,
           triggeredBy: 'ADMIN',
           activeRouter,
