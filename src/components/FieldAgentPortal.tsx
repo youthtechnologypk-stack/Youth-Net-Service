@@ -56,6 +56,7 @@ import {
   extractMaterialChargesFromInvoice,
   resolvePackagePriceFromInvoice,
 } from '../lib/materialCharges';
+import { fetchInvoiceItemsForInvoice } from '../lib/billingGroups';
 import {
   DEFAULT_SUPPORT_WHATSAPP,
   WHATSAPP_CONFIG_UPDATED_EVENT,
@@ -715,6 +716,7 @@ export const FieldAgentPortal: React.FC<FieldAgentPortalProps> = ({
           performedBy: currentUser.fullName || currentUser.username,
           selectedProfile: inv.package_profile || inv.package_name || undefined,
           amountPaid: enteredVal,
+          invoiceId: inv.id,
           invoiceNo: inv.invoice_no,
           invoiceDueDate: inv.due_date || null,
           paymentDate: cleanPayYmd,
@@ -800,6 +802,7 @@ export const FieldAgentPortal: React.FC<FieldAgentPortalProps> = ({
       // 4. Dual Payment Receipt via Baileys (Client Paid Receipt + Agent Cash Collection Confirmation)
       const invMatCharges = extractMaterialChargesFromInvoice(inv as any);
       const invPkgPrice = resolvePackagePriceFromInvoice(inv as any, totalAmount, invMatCharges);
+      const consolidatedItems = await fetchInvoiceItemsForInvoice(supabase, inv.id).catch(() => []);
       void dispatchDualPaymentReceiptWhatsApp({
         invoiceNo: inv.invoice_no,
         subscriberUsername: inv.subscriber_username,
@@ -808,6 +811,7 @@ export const FieldAgentPortal: React.FC<FieldAgentPortalProps> = ({
         totalAmount,
         baseAmount: invPkgPrice,
         materialCharges: invMatCharges > 0 ? invMatCharges : undefined,
+        consolidatedItems: consolidatedItems.length > 0 ? consolidatedItems : undefined,
         remainingBalance: Math.max(0, totalAmount - finalPaidAmount),
         paymentMethod: 'Cash Handover',
         expiryDate: rechargedExpiryYmd,

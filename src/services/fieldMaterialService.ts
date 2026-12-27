@@ -40,6 +40,14 @@ export interface SupabaseFieldMaterialLog {
   performed_by_name: string;
   performed_by_role: FieldMaterialPerformerRole | string;
   remarks: string | null;
+  subscriber_id?: string | null;
+  subscriber_username?: string | null;
+  unit_cost?: number | null;
+  amount?: number | null;
+  is_billed?: boolean | null;
+  invoice_id?: string | null;
+  billed_to_invoice_id?: string | null;
+  invoice_no?: string | null;
 }
 
 export interface CreateFieldMaterialItemInput {

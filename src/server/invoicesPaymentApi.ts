@@ -30,6 +30,10 @@ import {
   readSubscriberScheduledPlanRate,
 } from '../lib/planChange.ts';
 import { lookupPackageTariffPrice } from '../lib/packageTariffs.ts';
+import {
+  extractPackageUsernamesFromInvoiceItems,
+  fetchInvoiceItemsForInvoice,
+} from '../lib/billingGroups.ts';
 
 let cachedWorkingDb: SupabaseClient | null = null;
 
@@ -105,6 +109,7 @@ const SERVER_OPTIONAL_INVOICE_COLS = new Set([
   'shifted_to_next_month',
   'base_amount',
   'material_charges',
+  'billing_group_id',
   'discount_amount',
   'net_amount',
   'auto_generated',
@@ -865,14 +870,15 @@ export function registerInvoicesPaymentApi(
       let capturedPrevExpiryYmd: string | null = null;
       let capturedPrevStatus: string | null = null;
 
+      let restoredAccounts: string[] = [];
+      let invoiceItemsList: any[] = [];
+
       if (newStatus === 'PAID') {
         const subUsername = String(existing.subscriber_username || '').trim().toLowerCase();
         const { data: subRow } = subUsername
           ? await db
               .from('portal_users')
-              .select(
-                'id, installation_date, created_at, expiry_date, next_billing_date, billing_cycle_mode, billing_anchor_day, account_status, billing_status, is_suspended, scheduled_plan, permissions'
-              )
+              .select('*')
               .ilike('username', subUsername)
               .limit(1)
               .maybeSingle()
@@ -906,97 +912,172 @@ export function registerInvoicesPaymentApi(
         const reqNextDueRaw = req.body?.next_due_date
           ? String(req.body.next_due_date).trim().slice(0, 10)
           : '';
+        const isExplicitCustomExpiry =
+          req.body?.is_custom_expiry === true && isValidYmdDate(reqNextDueRaw);
+        const invoiceDueYmd = normalizeToYmd(existing.due_date);
+
         const installAnchorDay = resolveInstallationAnchorDay({
           installationDate: (subRow as any)?.installation_date,
           billingAnchorDay: (subRow as any)?.billing_anchor_day || existing.cycle_day,
           createdAt: (subRow as any)?.created_at,
-          expiryDate: (subRow as any)?.expiry_date || (subRow as any)?.next_billing_date || existing.due_date,
+          expiryDate: invoiceDueYmd || (subRow as any)?.expiry_date || (subRow as any)?.next_billing_date,
           fallbackDate: rawPaymentDate,
         });
-        const computed = computeExactCalendarMonthRechargeExpiry({
-          invoiceDueDateRaw: existing.due_date || null,
-          currentExpiryRaw: (subRow as any)?.expiry_date || (subRow as any)?.next_billing_date || null,
-          referenceDate: rawPaymentDate,
-          customExpiryDate: isValidYmdDate(reqNextDueRaw) ? reqNextDueRaw : undefined,
-          installationDate: (subRow as any)?.installation_date || null,
-          anchorDay: installAnchorDay,
-          months: 1,
-        });
-        nextExpiryYmd = computed.expiryYmd;
-        nextExpiryIso = computed.expiryIso;
-        nextCycleDay = computed.billingDay;
 
-        if (req.body?.sync_subscriber_expiry === true && subRow?.id) {
-          const scheduledPlan = readSubscriberScheduledPlan(subRow as any);
-          const scheduledPlanRate = readSubscriberScheduledPlanRate(subRow as any);
-          const appliedRate = scheduledPlan
-            ? scheduledPlanRate && scheduledPlanRate > 0
-              ? scheduledPlanRate
-              : lookupPackageTariffPrice(scheduledPlan).pricePkr
-            : null;
-          const clearedPerms = scheduledPlan
-            ? buildScheduledAndCreditPermissionsPatch((subRow as any).permissions, {
-                scheduledPlan: null,
-                scheduledPlanRate: null,
-              })
-            : null;
-
-          const userPatch: Record<string, any> = {
-            account_status: 'ACTIVE',
-            billing_status: 'ACTIVE',
-            is_suspended: false,
-            shifted_to_next_month: false,
-            grace_until: null,
-            grace_ends_at: null,
-            last_restored_at: new Date().toISOString(),
-            expiry_date: computed.expiryIso,
-            next_billing_date: computed.expiryYmd,
-            billing_anchor_day: computed.billingDay,
-            ...(scheduledPlan
-              ? {
-                  package_name: scheduledPlan,
-                  package_profile_name: scheduledPlan,
-                  original_package_profile: scheduledPlan,
-                  assigned_package_profile: scheduledPlan,
-                  package_speed: scheduledPlan,
-                  scheduled_plan: null,
-                  ...(appliedRate
-                    ? { package_rate: appliedRate, monthly_fee: appliedRate, commercial_rate: appliedRate }
-                    : {}),
-                  ...(clearedPerms ? { permissions: clearedPerms } : {}),
-                }
-              : {}),
-          };
-          for (let attempt = 0; attempt < 12; attempt++) {
-            const { error: uErr } = await db
-              .from('portal_users')
-              .update(userPatch)
-              .eq('id', subRow.id);
-            if (!uErr) break;
-            const mCol = extractMissingCol(uErr);
-            if (mCol && mCol in userPatch) {
-              delete userPatch[mCol];
-              if (Object.keys(userPatch).length === 0) break;
-              continue;
-            }
-            break;
-          }
+        // Strict Expiry Rule: calculate new validity as invoice.due_date + 1 month (NEVER payment_date + 1 month)
+        if (isExplicitCustomExpiry) {
+          nextExpiryYmd = reqNextDueRaw;
+          nextExpiryIso = `${reqNextDueRaw}T14:00:00+05:00`;
+          nextCycleDay = Number(reqNextDueRaw.slice(8, 10)) || installAnchorDay;
+        } else if (invoiceDueYmd) {
+          const dueAnchor = Number(invoiceDueYmd.slice(8, 10)) || installAnchorDay;
+          nextExpiryYmd = addOneCalendarMonth(invoiceDueYmd, dueAnchor);
+          nextExpiryIso = `${nextExpiryYmd}T14:00:00+05:00`;
+          nextCycleDay = dueAnchor;
+        } else {
+          const computed = computeExactCalendarMonthRechargeExpiry({
+            invoiceDueDateRaw: null,
+            currentExpiryRaw: (subRow as any)?.expiry_date || (subRow as any)?.next_billing_date || null,
+            referenceDate: rawPaymentDate,
+            installationDate: (subRow as any)?.installation_date || null,
+            anchorDay: installAnchorDay,
+            months: 1,
+          });
+          nextExpiryYmd = computed.expiryYmd;
+          nextExpiryIso = computed.expiryIso;
+          nextCycleDay = computed.billingDay;
         }
 
-        if (subUsername && existing.invoice_no) {
+        // Resolve ALL accounts in this invoice's group (`invoice_items` monthly_package -> `billing_group_id` -> primary username)
+        invoiceItemsList = await fetchInvoiceItemsForInvoice(db, invoiceId).catch(() => []);
+        const memberUsernameSet = new Set<string>(
+          extractPackageUsernamesFromInvoiceItems(invoiceItemsList, subUsername)
+        );
+        const resolvedBillingGroupId = String(
+          existing.billing_group_id || (subRow as any)?.billing_group_id || ''
+        ).trim();
+        if (resolvedBillingGroupId) {
           try {
-            await db.from('expiry_audit_logs').insert([
-              {
-                subscriber_id: subRow?.id || null,
-                username: subUsername,
-                action_type: 'RESTORED_ON_PAYMENT',
-                applied_profile: 'ACTIVE',
-                triggered_by: 'ADMIN',
-                notes: `Payment recorded for #${existing.invoice_no} -> Valid till ${nextExpiryYmd} [INV_NO:${existing.invoice_no}|PREV_EXP:${capturedPrevExpiryYmd || 'NONE'}|PREV_STATUS:${capturedPrevStatus || 'ACTIVE'}]`,
-                created_at: new Date().toISOString(),
-              },
-            ]);
+            const { data: siblings } = await db
+              .from('portal_users')
+              .select('username')
+              .eq('billing_group_id', resolvedBillingGroupId);
+            for (const s of siblings || []) {
+              const u = String((s as any)?.username || '').trim().toLowerCase();
+              if (u) memberUsernameSet.add(u);
+            }
           } catch {}
+        }
+        if (subUsername) memberUsernameSet.add(subUsername);
+        restoredAccounts = Array.from(memberUsernameSet).filter(Boolean);
+
+        const shouldSyncExpiry = req.body?.sync_subscriber_expiry === true || restoredAccounts.length > 1;
+        for (const memberUname of restoredAccounts) {
+          let memberRow: any =
+            memberUname === subUsername ? subRow : null;
+          if (!memberRow) {
+            const { data: fetchedMember } = await db
+              .from('portal_users')
+              .select('*')
+              .ilike('username', memberUname)
+              .limit(1)
+              .maybeSingle();
+            memberRow = fetchedMember || null;
+          }
+
+          const mPrevExp =
+            memberUname === subUsername
+              ? capturedPrevExpiryYmd
+              : normalizeToYmd(memberRow?.expiry_date || memberRow?.next_billing_date);
+          const mPrevStatus =
+            memberUname === subUsername
+              ? capturedPrevStatus
+              : memberRow
+              ? String(memberRow.account_status || 'ACTIVE').trim().toUpperCase()
+              : 'ACTIVE';
+
+          if (shouldSyncExpiry && memberRow?.id) {
+            const scheduledPlan = readSubscriberScheduledPlan(memberRow);
+            const scheduledPlanRate = readSubscriberScheduledPlanRate(memberRow);
+            const appliedRate = scheduledPlan
+              ? scheduledPlanRate && scheduledPlanRate > 0
+                ? scheduledPlanRate
+                : lookupPackageTariffPrice(scheduledPlan).pricePkr
+              : null;
+            const clearedPerms = scheduledPlan
+              ? buildScheduledAndCreditPermissionsPatch(memberRow.permissions, {
+                  scheduledPlan: null,
+                  scheduledPlanRate: null,
+                })
+              : null;
+
+            const userPatch: Record<string, any> = {
+              account_status: 'ACTIVE',
+              billing_status: 'ACTIVE',
+              is_suspended: false,
+              shifted_to_next_month: false,
+              grace_until: null,
+              grace_ends_at: null,
+              last_restored_at: new Date().toISOString(),
+              expiry_date: nextExpiryIso,
+              next_billing_date: nextExpiryYmd,
+              billing_anchor_day: nextCycleDay,
+              ...(scheduledPlan
+                ? {
+                    package_name: scheduledPlan,
+                    package_profile_name: scheduledPlan,
+                    original_package_profile: scheduledPlan,
+                    assigned_package_profile: scheduledPlan,
+                    package_speed: scheduledPlan,
+                    scheduled_plan: null,
+                    ...(appliedRate
+                      ? { package_rate: appliedRate, monthly_fee: appliedRate, commercial_rate: appliedRate }
+                      : {}),
+                    ...(clearedPerms ? { permissions: clearedPerms } : {}),
+                  }
+                : {}),
+            };
+            for (let attempt = 0; attempt < 12; attempt++) {
+              const { error: uErr } = await db
+                .from('portal_users')
+                .update(userPatch)
+                .eq('id', memberRow.id);
+              if (!uErr) break;
+              const mCol = extractMissingCol(uErr);
+              if (mCol && mCol in userPatch) {
+                delete userPatch[mCol];
+                if (Object.keys(userPatch).length === 0) break;
+                continue;
+              }
+              break;
+            }
+          }
+
+          if (shouldSyncExpiry && mikrotikDeps && nextExpiryYmd) {
+            await applySubscriberExpiryAndMikrotikSyncServer(db, {
+              subscriberUsername: memberUname,
+              targetExpiryYmd: nextExpiryYmd,
+              explicitPrevStatus: 'ACTIVE',
+              cycleDayFallback: nextCycleDay,
+              mikrotik: mikrotikDeps,
+              auditActionType: 'RESTORED_ON_PAYMENT',
+              auditNote: `Payment recorded for #${existing.invoice_no} (due ${invoiceDueYmd || 'N/A'} + 1m -> Valid till ${nextExpiryYmd}) [INV_NO:${existing.invoice_no}|PREV_EXP:${mPrevExp || 'NONE'}|PREV_STATUS:${mPrevStatus || 'ACTIVE'}]`,
+            }).catch(() => {});
+          } else if (memberUname && existing.invoice_no) {
+            try {
+              await db.from('expiry_audit_logs').insert([
+                {
+                  subscriber_id: memberRow?.id || null,
+                  username: memberUname,
+                  action_type: 'RESTORED_ON_PAYMENT',
+                  applied_profile: 'ACTIVE',
+                  triggered_by: 'ADMIN',
+                  notes: `Payment recorded for #${existing.invoice_no} (due ${invoiceDueYmd || 'N/A'} + 1m -> Valid till ${nextExpiryYmd}) [INV_NO:${existing.invoice_no}|PREV_EXP:${mPrevExp || 'NONE'}|PREV_STATUS:${mPrevStatus || 'ACTIVE'}]`,
+                  created_at: new Date().toISOString(),
+                },
+              ]);
+            } catch {}
+          }
         }
       }
 
@@ -1075,6 +1156,8 @@ export function registerInvoicesPaymentApi(
           paymentDate: rawPaymentDate,
           paidAt: paymentDateIso,
           ...(nextExpiryYmd ? { nextExpiryDate: nextExpiryYmd, nextExpiryIso } : {}),
+          restored_accounts: restoredAccounts,
+          invoice_items: invoiceItemsList,
         },
       });
     } catch (err: any) {

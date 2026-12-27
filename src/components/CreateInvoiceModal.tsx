@@ -79,11 +79,25 @@ import {
 } from '../lib/planChange';
 import {
   fetchUnbilledMaterialChargesForSubscriber,
+  fetchUnbilledMaterialChargesMap,
   formatMaterialChargesNoteSegment,
   insertMaterialLogAdaptive,
   markMaterialLogsAsBilled,
   type UnbilledMaterialSummary,
 } from '../lib/materialCharges';
+import {
+  buildMonthlyPackageInvoiceItem,
+  collectUnbilledMaterialsForGroup,
+  fetchUnbilledFieldMaterialLogsIndex,
+  formatConsolidatedItemsNoteTag,
+  insertInvoiceItemsSafe,
+  markFieldMaterialLogsAsBilled,
+  resolveAccountLabel,
+  sumInvoiceItemAmounts,
+  type ConsolidatedInvoiceItemDraft,
+  type GroupMaterialBundle,
+  type WhatsAppConsolidatedLineItem,
+} from '../lib/billingGroups';
 
 export interface PPPoESecretOption {
   name: string;
@@ -175,10 +189,56 @@ export const CreateInvoiceModal: React.FC<CreateInvoiceModalProps> = ({
   const [includePendingMaterials, setIncludePendingMaterials] = useState<boolean>(true);
   const [extraMaterialCharge, setExtraMaterialCharge] = useState<number | string>(0);
   const [extraMaterialLabel, setExtraMaterialLabel] = useState<string>('');
+  const [groupMembers, setGroupMembers] = useState<Array<Record<string, any>>>([]);
+  const [activeBillingGroupId, setActiveBillingGroupId] = useState<string | null>(null);
+  const [groupMaterialBundle, setGroupMaterialBundle] = useState<GroupMaterialBundle | null>(null);
 
   const billingSummary = useMemo(
     () => computeNetBillingAmounts(Number(baseRate) || 0, Math.max(0, Number(discountAmount) || 0)),
     [baseRate, discountAmount]
+  );
+
+  const siblingGroupEntries = useMemo(() => {
+    const primaryLower = (selectedSubscriberUsername || lockedSubscriber || '').trim().toLowerCase();
+    return (groupMembers || [])
+      .filter((m) => String(m?.username || '').trim().toLowerCase() !== primaryLower)
+      .map((m) => {
+        const mSched = readSubscriberScheduledPlan(m as any);
+        const mSchedRate = readSubscriberScheduledPlanRate(m as any);
+        const pkgName =
+          mSched ||
+          String(
+            m.original_package_profile ||
+              m.package_profile_name ||
+              m.package_name ||
+              m.package_speed ||
+              'Fiber Broadband'
+          ).trim() ||
+          'Fiber Broadband';
+        const rate = mSched
+          ? mSchedRate && mSchedRate > 0
+            ? mSchedRate
+            : resolvePackageRate(mSched)
+          : Number(m.package_rate) > 0
+            ? Math.round(Number(m.package_rate))
+            : Number((m as any).commercial_rate) > 0
+              ? Math.round(Number((m as any).commercial_rate))
+              : Number(m.monthly_fee) > 0
+                ? Math.round(Number(m.monthly_fee))
+                : resolvePackageRate(pkgName);
+        return {
+          account: m,
+          username: String(m.username || '').trim().toLowerCase(),
+          label: resolveAccountLabel(m),
+          packageName: pkgName,
+          rate,
+        };
+      });
+  }, [groupMembers, selectedSubscriberUsername, lockedSubscriber]);
+
+  const siblingPackageTotal = useMemo(
+    () => siblingGroupEntries.reduce((sum, entry) => sum + (Number(entry.rate) || 0), 0),
+    [siblingGroupEntries]
   );
 
   const pendingMaterialAmount = includePendingMaterials ? Math.round(pendingMaterials.totalAmount) : 0;
@@ -188,10 +248,10 @@ export const CreateInvoiceModal: React.FC<CreateInvoiceModalProps> = ({
   const creditBilling = useMemo(
     () =>
       computeCreditAppliedBilling({
-        netBillAmount: billingSummary.netAmount + totalMaterialCharges,
+        netBillAmount: billingSummary.netAmount + siblingPackageTotal + totalMaterialCharges,
         creditBalance: applyCreditBalance ? availableCreditBalance : 0,
       }),
-    [billingSummary.netAmount, totalMaterialCharges, applyCreditBalance, availableCreditBalance]
+    [billingSummary.netAmount, siblingPackageTotal, totalMaterialCharges, applyCreditBalance, availableCreditBalance]
   );
 
   // Dropdown & Search states for MikroTik PPPoE secrets & live profiles
@@ -468,16 +528,61 @@ export const CreateInvoiceModal: React.FC<CreateInvoiceModalProps> = ({
   const autoFillRateForSubscriber = async (subUsername: string, fallbackProfile?: string) => {
     try {
       const clean = subUsername.trim().toLowerCase();
-      const [{ data }, unbilledMatSummary] = await Promise.all([
+      const [{ data }, unbilledMatSummary, fieldLogsIndex, invMatMap] = await Promise.all([
         supabase
           .from('portal_users')
           .select('*')
           .eq('username', clean)
           .maybeSingle(),
         fetchUnbilledMaterialChargesForSubscriber(supabase, clean),
+        fetchUnbilledFieldMaterialLogsIndex(supabase),
+        fetchUnbilledMaterialChargesMap(supabase),
       ]);
-      setPendingMaterials(unbilledMatSummary);
-      setIncludePendingMaterials(unbilledMatSummary.totalAmount > 0);
+
+      const groupId = String((data as any)?.billing_group_id || '').trim() || null;
+      setActiveBillingGroupId(groupId);
+      let resolvedMembers: Array<Record<string, any>> = data ? [data as Record<string, any>] : [];
+      if (groupId) {
+        try {
+          const { data: siblingRows } = await supabase
+            .from('portal_users')
+            .select('*')
+            .eq('billing_group_id', groupId);
+          if (Array.isArray(siblingRows) && siblingRows.length > 0) {
+            resolvedMembers = siblingRows.filter(
+              (r: any) => String(r.account_status || 'ACTIVE').toUpperCase() !== 'DELETED'
+            );
+          }
+        } catch {}
+      }
+      setGroupMembers(resolvedMembers);
+
+      const mergedInvMap = new Map<string, any>(invMatMap);
+      if (!mergedInvMap.has(clean) && unbilledMatSummary.items.length > 0) {
+        mergedInvMap.set(clean, unbilledMatSummary);
+      }
+      const bundle = collectUnbilledMaterialsForGroup({
+        members: resolvedMembers.length > 0 ? resolvedMembers : [{ username: clean }],
+        fieldLogsIndex,
+        inventoryLogsByUsername: mergedInvMap,
+      });
+      setGroupMaterialBundle(bundle);
+      setPendingMaterials({
+        totalAmount: Math.round(bundle.totalMaterialAmount),
+        items: [
+          ...bundle.inventoryLogs,
+          ...bundle.fieldMaterialLogs.map((fm) => ({
+            id: String(fm.id || ''),
+            subscriber_username: String(fm.subscriber_username || clean),
+            item_name: String(fm.material_category || fm.item_name || 'Field Material'),
+            quantity: Number(fm.quantity) || 1,
+            unit_cost: Number(fm.unit_cost) || Number(fm.amount) || 0,
+          })),
+        ] as any,
+        itemIds: bundle.inventoryLogIds,
+        summaryLabel: bundle.summaryLabel,
+      });
+      setIncludePendingMaterials(bundle.totalMaterialAmount > 0);
 
       let schedPlan: string | null = null;
       let schedRate: number | null = null;
@@ -711,7 +816,7 @@ export const CreateInvoiceModal: React.FC<CreateInvoiceModalProps> = ({
     const activePendingMat = includePendingMaterials ? pendingMaterials : { totalAmount: 0, items: [], itemIds: [], summaryLabel: '' };
     const extraMatAmt = Math.max(0, Math.round(Number(extraMaterialCharge) || 0));
     const numMaterialCharges = Math.round(activePendingMat.totalAmount) + extraMatAmt;
-    const netBeforeCredit = netPackageBeforeMaterial + numMaterialCharges;
+    const netBeforeCredit = netPackageBeforeMaterial + siblingPackageTotal + numMaterialCharges;
 
     if (netBeforeCredit <= 0) {
       setErrorMessage('Net payable amount must be greater than 0 after discount.');
@@ -787,6 +892,62 @@ export const CreateInvoiceModal: React.FC<CreateInvoiceModalProps> = ({
         );
       }
 
+      // Build consolidated invoice_items drafts (primary + sibling group accounts + group materials + manual extra material)
+      const primaryAccountObj: Record<string, any> =
+        groupMembers.find((m) => String(m?.username || '').trim().toLowerCase() === subUsername) ||
+        matchedClient || { username: subUsername };
+      const invoiceItemDrafts: ConsolidatedInvoiceItemDraft[] = [
+        buildMonthlyPackageInvoiceItem({
+          account: primaryAccountObj,
+          packagePrice: numBaseAmount,
+          packageName: cleanProfile || primaryAccountObj?.package_speed || 'Fiber Broadband',
+        }),
+        ...siblingGroupEntries.map((entry) =>
+          buildMonthlyPackageInvoiceItem({
+            account: entry.account,
+            packagePrice: entry.rate,
+            packageName: entry.packageName,
+          })
+        ),
+      ];
+      if (includePendingMaterials && groupMaterialBundle && groupMaterialBundle.lineItems.length > 0) {
+        invoiceItemDrafts.push(...groupMaterialBundle.lineItems);
+      }
+      if (extraMatAmt > 0) {
+        invoiceItemDrafts.push({
+          subscriber_id: primaryAccountObj?.id ? String(primaryAccountObj.id) : null,
+          subscriber_username: subUsername,
+          account_label: resolveAccountLabel(primaryAccountObj) || null,
+          item_type: 'material_charge',
+          description: (extraMaterialLabel || '').trim() || 'Additional Material Charge',
+          amount: extraMatAmt,
+          quantity: 1,
+          unit_price: extraMatAmt,
+          source_table: 'manual',
+          source_id: null,
+        });
+      }
+
+      const consolidatedNoteTag =
+        siblingGroupEntries.length > 0 || activeBillingGroupId
+          ? formatConsolidatedItemsNoteTag(invoiceItemDrafts)
+          : '';
+      if (consolidatedNoteTag) {
+        noteSegments.push(consolidatedNoteTag);
+      }
+
+      const waConsolidatedItems: WhatsAppConsolidatedLineItem[] = invoiceItemDrafts.map((it) => ({
+        itemType: it.item_type,
+        accountLabel: it.account_label || null,
+        username: it.subscriber_username || null,
+        description: it.description,
+        amount: it.amount,
+      }));
+
+      const totalPackageAmount = sumInvoiceItemAmounts(
+        invoiceItemDrafts.filter((it) => it.item_type === 'monthly_package')
+      );
+
       const prePaidExpirySnap = isInitiallyPaid
         ? extractYmdString(
             matchedClient?.expiry_date || (matchedClient as any)?.next_billing_date || undefined
@@ -811,22 +972,27 @@ export const CreateInvoiceModal: React.FC<CreateInvoiceModalProps> = ({
         fallbackDate: dueDate || cleanPayYmd,
       });
 
-      let paidComputedExpiry = computeRechargedCalendarMonthExpiry(
-        matchedClient?.expiry_date || (matchedClient as any)?.next_billing_date || null,
-        cleanPayYmd,
-        (matchedClient as any)?.installation_date || null,
-        subAnchorDay,
-        dueDate || null
-      );
+      // Strict rule: when generated as PAID, new validity is strictly invoice.due_date + 1 month
+      const cleanDueYmd = isValidYmdDate(dueDate) ? dueDate.trim() : null;
+      let paidComputedExpiry = cleanDueYmd
+        ? addOneCalendarMonth(cleanDueYmd, subAnchorDay || Number(cleanDueYmd.slice(8, 10)) || 1)
+        : computeRechargedCalendarMonthExpiry(
+            matchedClient?.expiry_date || (matchedClient as any)?.next_billing_date || null,
+            cleanPayYmd,
+            (matchedClient as any)?.installation_date || null,
+            subAnchorDay,
+            dueDate || null
+          );
 
-      // 3. Exact database schema payload - net payable + base/discount breakdown
+      // 3. Exact database schema payload - net payable + base/discount breakdown + billing_group_id
       const invoicePayload: Record<string, any> = {
         invoice_no: generatedInvoiceNo,
         subscriber_username: subUsername,
+        ...(activeBillingGroupId ? { billing_group_id: activeBillingGroupId } : {}),
         assigned_agent_id: selectedAgentId || null,
         assigned_agent_name: selectedAgent ? selectedAgent.full_name : null,
         amount: numNetAmount,
-        base_amount: numBaseAmount,
+        base_amount: totalPackageAmount,
         ...(numMaterialCharges > 0 ? { material_charges: numMaterialCharges } : {}),
         discount_amount: numDiscountAmount + appliedCreditInfo.creditApplied,
         net_amount: numNetAmount,
@@ -854,8 +1020,19 @@ export const CreateInvoiceModal: React.FC<CreateInvoiceModalProps> = ({
         throw new Error(error?.message || 'PostgreSQL invoice insert constraint failed');
       }
 
-      // 4b. Link & mark any pending material logs as billed to this invoice (prevents double-charging next month)
-      if (activePendingMat.itemIds.length > 0) {
+      // 4a. Insert consolidated invoice_items rows (schema-safe)
+      if (invoiceItemDrafts.length > 0) {
+        await insertInvoiceItemsSafe(supabase, String(data.id), invoiceItemDrafts).catch(() => {});
+      }
+
+      // 4b. Link & mark pending field_material_logs + subscriber_inventory_logs as billed (prevents double-charging)
+      if (includePendingMaterials && groupMaterialBundle && groupMaterialBundle.fieldMaterialIds.length > 0) {
+        await markFieldMaterialLogsAsBilled(supabase, groupMaterialBundle.fieldMaterialIds, {
+          invoiceId: data.id,
+          invoiceNo: generatedInvoiceNo,
+        }).catch(() => {});
+      }
+      if (includePendingMaterials && activePendingMat.itemIds.length > 0) {
         await markMaterialLogsAsBilled(supabase, activePendingMat.itemIds, {
           invoiceId: data.id,
           invoiceNo: generatedInvoiceNo,
@@ -894,13 +1071,33 @@ export const CreateInvoiceModal: React.FC<CreateInvoiceModalProps> = ({
         } catch {}
       }
 
-      // 5. Sync package profile (and restore MikroTik secret + expiry_date immediately if generated as PAID)
-      if (cleanProfile) {
+      // 5. Sync package profile & restore ALL billing group accounts strictly from dueDate + 1 month if generated as PAID
+      if (isInitiallyPaid) {
         try {
-          const syncRes = await syncSubscriberPackageAndRestoreIfPaid({
+          const restoreRes = await restoreSubscriberOnInvoicePaid(subUsername, {
+            triggeredBy: 'ADMIN',
+            performedBy: loggedInUser?.fullName || loggedInUser?.username || 'Billing Desk',
+            invoiceId: data.id,
+            invoiceNo: generatedInvoiceNo,
+            invoiceDueDate: dueDate || null,
+            paymentDate: cleanPayYmd,
+            paymentMethod,
+            amountPaid: numNetAmount,
+            selectedProfile: cleanProfile || undefined,
+            activeRouter,
+            consolidatedItems: waConsolidatedItems,
+            skipAutoWhatsapp: true,
+          });
+          if (restoreRes.newExpiryIso) {
+            paidComputedExpiry = restoreRes.newExpiryIso;
+          }
+        } catch {}
+      } else if (cleanProfile) {
+        try {
+          await syncSubscriberPackageAndRestoreIfPaid({
             username: subUsername,
             selectedProfile: cleanProfile,
-            isPaid: isInitiallyPaid,
+            isPaid: false,
             invoiceNo: generatedInvoiceNo,
             invoiceDueDate: dueDate || null,
             paymentDate: cleanPayYmd,
@@ -909,26 +1106,6 @@ export const CreateInvoiceModal: React.FC<CreateInvoiceModalProps> = ({
             preloadedSecrets: liveMikrotikSecrets,
             skipAutoWhatsapp: true,
           });
-          if (syncRes.newExpiryIso) {
-            paidComputedExpiry = syncRes.newExpiryIso;
-          }
-        } catch {}
-      } else if (isInitiallyPaid) {
-        try {
-          const restoreRes = await restoreSubscriberOnInvoicePaid(subUsername, {
-            triggeredBy: 'ADMIN',
-            performedBy: loggedInUser?.fullName || loggedInUser?.username || 'Billing Desk',
-            invoiceNo: generatedInvoiceNo,
-            invoiceDueDate: dueDate || null,
-            paymentDate: cleanPayYmd,
-            paymentMethod,
-            amountPaid: numNetAmount,
-            activeRouter,
-            skipAutoWhatsapp: true,
-          });
-          if (restoreRes.newExpiryIso) {
-            paidComputedExpiry = restoreRes.newExpiryIso;
-          }
         } catch {}
       }
 
@@ -1025,8 +1202,12 @@ export const CreateInvoiceModal: React.FC<CreateInvoiceModalProps> = ({
           amountDue: persistedTotalAmount,
           amountPaid: isInitiallyPaid ? persistedTotalAmount : 0,
           totalAmount: persistedTotalAmount,
-          baseAmount: numBaseAmount,
+          baseAmount: totalPackageAmount,
           materialCharges: numMaterialCharges > 0 ? numMaterialCharges : undefined,
+          consolidatedItems:
+            siblingGroupEntries.length > 0 || activeBillingGroupId
+              ? waConsolidatedItems
+              : undefined,
           discountAmount: numDiscountAmount + appliedCreditInfo.creditApplied,
           previousUnpaidBalance: isInitiallyPaid ? 0 : priorArrearsInfo.previousArrears,
           dueDate: isInitiallyPaid ? paidComputedExpiry : dueDate,
@@ -1265,6 +1446,34 @@ export const CreateInvoiceModal: React.FC<CreateInvoiceModalProps> = ({
             )}
           </div>
 
+          {siblingGroupEntries.length > 0 && (
+            <div className="p-3 rounded-xl bg-indigo-950/35 border border-indigo-700/60 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-bold text-indigo-200">
+                  Consolidated Billing Group ({siblingGroupEntries.length + 1} accounts)
+                </span>
+                <span className="font-mono text-[11px] font-bold text-indigo-300">
+                  +{formatCurrency(siblingPackageTotal, 0)} linked
+                </span>
+              </div>
+              <div className="space-y-1 text-[11px] font-mono text-slate-300">
+                {siblingGroupEntries.map((entry) => (
+                  <div key={entry.username} className="flex items-center justify-between gap-2">
+                    <span className="truncate">
+                      {entry.label ? `${entry.label} ` : ''}@{entry.username} ({entry.packageName})
+                    </span>
+                    <span className="text-indigo-200 shrink-0">
+                      Rs. {Math.round(entry.rate).toLocaleString()}
+                    </span>
+                  </div>
+                ))}
+              </div>
+              <span className="text-[10px] text-indigo-300/80 font-mono block">
+                One master invoice will include all linked accounts and renew each account from Due Date + 1 Month when PAID.
+              </span>
+            </div>
+          )}
+
           {/* STEP 2: PACKAGE RATE, USER DISCOUNT & DUE DATE */}
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
             <div>
@@ -1494,27 +1703,31 @@ export const CreateInvoiceModal: React.FC<CreateInvoiceModalProps> = ({
                     expiryDate: subObj?.expiry_date || (subObj as any)?.next_billing_date,
                     fallbackDate: dueDate || paymentReceivedDate,
                   });
-                  const previewExp = previewNextCalendarMonthExpiry({
-                    invoiceDueDateRaw: dueDate || null,
-                    currentExpiryRaw:
-                      subObj?.expiry_date || (subObj as any)?.next_billing_date || null,
-                    referenceDate: paymentReceivedDate,
-                    installationDate: (subObj as any)?.installation_date || null,
-                    anchorDay: subAnchorPreview,
-                    months: 1,
-                  });
+                  const cleanDuePreview = isValidYmdDate(dueDate) ? dueDate.trim() : null;
+                  const strictExpiryYmd = cleanDuePreview
+                    ? addOneCalendarMonth(
+                        cleanDuePreview,
+                        subAnchorPreview || Number(cleanDuePreview.slice(8, 10)) || 1
+                      )
+                    : previewNextCalendarMonthExpiry({
+                        invoiceDueDateRaw: dueDate || null,
+                        currentExpiryRaw:
+                          subObj?.expiry_date || (subObj as any)?.next_billing_date || null,
+                        referenceDate: paymentReceivedDate,
+                        installationDate: (subObj as any)?.installation_date || null,
+                        anchorDay: subAnchorPreview,
+                        months: 1,
+                      }).expiryYmd;
                   return (
                     <div className="mt-2.5 rounded-xl border border-cyan-500/40 bg-cyan-950/35 px-3 py-2 flex items-center justify-between gap-2 flex-wrap">
                       <span className="inline-flex items-center gap-1.5 text-xs font-bold font-mono text-cyan-200">
                         <Calendar className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
-                        <span>New Expiry Date: {previewExp.expiryYmd} (+1 Calendar Month)</span>
+                        <span>New Expiry Date: {strictExpiryYmd} (+1 Calendar Month)</span>
                       </span>
                       <span className="text-[10px] font-mono text-slate-300">
-                        {previewExp.anchorSource === 'invoice_due_date'
-                          ? `From invoice due date ${previewExp.baseYmd}`
-                          : previewExp.anchorSource === 'current_expiry'
-                          ? `From active expiry ${previewExp.baseYmd}`
-                          : `From payment date ${previewExp.baseYmd}`}
+                        {cleanDuePreview
+                          ? `From invoice due date ${cleanDuePreview}`
+                          : `From payment date ${paymentReceivedDate}`}
                       </span>
                     </div>
                   );
@@ -1532,9 +1745,9 @@ export const CreateInvoiceModal: React.FC<CreateInvoiceModalProps> = ({
               <span className="text-xl font-bold font-mono text-cyan-300">
                 {formatCurrency(creditBilling.finalPayable)}
               </span>
-              {(billingSummary.discountAmount > 0 || creditBilling.creditApplied > 0 || totalMaterialCharges > 0) && (
+              {(billingSummary.discountAmount > 0 || creditBilling.creditApplied > 0 || totalMaterialCharges > 0 || siblingPackageTotal > 0) && (
                 <span className="text-[11px] text-emerald-400 font-mono block mt-0.5">
-                  Package: Rs. {billingSummary.baseAmount.toLocaleString()}
+                  Package: Rs. {(billingSummary.baseAmount + siblingPackageTotal).toLocaleString()}
                   {totalMaterialCharges > 0
                     ? ` | Material: +Rs. ${totalMaterialCharges.toLocaleString()}`
                     : ''}

@@ -12,6 +12,10 @@ import {
   type EditableWhatsAppTemplateKey,
 } from './whatsappTemplates';
 import { getActiveTenantId, getActiveTenantProfile, getStoredSaasJwt } from './tenantState';
+import {
+  formatConsolidatedItemsForWhatsApp,
+  type WhatsAppConsolidatedLineItem,
+} from './billingGroups';
 
 export const DEFAULT_MASTER_COMPANY_NAME = 'Youth Net Service';
 export const WHATSAPP_GATEWAY_URL_STORAGE_KEY = 'youthnet_baileys_gateway_url';
@@ -374,6 +378,7 @@ export interface AutomatedMessageTemplateVars {
   customNote?: string | null;
   customMessage?: string | null;
   customTemplates?: Partial<Record<EditableWhatsAppTemplateKey, string>> | null;
+  consolidatedItems?: WhatsAppConsolidatedLineItem[] | null;
 }
 
 function formatPaymentAccountLines(accounts?: SupabasePaymentAccount[]): string {
@@ -499,7 +504,42 @@ export function buildAutomatedWhatsAppMessage(vars: AutomatedMessageTemplateVars
       vars.eventType === 'GRACE_PERIOD_3D' ||
       vars.eventType === 'AUTO_SUSPENSION';
 
-    if (isBillingNotice && materialAmt > 0) {
+    const rawConsolidated = Array.isArray(vars.consolidatedItems)
+      ? vars.consolidatedItems.filter((i) => i && (Number(i.amount) || 0) >= 0)
+      : [];
+    const pkgItemsCount = rawConsolidated.filter(
+      (i) => String(i.itemType || '').toLowerCase() === 'monthly_package'
+    ).length;
+    const hasConsolidatedBreakdown =
+      rawConsolidated.length > 0 &&
+      (pkgItemsCount > 1 ||
+        rawConsolidated.some((i) => Boolean(String(i.accountLabel || '').trim())) ||
+        rawConsolidated.some((i) => String(i.itemType || '').toLowerCase() === 'material_charge'));
+
+    if (hasConsolidatedBreakdown && (isBillingNotice || isReceiptEvent)) {
+      const consolidatedBlock = formatConsolidatedItemsForWhatsApp({
+        items: rawConsolidated,
+        totalAmount: isReceiptEvent ? currentCycleAmount : effectiveTotalPayable,
+        totalLabel: isReceiptEvent ? 'Total Paid' : 'Total Payable',
+        materialChargesOverride: materialAmt,
+      });
+      const prevLine =
+        !isReceiptEvent && prevUnpaid > 0
+          ? `\n• *Previous Balance:* Rs. ${prevUnpaid.toLocaleString()}`
+          : '';
+      const discLine =
+        discountAmt > 0 ? `\n• *Discount:* -Rs. ${discountAmt.toLocaleString()}` : '';
+      const fullBlock = `${consolidatedBlock}${discLine}${prevLine}`;
+      const anchorRegex = isReceiptEvent
+        ? /^(• \*?(?:Monthly Package|Active Package|Package):\*?.*)$/im
+        : /^(• \*?(?:Amount Due|Total Payable|Outstanding Due|Monthly Package):\*?.*)$/im;
+      const anchorLine = rendered.match(anchorRegex);
+      if (anchorLine) {
+        rendered = rendered.replace(anchorLine[0], fullBlock);
+      } else {
+        rendered += `\n${fullBlock}`;
+      }
+    } else if (isBillingNotice && materialAmt > 0) {
       if (!rendered.includes('Material Charges:')) {
         const anchorLine = rendered.match(/^(• \*?(?:Amount Due|Total Payable|Outstanding Due|Monthly Package):\*?.*)$/im);
         const breakdownBlock = buildMaterialBreakdownLines('Total Payable', effectiveTotalPayable);
@@ -525,7 +565,7 @@ export function buildAutomatedWhatsAppMessage(vars: AutomatedMessageTemplateVars
       rendered += `\n• *Billing Breakdown:* Package: Rs. ${baseAmt.toLocaleString()} | Discount: Rs. ${discountAmt.toLocaleString()} | Net Payable: Rs. ${currentCycleAmount.toLocaleString()}`;
     }
 
-    if (isReceiptEvent && materialAmt > 0 && !rendered.includes('Material Charges:')) {
+    if (!hasConsolidatedBreakdown && isReceiptEvent && materialAmt > 0 && !rendered.includes('Material Charges:')) {
       const matLine = `• *Material Charges:* Rs. ${materialAmt.toLocaleString()}`;
       const pkgLineMatch = rendered.match(/^(• \*?(?:Monthly Package|Active Package|Package):\*?.*)$/im);
       if (pkgLineMatch && !templateBody.includes('{material_charges}')) {
@@ -1548,6 +1588,7 @@ export async function dispatchDualPaymentReceiptWhatsApp(payload: {
   agentName?: string | null;
   agentPhone?: string | null;
   agentUpdatedCashBalance?: number | null;
+  consolidatedItems?: WhatsAppConsolidatedLineItem[] | null;
 }): Promise<{
   clientResult: AutoWhatsAppTriggerResponse;
   agentResult: AutoWhatsAppTriggerResponse;
@@ -1628,6 +1669,7 @@ export async function dispatchDualPaymentReceiptWhatsApp(payload: {
           expiryDate: payload.expiryDate || undefined,
           anchoredDueDate: payload.anchoredDueDate || undefined,
           agentName: resolvedAgentName,
+          consolidatedItems: payload.consolidatedItems || undefined,
         },
       })
     : Promise.resolve({

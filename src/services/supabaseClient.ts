@@ -291,6 +291,8 @@ export interface SupabasePortalUser {
   tenant_id?: string | null;
   username: string;
   password?: string;
+  billing_group_id?: string | null;
+  account_label?: string | null;
   role: 'SUPER_ADMIN' | 'ADMIN' | 'MANAGER' | 'AGENT' | 'CLIENT' | 'DEALER' | 'SUB_DEALER';
   full_name: string;
   phone: string;
@@ -431,6 +433,7 @@ export interface SupabaseInvoice {
   invoice_no: string;
   subscriber_id?: string | null;
   subscriber_username: string;
+  billing_group_id?: string | null;
   dealer_id?: string | null;
   sub_dealer_id?: string | null;
   created_by_id?: string | null;
@@ -459,11 +462,33 @@ export interface SupabaseInvoice {
   created_at?: string;
 }
 
-export const DISCOUNT_AND_AUTOBILLING_MIGRATION_SQL = `-- Per-Subscriber Monthly Discount & Automated 3-Day Pre-Expiry Billing Schema Migration
+export interface SupabaseInvoiceItem {
+  id?: string;
+  invoice_id: string;
+  subscriber_id?: string | null;
+  subscriber_username?: string | null;
+  account_label?: string | null;
+  item_type: 'monthly_package' | 'material_charge' | string;
+  description: string;
+  amount: number;
+  quantity?: number | null;
+  unit_price?: number | null;
+  source_table?: string | null;
+  source_id?: string | null;
+  created_at?: string;
+}
+
+export const DISCOUNT_AND_AUTOBILLING_MIGRATION_SQL = `-- Per-Subscriber Monthly Discount, Consolidated Billing Groups, Invoice Items & Automated Pre-Expiry Billing Schema Migration
 ALTER TABLE public.portal_users
-  ADD COLUMN IF NOT EXISTS discount_amount NUMERIC DEFAULT 0;
+  ADD COLUMN IF NOT EXISTS discount_amount NUMERIC DEFAULT 0,
+  ADD COLUMN IF NOT EXISTS billing_group_id TEXT,
+  ADD COLUMN IF NOT EXISTS account_label TEXT;
+
+CREATE INDEX IF NOT EXISTS idx_portal_users_billing_group_id
+  ON public.portal_users (billing_group_id);
 
 ALTER TABLE public.invoices
+  ADD COLUMN IF NOT EXISTS billing_group_id TEXT,
   ADD COLUMN IF NOT EXISTS billing_month TEXT,
   ADD COLUMN IF NOT EXISTS notes TEXT,
   ADD COLUMN IF NOT EXISTS base_amount NUMERIC,
@@ -478,8 +503,46 @@ ALTER TABLE public.invoices
   ADD COLUMN IF NOT EXISTS previous_expiry_date DATE,
   ADD COLUMN IF NOT EXISTS previous_status TEXT;
 
+CREATE TABLE IF NOT EXISTS public.invoice_items (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  invoice_id UUID NOT NULL REFERENCES public.invoices(id) ON DELETE CASCADE,
+  subscriber_id UUID,
+  subscriber_username TEXT,
+  account_label TEXT,
+  item_type TEXT NOT NULL CHECK (item_type IN ('monthly_package', 'material_charge')),
+  description TEXT NOT NULL,
+  amount NUMERIC NOT NULL DEFAULT 0,
+  quantity NUMERIC DEFAULT 1,
+  unit_price NUMERIC,
+  source_table TEXT,
+  source_id TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_invoice_items_invoice_id
+  ON public.invoice_items (invoice_id);
+CREATE INDEX IF NOT EXISTS idx_invoice_items_subscriber_username
+  ON public.invoice_items (subscriber_username);
+
+ALTER TABLE public.invoice_items ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS "allow_all_invoice_items" ON public.invoice_items;
+CREATE POLICY "allow_all_invoice_items"
+  ON public.invoice_items FOR ALL TO anon, authenticated
+  USING (true) WITH CHECK (true);
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.invoice_items TO anon, authenticated, service_role;
+
 ALTER TABLE public.subscriber_inventory_logs
   ADD COLUMN IF NOT EXISTS invoice_id UUID,
+  ADD COLUMN IF NOT EXISTS invoice_no TEXT;
+
+ALTER TABLE public.field_material_logs
+  ADD COLUMN IF NOT EXISTS subscriber_id UUID,
+  ADD COLUMN IF NOT EXISTS subscriber_username TEXT,
+  ADD COLUMN IF NOT EXISTS unit_cost NUMERIC,
+  ADD COLUMN IF NOT EXISTS amount NUMERIC,
+  ADD COLUMN IF NOT EXISTS is_billed BOOLEAN DEFAULT FALSE,
+  ADD COLUMN IF NOT EXISTS invoice_id UUID,
+  ADD COLUMN IF NOT EXISTS billed_to_invoice_id UUID,
   ADD COLUMN IF NOT EXISTS invoice_no TEXT;
 
 NOTIFY pgrst, 'reload schema';`;

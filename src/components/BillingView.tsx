@@ -111,6 +111,10 @@ import {
   resolvePackagePriceFromInvoice,
 } from '../lib/materialCharges';
 import {
+  fetchInvoiceItemsForInvoice,
+  type WhatsAppConsolidatedLineItem,
+} from '../lib/billingGroups';
+import {
   FIELD_STAFF_ROLES,
   type LiveFieldAgentLedger,
   computeBillingAnchorDay,
@@ -205,6 +209,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
     totalAmount: number;
     baseAmount?: number;
     materialCharges?: number;
+    consolidatedItems?: WhatsAppConsolidatedLineItem[];
     remainingBalance: number;
     paymentMethod: string;
     collectorName: string;
@@ -630,6 +635,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
           selectedProfile:
             selectedInvoice.package_profile || selectedInvoice.package_name || undefined,
           amountPaid: enteredVal,
+          invoiceId: selectedInvoice.id,
           invoiceNo: selectedInvoice.invoice_no,
           invoiceDueDate: selectedInvoice.due_date || null,
           paymentDate: cleanPaymentYmd,
@@ -755,6 +761,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
 
       const snapMaterialCharges = extractMaterialChargesFromInvoice(invoiceSnapshot as any);
       const snapBaseAmount = resolvePackagePriceFromInvoice(invoiceSnapshot as any, totalAmount, snapMaterialCharges);
+      const snapConsolidatedItems = await fetchInvoiceItemsForInvoice(supabase, invoiceSnapshot.id).catch(() => []);
 
       setLastPaidReceiptPayload({
         username: invoiceSnapshot.subscriber_username,
@@ -765,6 +772,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
         totalAmount,
         baseAmount: snapBaseAmount,
         materialCharges: snapMaterialCharges > 0 ? snapMaterialCharges : undefined,
+        consolidatedItems: snapConsolidatedItems.length > 0 ? snapConsolidatedItems : undefined,
         remainingBalance: remainingAfterPay,
         paymentMethod: paidPaymentMethod,
         collectorName,
@@ -827,6 +835,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
           totalAmount,
           baseAmount: snapBaseAmount,
           materialCharges: snapMaterialCharges > 0 ? snapMaterialCharges : undefined,
+          consolidatedItems: snapConsolidatedItems.length > 0 ? snapConsolidatedItems : undefined,
           remainingBalance: remainingAfterPay,
           paymentMethod: paidPaymentMethod,
           expiryDate: nextExpiryStr,
@@ -1062,6 +1071,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
         const restoreRes = await restoreSubscriberOnInvoicePaid(invoiceToEdit.subscriber_username, {
           triggeredBy: 'ADMIN',
           notes: `Invoice #${invoiceToEdit.invoice_no} updated to PAID`,
+          invoiceId: invoiceToEdit.id,
           invoiceDueDate: updatedData.due_date || editDueDate || invoiceToEdit.due_date || null,
           paymentDate: cleanEditPayYmd,
           invoiceNo: invoiceToEdit.invoice_no,
@@ -2283,6 +2293,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
         subtitle: `Invoice #${inv.invoice_no} (${formattedPhone})`,
       });
 
+      const manualConsolidatedItems = await fetchInvoiceItemsForInvoice(supabase, inv.id).catch(() => []);
       const res = await triggerAutoWhatsAppNotification({
         eventType: isPaid ? 'PAYMENT_RESTORED' : 'INVOICE_GENERATED',
         manualTrigger: true,
@@ -2310,6 +2321,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
           totalAmount,
           baseAmount: resolvedBaseAmount,
           materialCharges: resolvedMaterialCharges > 0 ? resolvedMaterialCharges : undefined,
+          consolidatedItems: manualConsolidatedItems.length > 0 ? manualConsolidatedItems : undefined,
           discountAmount: resolvedDiscount,
           previousUnpaidBalance: isPaid ? 0 : previousArrears,
           remainingBalance: balanceDue,
@@ -2521,6 +2533,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
                       totalAmount: lastPaidReceiptPayload.totalAmount,
                       baseAmount: lastPaidReceiptPayload.baseAmount,
                       materialCharges: lastPaidReceiptPayload.materialCharges,
+                      consolidatedItems: lastPaidReceiptPayload.consolidatedItems,
                       remainingBalance: lastPaidReceiptPayload.remainingBalance,
                       paymentMethod: lastPaidReceiptPayload.paymentMethod,
                       expiryDate: lastPaidReceiptPayload.nextExpiryDate,

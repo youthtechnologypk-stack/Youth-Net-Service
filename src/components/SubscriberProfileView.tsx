@@ -123,6 +123,7 @@ import {
   resolveInvoiceDueDateFromInstallation,
 } from '../lib/calendarMonth';
 import { isMissingTableOrColumnError } from '../lib/expiryUtils';
+import { fetchInvoiceItemsForInvoice } from '../lib/billingGroups';
 import {
   extractMaterialChargesFromInvoice,
   formatMaterialChargesNoteSegment,
@@ -1770,6 +1771,7 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
           activeRouter,
           selectedProfile: inv.package_profile || inv.package_name || undefined,
           amountPaid: enteredVal,
+          invoiceId: inv.id,
           invoiceNo: inv.invoice_no,
           invoiceDueDate: inv.due_date || null,
           paymentDate: cleanPayYmd,
@@ -1852,6 +1854,7 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
       // 4. Dual Payment Receipt Automation (Client + Recovery Agent via Baileys)
       const invMaterialCharges = extractMaterialChargesFromInvoice(inv as any);
       const invPackagePrice = resolvePackagePriceFromInvoice(inv as any, totalAmount, invMaterialCharges);
+      const invConsolidatedItems = await fetchInvoiceItemsForInvoice(supabase, inv.id).catch(() => []);
       void dispatchDualPaymentReceiptWhatsApp({
         invoiceNo: inv.invoice_no,
         subscriberUsername: cleanUsername,
@@ -1868,6 +1871,7 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
         totalAmount,
         baseAmount: invPackagePrice,
         materialCharges: invMaterialCharges > 0 ? invMaterialCharges : undefined,
+        consolidatedItems: invConsolidatedItems.length > 0 ? invConsolidatedItems : undefined,
         remainingBalance: Math.max(0, remaining),
         paymentMethod: paymentModeInput,
         expiryDate: rechargedExpiryYmd || inv.due_date,
@@ -2078,6 +2082,7 @@ export const SubscriberProfileView: React.FC<SubscriberProfileViewProps> = ({
           performedBy: getStoredUser()?.fullName || getStoredUser()?.username || 'Subscriber 360 Desk',
           notes: `Invoice #${invoiceToEdit.invoice_no} marked PAID via Subscriber 360 Edit`,
           activeRouter,
+          invoiceId: invoiceToEdit.id,
           invoiceNo: invoiceToEdit.invoice_no,
           invoiceDueDate: editInvoiceForm.dueDate || invoiceToEdit.due_date || null,
           paymentDate: cleanEditPayYmd,
