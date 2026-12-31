@@ -26,6 +26,7 @@ export interface WhatsAppConsolidatedLineItem {
 export interface FieldMaterialBillingRow {
   id?: string | null;
   subscriber_id?: string | null;
+  portal_user_id?: string | null;
   subscriber_username?: string | null;
   material_category?: string | null;
   item_name?: string | null;
@@ -36,6 +37,8 @@ export interface FieldMaterialBillingRow {
   total_cost?: number | string | null;
   charge_amount?: number | string | null;
   remarks?: string | null;
+  status?: string | null;
+  billing_status?: string | null;
   is_billed?: boolean | null;
   added_to_invoice?: boolean | null;
   invoice_id?: string | null;
@@ -119,6 +122,8 @@ export function isUnbilledFieldMaterialLog(row: FieldMaterialBillingRow): boolea
   if (!row) return false;
   if (computeFieldMaterialRowCharge(row) <= 0) return false;
   if (row.is_billed === true || row.added_to_invoice === true) return false;
+  const st = String(row.status || row.billing_status || '').trim().toUpperCase();
+  if (st === 'BILLED' || st === 'INVOICED' || st === 'PAID' || st === 'CANCELLED') return false;
   const linkedInv = String(
     row.invoice_id || row.billed_to_invoice_id || row.invoice_no || ''
   ).trim();
@@ -126,7 +131,8 @@ export function isUnbilledFieldMaterialLog(row: FieldMaterialBillingRow): boolea
   // Must be associated with a subscriber account to be billed to a customer invoice
   const hasSubscriber =
     String(row.subscriber_username || '').trim() !== '' ||
-    String(row.subscriber_id || '').trim() !== '';
+    String(row.subscriber_id || '').trim() !== '' ||
+    String(row.portal_user_id || '').trim() !== '';
   return hasSubscriber;
 }
 
@@ -259,6 +265,7 @@ export async function fetchUnbilledFieldMaterialLogsIndex(
       if (!isUnbilledFieldMaterialLog(row)) continue;
       const uname = String(row.subscriber_username || '').trim().toLowerCase();
       const sid = String(row.subscriber_id || '').trim();
+      const pid = String(row.portal_user_id || '').trim();
       if (uname) {
         const list = byUsername.get(uname) || [];
         list.push(row);
@@ -269,12 +276,63 @@ export async function fetchUnbilledFieldMaterialLogsIndex(
         list.push(row);
         bySubscriberId.set(sid, list);
       }
+      if (pid && pid !== sid) {
+        const list = bySubscriberId.get(pid) || [];
+        list.push(row);
+        bySubscriberId.set(pid, list);
+      }
     }
   } catch {
     // Non-fatal on unmigrated schemas
   }
 
   return { byUsername, bySubscriberId };
+}
+
+/**
+ * Returns deduplicated unbilled `field_material_logs` entries and summed pending total for a single user.
+ */
+export function getUnbilledFieldMaterialsForUser(
+  user: { id?: string | null; username?: string | null; pppoe_username?: string | null },
+  index: {
+    byUsername: Map<string, FieldMaterialBillingRow[]>;
+    bySubscriberId: Map<string, FieldMaterialBillingRow[]>;
+  }
+): { items: FieldMaterialBillingRow[]; total: number } {
+  const seen = new Set<string>();
+  const items: FieldMaterialBillingRow[] = [];
+
+  const pushUnique = (rows?: FieldMaterialBillingRow[]) => {
+    if (!rows || rows.length === 0) return;
+    for (let i = 0; i < rows.length; i++) {
+      const r = rows[i];
+      const key = r.id
+        ? `id:${r.id}`
+        : `sig:${r.created_at || ''}|${r.material_category || r.item_name || ''}|${computeFieldMaterialRowCharge(r)}|${r.remarks || ''}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      items.push(r);
+    }
+  };
+
+  const uid = String(user?.id || '').trim();
+  const uname = String(user?.username || '').trim().toLowerCase();
+  const pppoe = String(user?.pppoe_username || '').trim().toLowerCase();
+
+  if (uid) pushUnique(index.bySubscriberId.get(uid));
+  if (uname) pushUnique(index.byUsername.get(uname));
+  if (pppoe && pppoe !== uname) pushUnique(index.byUsername.get(pppoe));
+
+  items.sort((a, b) => {
+    const ta = new Date(a.created_at || 0).getTime() || 0;
+    const tb = new Date(b.created_at || 0).getTime() || 0;
+    return tb - ta;
+  });
+
+  const total = Math.round(
+    items.reduce((sum, row) => sum + computeFieldMaterialRowCharge(row), 0)
+  );
+  return { items, total };
 }
 
 /**

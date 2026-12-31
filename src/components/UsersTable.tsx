@@ -32,6 +32,7 @@ import {
   ExternalLink,
   Loader2,
   X,
+  Wrench,
 } from 'lucide-react';
 import {
   apiGetGoogleDriveBackupHistory,
@@ -50,6 +51,12 @@ import {
   exportSubscribersToExcel,
   formatInstallDateLabel,
 } from '../lib/bulkSubscriberCsv';
+import {
+  computeFieldMaterialRowCharge,
+  fetchUnbilledFieldMaterialLogsIndex,
+  getUnbilledFieldMaterialsForUser,
+  type FieldMaterialBillingRow,
+} from '../lib/billingGroups';
 import { getCachedPackageTariffs } from '../lib/packageTariffs';
 import { buildStandardWhatsAppCredentialText, getPortalUrlForRole } from '../services/authUtils';
 import {
@@ -159,7 +166,7 @@ export const UsersTable: React.FC<UsersTableProps> = ({
   const [activeTab, setActiveTab] = useState<TabType>('ALL');
   const [dealerFilter, setDealerFilter] = useState<string>('ALL');
   const [statusFilter, setStatusFilter] = useState<
-    'ALL' | 'ACTIVE' | 'EXPIRED' | 'ONLINE' | 'OFFLINE'
+    'ALL' | 'ACTIVE' | 'EXPIRED' | 'ONLINE' | 'OFFLINE' | 'PENDING_MATERIAL'
   >('ALL');
   const [areaFilter, setAreaFilter] = useState<string>('ALL');
   const [fullNameQuery, setFullNameQuery] = useState('');
@@ -167,6 +174,11 @@ export const UsersTable: React.FC<UsersTableProps> = ({
   const [sortBy, setSortBy] = useState<'newest' | 'name_asc' | 'username_asc'>('newest');
   const [users, setUsers] = useState<PortalUserRow[]>([]);
   const [invoices, setInvoices] = useState<SupabaseInvoice[]>([]);
+  const [fieldMaterialIndex, setFieldMaterialIndex] = useState<{
+    byUsername: Map<string, FieldMaterialBillingRow[]>;
+    bySubscriberId: Map<string, FieldMaterialBillingRow[]>;
+  }>(() => ({ byUsername: new Map(), bySubscriberId: new Map() }));
+  const [pendingMaterialModalUser, setPendingMaterialModalUser] = useState<PortalUserRow | null>(null);
   const [isLoading, setIsLoading] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [actionNotice, setActionNotice] = useState<string | null>(null);
@@ -323,7 +335,7 @@ export const UsersTable: React.FC<UsersTableProps> = ({
         localStorage.removeItem('netpulse_user_accounts_v1');
       } catch {}
 
-      const [usersRes, invoicesRes] = await Promise.all([
+      const [usersRes, invoicesRes, matIndex] = await Promise.all([
         supabase
           .from('portal_users')
           .select('*')
@@ -331,6 +343,7 @@ export const UsersTable: React.FC<UsersTableProps> = ({
         supabase
           .from('invoices')
           .select('id, subscriber_username, amount, paid_amount, status'),
+        fetchUnbilledFieldMaterialLogsIndex(supabase),
       ]);
 
       if (!usersRes.error && usersRes.data) {
@@ -343,6 +356,8 @@ export const UsersTable: React.FC<UsersTableProps> = ({
       if (!invoicesRes.error && Array.isArray(invoicesRes.data)) {
         setInvoices(invoicesRes.data as SupabaseInvoice[]);
       }
+
+      setFieldMaterialIndex(matIndex);
     } catch (err) {
       console.error('Failed to load portal_users from Supabase:', err);
     } finally {
@@ -387,8 +402,20 @@ export const UsersTable: React.FC<UsersTableProps> = ({
       )
       .subscribe();
 
+    const matChannel = supabase
+      .channel('field_material_logs_users_table_sync')
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'field_material_logs' },
+        () => {
+          void fetchUnbilledFieldMaterialLogsIndex(supabase).then(setFieldMaterialIndex);
+        }
+      )
+      .subscribe();
+
     return () => {
       supabase.removeChannel(channel);
+      supabase.removeChannel(matChannel);
     };
   }, [fetchUsers, refreshTrigger]);
 
@@ -517,18 +544,29 @@ export const UsersTable: React.FC<UsersTableProps> = ({
     return matchesFullName && matchesUsername && matchesRole && matchesArea;
   });
 
+  // Map of unbilled field_material_logs grouped per user (by subscriber_id / portal_user_id / username)
+  const pendingMaterialByUserId = React.useMemo(() => {
+    const map = new Map<string, { items: FieldMaterialBillingRow[]; total: number }>();
+    for (const u of users || []) {
+      map.set(u.id, getUnbilledFieldMaterialsForUser(u, fieldMaterialIndex));
+    }
+    return map;
+  }, [users, fieldMaterialIndex]);
+
   // Live Status Pill Counts (computed before statusFilter so all pills stay accurate)
   const statusCounts = React.useMemo(() => {
     let active = 0;
     let expired = 0;
     let online = 0;
     let offline = 0;
+    let pendingMaterial = 0;
     for (const u of preStatusFilteredUsers) {
       const st = classifyUserStatus(u);
       if (st.isActive) active += 1;
       if (st.isExpired) expired += 1;
       if (st.isOnline) online += 1;
       else offline += 1;
+      if ((pendingMaterialByUserId.get(u.id)?.total || 0) > 0) pendingMaterial += 1;
     }
     return {
       all: preStatusFilteredUsers.length,
@@ -536,12 +574,16 @@ export const UsersTable: React.FC<UsersTableProps> = ({
       expired,
       online,
       offline,
+      pendingMaterial,
     };
-  }, [preStatusFilteredUsers, classifyUserStatus]);
+  }, [preStatusFilteredUsers, classifyUserStatus, pendingMaterialByUserId]);
 
   const filteredUsers = React.useMemo(() => {
     const matched = preStatusFilteredUsers.filter((u) => {
       if (statusFilter === 'ALL') return true;
+      if (statusFilter === 'PENDING_MATERIAL') {
+        return (pendingMaterialByUserId.get(u.id)?.total || 0) > 0;
+      }
       const st = classifyUserStatus(u);
       if (statusFilter === 'ACTIVE') return st.isActive;
       if (statusFilter === 'EXPIRED') return st.isExpired;
@@ -1105,6 +1147,16 @@ export const UsersTable: React.FC<UsersTableProps> = ({
                   badgeActive: 'bg-white/20 text-white dark:bg-slate-950 dark:text-slate-200',
                   badgeIdle: 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-400',
                 },
+                {
+                  id: 'PENDING_MATERIAL' as const,
+                  label: 'Pending Material',
+                  count: statusCounts.pendingMaterial,
+                  icon: Wrench,
+                  activeClass: 'bg-amber-600 text-white border-amber-600 dark:bg-amber-500 dark:text-slate-950 dark:border-amber-300 font-semibold',
+                  idleClass: 'bg-[#FEF3C7] hover:bg-[#FDE68A] text-[#92400E] border-[#FDE68A] dark:bg-amber-950/50 dark:text-amber-300 dark:border-amber-800/80 dark:hover:border-amber-600',
+                  badgeActive: 'bg-white/20 text-white dark:bg-slate-950 dark:text-amber-300',
+                  badgeIdle: 'bg-[#F8FAFC]/80 text-[#92400E] dark:bg-amber-950 dark:text-amber-200',
+                },
               ]
             ).map((pill) => {
               const isSelected = statusFilter === pill.id;
@@ -1247,7 +1299,25 @@ export const UsersTable: React.FC<UsersTableProps> = ({
                         <span className={`text-cyan-400 font-bold block ${isClient ? 'hover:underline' : ''}`}>
                           @{user.username}
                         </span>
-                        <span className="text-slate-400">{user.email || `${user.username}@youthnet.pk`}</span>
+                        <span className="text-slate-400 block">{user.email || `${user.username}@youthnet.pk`}</span>
+                        {(() => {
+                          const pendingMat = pendingMaterialByUserId.get(user.id);
+                          if (!pendingMat || pendingMat.total <= 0) return null;
+                          return (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setPendingMaterialModalUser(user);
+                              }}
+                              title={`View ${pendingMat.items.length} unbilled field material log(s)`}
+                              className="mt-1 inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-950/90 hover:bg-amber-900 border border-amber-700/80 text-amber-300 text-[10px] font-bold whitespace-nowrap cursor-pointer transition"
+                            >
+                              <Wrench className="w-2.5 h-2.5 text-amber-400 shrink-0" />
+                              <span>+Rs. {pendingMat.total.toLocaleString()} Pending</span>
+                            </button>
+                          );
+                        })()}
                       </td>
 
                       {/* 3. Role Badge */}
@@ -1625,6 +1695,133 @@ export const UsersTable: React.FC<UsersTableProps> = ({
           </div>
         </div>
       )}
+      {/* Unbilled Material Charges Quick Modal */}
+      {pendingMaterialModalUser && (() => {
+        const modalMat = pendingMaterialByUserId.get(pendingMaterialModalUser.id) || {
+          items: [] as FieldMaterialBillingRow[],
+          total: 0,
+        };
+        const displayName =
+          pendingMaterialModalUser.full_name ||
+          pendingMaterialModalUser.fullName ||
+          pendingMaterialModalUser.displayName ||
+          pendingMaterialModalUser.username;
+        const isModalClient = (pendingMaterialModalUser.role || '').toUpperCase() === 'CLIENT';
+        return (
+          <div
+            className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4"
+            onClick={() => setPendingMaterialModalUser(null)}
+          >
+            <div
+              className="w-full max-w-lg rounded-2xl bg-slate-900 border border-amber-700/70 shadow-2xl overflow-hidden"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex items-start justify-between gap-3 px-5 py-4 bg-slate-950 border-b border-slate-800">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2">
+                    <Wrench className="w-4 h-4 text-amber-400 shrink-0" />
+                    <h3 className="text-sm font-bold text-white truncate">
+                      Unbilled Material Charges
+                    </h3>
+                  </div>
+                  <p className="text-[11px] font-mono text-slate-400 mt-0.5 truncate">
+                    {displayName} <span className="text-cyan-400">@{pendingMaterialModalUser.username}</span>
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setPendingMaterialModalUser(null)}
+                  className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition cursor-pointer"
+                  aria-label="Close unbilled material charges modal"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="max-h-72 overflow-y-auto">
+                {modalMat.items.length === 0 ? (
+                  <p className="py-8 text-center text-xs font-mono text-slate-400">
+                    No unbilled field material charges found.
+                  </p>
+                ) : (
+                  <table className="w-full text-left border-collapse text-xs">
+                    <thead>
+                      <tr className="bg-slate-950/70 border-b border-slate-800 text-slate-400 font-mono text-[10px] uppercase">
+                        <th className="py-2.5 px-4 whitespace-nowrap">Date</th>
+                        <th className="py-2.5 px-4">Item / Description</th>
+                        <th className="py-2.5 px-4 text-right whitespace-nowrap">Amount</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-800/80">
+                      {modalMat.items.map((entry, idx) => {
+                        const qty = Number(entry.quantity) || 0;
+                        const unit = String(entry.unit || '').trim();
+                        const itemTitle = String(
+                          entry.material_category || entry.item_name || 'Field Material'
+                        ).trim();
+                        const qtyLabel = qty > 1 ? ` × ${qty}${unit ? ` ${unit}` : ''}` : '';
+                        const charge = Math.round(computeFieldMaterialRowCharge(entry));
+                        return (
+                          <tr key={entry.id || `${idx}-${itemTitle}`} className="hover:bg-slate-950/40">
+                            <td className="py-2.5 px-4 font-mono text-[11px] text-slate-300 whitespace-nowrap align-top">
+                              {formatInstallDateLabel({ created_at: entry.created_at || null })}
+                            </td>
+                            <td className="py-2.5 px-4 align-top">
+                              <span className="font-semibold text-slate-100 block">
+                                {itemTitle}{qtyLabel}
+                              </span>
+                              {entry.remarks && (
+                                <span className="text-[11px] text-slate-400 block mt-0.5">
+                                  {entry.remarks}
+                                </span>
+                              )}
+                            </td>
+                            <td className="py-2.5 px-4 font-mono text-[11px] font-bold text-amber-300 text-right whitespace-nowrap align-top">
+                              Rs. {charge.toLocaleString()}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-3.5 bg-slate-950 border-t border-slate-800">
+                <div className="font-mono text-xs">
+                  <span className="text-slate-400 mr-2">Total Pending:</span>
+                  <span className="font-bold text-amber-300">
+                    +Rs. {modalMat.total.toLocaleString()}
+                  </span>
+                </div>
+                <div className="flex items-center gap-2">
+                  {isModalClient && onSelectSubscriber && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const uname = pendingMaterialModalUser.username;
+                        setPendingMaterialModalUser(null);
+                        onSelectSubscriber(uname);
+                      }}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-slate-950 font-bold text-xs transition cursor-pointer"
+                    >
+                      <Eye className="w-3.5 h-3.5" />
+                      <span>Open 360° Profile</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setPendingMaterialModalUser(null)}
+                    className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold text-xs transition cursor-pointer"
+                  >
+                    Close
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 };
