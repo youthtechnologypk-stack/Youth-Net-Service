@@ -50,6 +50,9 @@ import {
   exportSubscribersToCsv,
   exportSubscribersToExcel,
   formatInstallDateLabel,
+  sortPortalUsers,
+  type UserSortField,
+  type UserSortDirection,
 } from '../lib/bulkSubscriberCsv';
 import {
   computeFieldMaterialRowCharge,
@@ -171,7 +174,8 @@ export const UsersTable: React.FC<UsersTableProps> = ({
   const [areaFilter, setAreaFilter] = useState<string>('ALL');
   const [fullNameQuery, setFullNameQuery] = useState('');
   const [usernameQuery, setUsernameQuery] = useState('');
-  const [sortBy, setSortBy] = useState<'newest' | 'name_asc' | 'username_asc'>('newest');
+  const [sortBy, setSortBy] = useState<UserSortField>('default');
+  const [sortDir, setSortDir] = useState<UserSortDirection>('desc');
   const [users, setUsers] = useState<PortalUserRow[]>([]);
   const [invoices, setInvoices] = useState<SupabaseInvoice[]>([]);
   const [fieldMaterialIndex, setFieldMaterialIndex] = useState<{
@@ -339,7 +343,7 @@ export const UsersTable: React.FC<UsersTableProps> = ({
         supabase
           .from('portal_users')
           .select('*')
-          .order('created_at', { ascending: false }),
+          .order('created_at', { ascending: false, nullsFirst: false }),
         supabase
           .from('invoices')
           .select('id, subscriber_username, amount, paid_amount, status'),
@@ -592,28 +596,17 @@ export const UsersTable: React.FC<UsersTableProps> = ({
       return true;
     });
 
-    const sorted = [...matched];
-    if (sortBy === 'name_asc') {
-      sorted.sort((a, b) => {
-        const na = String(a.full_name || a.fullName || a.displayName || a.username || '').trim();
-        const nb = String(b.full_name || b.fullName || b.displayName || b.username || '').trim();
-        return na.localeCompare(nb, undefined, { sensitivity: 'base' });
-      });
-    } else if (sortBy === 'username_asc') {
-      sorted.sort((a, b) => {
-        const ua = String(a.pppoe_username || a.username || '').trim();
-        const ub = String(b.pppoe_username || b.username || '').trim();
-        return ua.localeCompare(ub, undefined, { sensitivity: 'base' });
-      });
+    return sortPortalUsers(matched, sortBy, sortDir);
+  }, [preStatusFilteredUsers, statusFilter, sortBy, sortDir, classifyUserStatus, pendingMaterialByUserId]);
+
+  const handleColumnSort = (column: Exclude<UserSortField, 'default'>) => {
+    if (sortBy === column) {
+      setSortDir((prev) => (prev === 'asc' ? 'desc' : 'asc'));
     } else {
-      sorted.sort((a, b) => {
-        const ta = new Date(a.created_at || a.createdAt || 0).getTime() || 0;
-        const tb = new Date(b.created_at || b.createdAt || 0).getTime() || 0;
-        return tb - ta;
-      });
+      setSortBy(column);
+      setSortDir(column === 'install_date' ? 'desc' : 'asc');
     }
-    return sorted;
-  }, [preStatusFilteredUsers, statusFilter, sortBy, classifyUserStatus]);
+  };
 
   const hasActiveFilters =
     Boolean(fullNameQuery.trim()) ||
@@ -621,7 +614,7 @@ export const UsersTable: React.FC<UsersTableProps> = ({
     statusFilter !== 'ALL' ||
     areaFilter !== 'ALL' ||
     dealerFilter !== 'ALL' ||
-    sortBy !== 'newest';
+    sortBy !== 'default';
 
   const handleResetFilters = () => {
     setFullNameQuery('');
@@ -629,7 +622,8 @@ export const UsersTable: React.FC<UsersTableProps> = ({
     setStatusFilter('ALL');
     setAreaFilter('ALL');
     setDealerFilter('ALL');
-    setSortBy('newest');
+    setSortBy('default');
+    setSortDir('desc');
   };
 
   const handleExportAccounts = (format: 'csv' | 'xlsx') => {
@@ -1059,20 +1053,32 @@ export const UsersTable: React.FC<UsersTableProps> = ({
             />
           </div>
 
-          {/* Sort Dropdown */}
+          {/* Sort Dropdown (synced with clickable column headers) */}
           <div className="relative lg:col-span-2">
             <ArrowUpDown className="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none" />
             <select
-              value={sortBy}
-              onChange={(e) =>
-                setSortBy(e.target.value as 'newest' | 'name_asc' | 'username_asc')
-              }
+              value={sortBy === 'default' ? 'default' : `${sortBy}:${sortDir}`}
+              onChange={(e) => {
+                const val = e.target.value;
+                if (val === 'default') {
+                  setSortBy('default');
+                  setSortDir('desc');
+                } else {
+                  const [col, dir] = val.split(':') as [Exclude<UserSortField, 'default'>, UserSortDirection];
+                  setSortBy(col);
+                  setSortDir(dir === 'asc' ? 'asc' : 'desc');
+                }
+              }}
               aria-label="Sort accounts"
               className="w-full pl-8 pr-2.5 py-2 bg-slate-950 border border-slate-700 rounded-lg text-slate-200 text-xs focus:outline-none focus:border-cyan-500"
             >
-              <option value="newest">Sort: Newest First</option>
-              <option value="name_asc">A–Z by Full Name</option>
-              <option value="username_asc">A–Z by Username</option>
+              <option value="default">Sort: Newest First</option>
+              <option value="full_name:asc">Full Name (A–Z)</option>
+              <option value="full_name:desc">Full Name (Z–A)</option>
+              <option value="username:asc">Username (A–Z)</option>
+              <option value="username:desc">Username (Z–A)</option>
+              <option value="install_date:desc">Install Date (Newest)</option>
+              <option value="install_date:asc">Install Date (Oldest)</option>
             </select>
           </div>
 
@@ -1196,12 +1202,48 @@ export const UsersTable: React.FC<UsersTableProps> = ({
           <table className="w-full text-left border-collapse text-xs">
             <thead>
               <tr className="bg-slate-950 border-b border-slate-800 text-slate-400 font-mono text-[10px] uppercase tracking-wider">
-                <th className="py-3 px-2.5 xl:px-3">Full Name</th>
-                <th className="py-3 px-2.5 xl:px-3">Username / Account ID</th>
+                <th
+                  onClick={() => handleColumnSort('full_name')}
+                  aria-sort={sortBy === 'full_name' ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none'}
+                  title="Click to sort by Full Name"
+                  className="py-3 px-2.5 xl:px-3 cursor-pointer select-none hover:text-cyan-300 transition whitespace-nowrap"
+                >
+                  <span className="inline-flex items-center gap-1">
+                    <span>Full Name</span>
+                    {sortBy === 'full_name' && (
+                      <span className="text-cyan-400 font-bold">{sortDir === 'asc' ? '↑' : '↓'}</span>
+                    )}
+                  </span>
+                </th>
+                <th
+                  onClick={() => handleColumnSort('username')}
+                  aria-sort={sortBy === 'username' ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none'}
+                  title="Click to sort by Username / Account ID"
+                  className="py-3 px-2.5 xl:px-3 cursor-pointer select-none hover:text-cyan-300 transition whitespace-nowrap"
+                >
+                  <span className="inline-flex items-center gap-1">
+                    <span>Username / Account ID</span>
+                    {sortBy === 'username' && (
+                      <span className="text-cyan-400 font-bold">{sortDir === 'asc' ? '↑' : '↓'}</span>
+                    )}
+                  </span>
+                </th>
                 <th className="py-3 px-2.5 xl:px-3">Role Badge</th>
                 <th className="py-3 px-2.5 xl:px-3">RBAC &amp; Fiber GIS</th>
                 <th className="py-3 px-2.5 xl:px-3 whitespace-nowrap">Phone Number</th>
-                <th className="py-3 px-2.5 xl:px-3 whitespace-nowrap">Install Date</th>
+                <th
+                  onClick={() => handleColumnSort('install_date')}
+                  aria-sort={sortBy === 'install_date' ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none'}
+                  title="Click to sort by Install Date"
+                  className="py-3 px-2.5 xl:px-3 cursor-pointer select-none hover:text-cyan-300 transition whitespace-nowrap"
+                >
+                  <span className="inline-flex items-center gap-1">
+                    <span>Install Date</span>
+                    {sortBy === 'install_date' && (
+                      <span className="text-cyan-400 font-bold">{sortDir === 'asc' ? '↑' : '↓'}</span>
+                    )}
+                  </span>
+                </th>
                 <th className="py-3 px-2.5 xl:px-3">Status</th>
                 <th className="py-3 px-2.5 xl:px-3 text-right whitespace-nowrap">Actions</th>
               </tr>

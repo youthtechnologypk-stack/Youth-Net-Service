@@ -469,6 +469,105 @@ export function formatInstallDateLabel(
   return `${day} ${monthLabel} ${year}`;
 }
 
+export type UserSortField = 'default' | 'full_name' | 'username' | 'install_date';
+export type UserSortDirection = 'asc' | 'desc';
+
+export function getInstallDateTimestamp(
+  record?: {
+    installation_date?: string | null;
+    installed_at?: string | null;
+    created_at?: string | null;
+  } | null
+): number | null {
+  const raw = String(
+    record?.installation_date || record?.installed_at || record?.created_at || ''
+  ).trim();
+  if (!raw) return null;
+
+  const ymdMatch = raw.match(/^(\d{4})-(\d{2})-(\d{2})(?:$|[T\s])/);
+  if (ymdMatch) {
+    const year = Number(ymdMatch[1]);
+    const month = Number(ymdMatch[2]);
+    const day = Number(ymdMatch[3]);
+    if (year >= 1970 && month >= 1 && month <= 12 && day >= 1 && day <= 31) {
+      // If a full timestamp with time is present, use parsed ms so same-day ordering stays accurate
+      if (raw.length > 10) {
+        const ts = new Date(raw).getTime();
+        if (Number.isFinite(ts)) return ts;
+      }
+      return Date.UTC(year, month - 1, day);
+    }
+  }
+
+  const parsed = new Date(raw).getTime();
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+export function sortPortalUsers<
+  T extends {
+    full_name?: string | null;
+    fullName?: string | null;
+    displayName?: string | null;
+    username?: string | null;
+    pppoe_username?: string | null;
+    account_id?: string | null;
+    installation_date?: string | null;
+    installed_at?: string | null;
+    created_at?: string | null;
+    createdAt?: string | null;
+  }
+>(rows: T[], sortBy: UserSortField, sortDir: UserSortDirection): T[] {
+  const sorted = [...rows];
+  const dir = sortDir === 'asc' ? 1 : -1;
+
+  sorted.sort((a, b) => {
+    if (sortBy === 'full_name') {
+      const na = String(a.full_name || a.fullName || a.displayName || '').trim();
+      const nb = String(b.full_name || b.fullName || b.displayName || '').trim();
+      if (!na && !nb) return 0;
+      if (!na) return 1; // push empty/null to bottom in both asc & desc
+      if (!nb) return -1;
+      return na.localeCompare(nb, undefined, { sensitivity: 'base' }) * dir;
+    }
+
+    if (sortBy === 'username') {
+      const ua = String(a.username || a.pppoe_username || a.account_id || '')
+        .trim()
+        .replace(/^@+/, '');
+      const ub = String(b.username || b.pppoe_username || b.account_id || '')
+        .trim()
+        .replace(/^@+/, '');
+      if (!ua && !ub) return 0;
+      if (!ua) return 1; // push empty/null to bottom in both asc & desc
+      if (!ub) return -1;
+      return ua.localeCompare(ub, undefined, { sensitivity: 'base' }) * dir;
+    }
+
+    if (sortBy === 'install_date') {
+      const ta = getInstallDateTimestamp(a);
+      const tb = getInstallDateTimestamp(b);
+      if (ta === null && tb === null) return 0;
+      if (ta === null) return 1; // push null/invalid dates to bottom in both asc & desc
+      if (tb === null) return -1;
+      return (ta - tb) * dir;
+    }
+
+    // Default: newest created_at first, missing dates at bottom
+    const rawA = a.created_at || a.createdAt || null;
+    const rawB = b.created_at || b.createdAt || null;
+    const ta = rawA ? new Date(rawA).getTime() : NaN;
+    const tb = rawB ? new Date(rawB).getTime() : NaN;
+    const validA = Number.isFinite(ta);
+    const validB = Number.isFinite(tb);
+    if (!validA && !validB) return 0;
+    if (!validA) return 1;
+    if (!validB) return -1;
+    return tb - ta;
+  });
+
+  return sorted;
+}
+
 export const SUBSCRIBER_EXPORT_HEADERS = [
   'Full Name',
   'PPPoE Username',
