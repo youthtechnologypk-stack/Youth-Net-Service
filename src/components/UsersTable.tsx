@@ -48,6 +48,7 @@ import { isExpiryOrBlockedProfile } from '../lib/mikrotikProfileSync';
 import {
   exportSubscribersToCsv,
   exportSubscribersToExcel,
+  formatInstallDateLabel,
 } from '../lib/bulkSubscriberCsv';
 import { getCachedPackageTariffs } from '../lib/packageTariffs';
 import { buildStandardWhatsAppCredentialText, getPortalUrlForRole } from '../services/authUtils';
@@ -94,6 +95,8 @@ export interface PortalUserRow {
   billing_status?: string;
   is_suspended?: boolean;
   isActive?: boolean;
+  installation_date?: string | null;
+  installed_at?: string | null;
   created_at?: string;
   createdAt?: string;
   password?: string;
@@ -1140,20 +1143,21 @@ export const UsersTable: React.FC<UsersTableProps> = ({
         <div className="overflow-x-auto">
           <table className="w-full text-left border-collapse text-xs">
             <thead>
-              <tr className="bg-slate-950 border-b border-slate-800 text-slate-400 font-mono text-[11px] uppercase tracking-wider">
-                <th className="py-3.5 px-4">Full Name</th>
-                <th className="py-3.5 px-4">Username / Account ID</th>
-                <th className="py-3.5 px-4">Role Badge</th>
-                <th className="py-3.5 px-4">RBAC &amp; Fiber GIS</th>
-                <th className="py-3.5 px-4">Phone Number</th>
-                <th className="py-3.5 px-4">Status</th>
-                <th className="py-3.5 px-4 text-right">Actions</th>
+              <tr className="bg-slate-950 border-b border-slate-800 text-slate-400 font-mono text-[10px] uppercase tracking-wider">
+                <th className="py-3 px-2.5 xl:px-3">Full Name</th>
+                <th className="py-3 px-2.5 xl:px-3">Username / Account ID</th>
+                <th className="py-3 px-2.5 xl:px-3">Role Badge</th>
+                <th className="py-3 px-2.5 xl:px-3">RBAC &amp; Fiber GIS</th>
+                <th className="py-3 px-2.5 xl:px-3 whitespace-nowrap">Phone Number</th>
+                <th className="py-3 px-2.5 xl:px-3 whitespace-nowrap">Install Date</th>
+                <th className="py-3 px-2.5 xl:px-3">Status</th>
+                <th className="py-3 px-2.5 xl:px-3 text-right whitespace-nowrap">Actions</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-800/80 font-sans">
               {isLoading && users.length === 0 ? (
                 <tr>
-                  <td colSpan={7} className="py-12 text-center text-slate-400 font-mono">
+                  <td colSpan={8} className="py-12 text-center text-slate-400 font-mono">
                     <div className="flex items-center justify-center gap-2">
                       <div className="w-4 h-4 border-2 border-cyan-500 border-t-transparent rounded-full animate-spin" />
                       <span>Loading records from Supabase PostgreSQL...</span>
@@ -1162,7 +1166,7 @@ export const UsersTable: React.FC<UsersTableProps> = ({
                 </tr>
               ) : filteredUsers.length === 0 ? (
                 <tr>
-                  <td colSpan={7} className="py-12 text-center text-slate-500 font-mono">
+                  <td colSpan={8} className="py-12 text-center text-slate-500 font-mono">
                     <div className="space-y-1">
                       <p className="text-slate-400 font-medium">No user records found in Supabase.</p>
                       <p className="text-[11px] text-slate-500">
@@ -1193,7 +1197,7 @@ export const UsersTable: React.FC<UsersTableProps> = ({
                     >
                       {/* 1. Full Name */}
                       <td
-                        className="py-3.5 px-4"
+                        className="py-3 px-2.5 xl:px-3"
                         onClick={() => {
                           if (isClient && onSelectSubscriber) {
                             onSelectSubscriber(user.username);
@@ -1233,7 +1237,7 @@ export const UsersTable: React.FC<UsersTableProps> = ({
 
                       {/* 2. Username / Account ID */}
                       <td
-                        className="py-3.5 px-4 font-mono text-[11px]"
+                        className="py-3 px-2.5 xl:px-3 font-mono text-[11px]"
                         onClick={() => {
                           if (isClient && onSelectSubscriber) {
                             onSelectSubscriber(user.username);
@@ -1247,9 +1251,9 @@ export const UsersTable: React.FC<UsersTableProps> = ({
                       </td>
 
                       {/* 3. Role Badge */}
-                      <td className="py-3.5 px-4">
+                      <td className="py-3 px-2.5 xl:px-3">
                         <span
-                          className={`text-[10px] px-2.5 py-1 rounded-full font-mono font-bold uppercase tracking-wider inline-flex items-center gap-1 ${
+                          className={`text-[10px] px-2 py-0.5 rounded-full font-mono font-bold uppercase tracking-wider inline-flex items-center gap-1 whitespace-nowrap ${
                             userRole === 'ADMIN'
                               ? 'bg-rose-950 text-rose-300 border border-rose-800'
                               : userRole === 'MANAGER'
@@ -1269,7 +1273,7 @@ export const UsersTable: React.FC<UsersTableProps> = ({
 
                       {/* 3b. Fiber GIS & Map Access (Quick 1-Click Toggle + 3-State Selector) */}
                       <td
-                        className="py-3.5 px-4"
+                        className="py-3 px-2.5 xl:px-3"
                         onClick={(e) => e.stopPropagation()}
                       >
                         {userRole === 'ADMIN' ? (
@@ -1361,12 +1365,17 @@ export const UsersTable: React.FC<UsersTableProps> = ({
                       </td>
 
                       {/* 4. Phone Number */}
-                      <td className="py-3.5 px-4 font-mono text-slate-300">
+                      <td className="py-3 px-2.5 xl:px-3 font-mono text-[11px] text-slate-300 whitespace-nowrap">
                         {user.phone || '+92 300 0000000'}
                       </td>
 
+                      {/* 4b. Install Date */}
+                      <td className="py-3 px-2.5 xl:px-3 font-mono text-[11px] text-slate-300 whitespace-nowrap">
+                        {formatInstallDateLabel(user)}
+                      </td>
+
                       {/* 5. Status Badge + Live Online Indicator */}
-                      <td className="py-3.5 px-4">
+                      <td className="py-3 px-2.5 xl:px-3">
                         <div className="flex flex-wrap items-center gap-1.5">
                           <button
                             onClick={(e) => {
@@ -1409,8 +1418,8 @@ export const UsersTable: React.FC<UsersTableProps> = ({
                       </td>
 
                       {/* 6. Actions */}
-                      <td className="py-3.5 px-4 text-right">
-                        <div className="flex items-center justify-end gap-1.5">
+                      <td className="py-3 px-2.5 xl:px-3 text-right whitespace-nowrap">
+                        <div className="flex items-center justify-end gap-1">
                           {/* 360 View Profile (for Clients) */}
                           {isClient && onSelectSubscriber && (
                             <button

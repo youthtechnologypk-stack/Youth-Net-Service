@@ -434,11 +434,47 @@ export interface SubscriberExportRowInput {
   monthlyRate: number;
 }
 
+const INSTALL_DATE_MONTHS = [
+  'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
+  'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec',
+] as const;
+
+export function formatInstallDateLabel(
+  record?: {
+    installation_date?: string | null;
+    installed_at?: string | null;
+    created_at?: string | null;
+  } | null
+): string {
+  const raw = String(
+    record?.installation_date || record?.installed_at || record?.created_at || ''
+  ).trim();
+  if (!raw) return '—';
+
+  const ymdMatch = raw.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (ymdMatch) {
+    const year = Number(ymdMatch[1]);
+    const month = Number(ymdMatch[2]);
+    const day = Number(ymdMatch[3]);
+    if (year >= 1970 && month >= 1 && month <= 12 && day >= 1 && day <= 31) {
+      return `${String(day).padStart(2, '0')} ${INSTALL_DATE_MONTHS[month - 1]} ${year}`;
+    }
+  }
+
+  const parsed = new Date(raw);
+  if (Number.isNaN(parsed.getTime())) return '—';
+  const day = String(parsed.getUTCDate()).padStart(2, '0');
+  const monthLabel = INSTALL_DATE_MONTHS[parsed.getUTCMonth()];
+  const year = parsed.getUTCFullYear();
+  return `${day} ${monthLabel} ${year}`;
+}
+
 export const SUBSCRIBER_EXPORT_HEADERS = [
   'Full Name',
   'PPPoE Username',
   'Password',
   'Phone/WhatsApp',
+  'Install Date',
   'Package Profile',
   'Monthly Rate (Rs.)',
   'Status',
@@ -459,6 +495,7 @@ export function buildSubscriberExportRows(params: {
       displayName?: string;
       assignedArea?: string;
       isActive?: boolean;
+      installed_at?: string | null;
     }
   >;
   allPortalUsers: Array<Partial<SupabasePortalUser> & { id?: string; username?: string }>;
@@ -527,6 +564,7 @@ export function buildSubscriberExportRows(params: {
       'PPPoE Username': sanitizeSpreadsheetCell(uname),
       Password: sanitizeSpreadsheetCell(u.password || ''),
       'Phone/WhatsApp': sanitizeSpreadsheetCell(u.phone || ''),
+      'Install Date': sanitizeSpreadsheetCell(formatInstallDateLabel(u)),
       'Package Profile': sanitizeSpreadsheetCell(pkg),
       'Monthly Rate (Rs.)': monthlyRate,
       Status: resolvedStatus,
@@ -600,6 +638,7 @@ export function exportSubscribersToExcel(params: {
     { wch: 20 },
     { wch: 16 },
     { wch: 18 },
+    { wch: 15 },
     { wch: 18 },
     { wch: 16 },
     { wch: 12 },
