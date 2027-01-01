@@ -61,6 +61,9 @@ import {
 } from './src/server/whatsappBotEngine.ts';
 import {
   DEFAULT_TEMPLATE_MAP,
+  DEFAULT_WHATSAPP_TEMPLATES,
+  getTemplateDefinition,
+  isMissingTemplatesTableError,
   WHATSAPP_TEAM_GROUP_SETTINGS_KEY,
   WHATSAPP_TEMPLATES_SETTINGS_KEY,
 } from './src/lib/whatsappTemplates.ts';
@@ -114,6 +117,18 @@ import {
 } from './src/lib/resellerEngine.ts';
 import { isExpiryOrBlockedProfile } from './src/lib/mikrotikProfileSync.ts';
 import { baileysManager, sanitizePortalUserIdForSession } from './src/server/baileysManager.ts';
+import {
+  cancelOutageBroadcastJob,
+  getLatestOutageBroadcastJobForOwner,
+  getOutageBroadcastJobStatus,
+  startOutageBroadcastJob,
+} from './src/server/outageBroadcastQueue.ts';
+import {
+  normalizePrefixToken,
+  renderOutageTemplate,
+  resolveOutageRecipients,
+  type OutageTargetUserLike,
+} from './src/lib/outageBroadcast.ts';
 import {
   canSubDealerUseOwnWhatsApp,
   DEFAULT_MASTER_COMPANY_NAME,
@@ -3946,13 +3961,16 @@ app.get('/api/whatsapp/templates', async (req: Request, res: Response) => {
     if (!ctx.ok || !ctx.actor) {
       return res.status(ctx.statusCode || 401).json({ success: false, error: ctx.error });
     }
-    const [templates, teamGroup] = await Promise.all([
-      baileysManager.getTemplatesForUser(serverSupabase, String(ctx.actor.id)),
+    const [freshDb, teamGroup] = await Promise.all([
+      baileysManager.fetchFreshWhatsappTemplatesFromDb(serverSupabase),
       baileysManager.getTeamGroupForUser(serverSupabase, String(ctx.actor.id)),
     ]);
     return res.json({
       success: true,
-      templates: { ...DEFAULT_TEMPLATE_MAP, ...(templates || {}) },
+      templates: { ...DEFAULT_TEMPLATE_MAP, ...(freshDb.templates || {}) },
+      templateRows: freshDb.rows,
+      tableMissing: freshDb.tableMissing,
+      dbError: freshDb.error,
       teamGroup: teamGroup || { groupJid: '', groupName: '', inviteLink: '' },
     });
   } catch (err: any) {
@@ -3967,31 +3985,91 @@ app.post('/api/whatsapp/templates', async (req: Request, res: Response) => {
   try {
     const ctx = await resolveWhatsAppGatewayActor(req);
     if (!ctx.ok || !ctx.actor) {
-      return res.status(ctx.statusCode || 401).json({ success: false, error: ctx.error });
+      return res.status(ctx.statusCode || 401).json({ success: false, ok: false, error: ctx.error });
     }
+    const callerRole = String(ctx.actor.role || '').trim().toUpperCase();
+    if (callerRole === 'CLIENT' || callerRole === 'USER' || callerRole === 'SUBSCRIBER') {
+      return res.status(403).json({
+        success: false,
+        ok: false,
+        error: 'Access Denied: Clients cannot modify WhatsApp templates.',
+      });
+    }
+    if (!serverSupabase) {
+      return res.status(503).json({
+        success: false,
+        ok: false,
+        error: 'Server database client is not configured. Cannot save templates.',
+      });
+    }
+
     const body = req.body || {};
     const nowIso = new Date().toISOString();
-    const rows: Array<{ key: string; value: string; updated_at: string }> = [];
     const actorId = String(ctx.actor.id);
     const isAdmin = ctx.effectiveTier === 'ADMIN';
+    let savedRows: Array<{ id: string; title: string; body: string; updated_at: string }> = [];
 
-    if (body.templates && typeof body.templates === 'object') {
-      const sanitized: Record<string, string> = {};
-      for (const k of Object.keys(DEFAULT_TEMPLATE_MAP)) {
-        const val = body.templates[k];
-        if (typeof val === 'string' && val.trim()) {
-          sanitized[k] = val.slice(0, 3000);
+    // 1. Single-template save ({ id/key, title, body }) OR bulk save ({ templates: Record | Array })
+    const templateUpserts: Array<{ id: string; title: string; body: string; updated_at: string }> = [];
+
+    if (typeof body.id === 'string' || typeof body.key === 'string') {
+      const def = getTemplateDefinition(String(body.id || body.key));
+      const cleanId = def ? def.dbId : String(body.id || body.key).trim().toLowerCase();
+      const cleanTitle = String(body.title || def?.title || cleanId).trim().slice(0, 200);
+      const cleanBody = String(body.body || '').slice(0, 4000);
+      if (!cleanId) {
+        return res.status(400).json({ success: false, ok: false, error: 'Template id is required.' });
+      }
+      if (!cleanBody.trim()) {
+        return res.status(400).json({ success: false, ok: false, error: 'Template body cannot be empty.' });
+      }
+      templateUpserts.push({ id: cleanId, title: cleanTitle, body: cleanBody, updated_at: nowIso });
+    } else if (Array.isArray(body.templates)) {
+      for (const item of body.templates) {
+        if (!item || typeof item !== 'object') continue;
+        const def = getTemplateDefinition(String(item.id || item.key || ''));
+        const cleanId = def ? def.dbId : String(item.id || item.key || '').trim().toLowerCase();
+        const cleanTitle = String(item.title || def?.title || cleanId).trim().slice(0, 200);
+        const cleanBody = String(item.body || '').slice(0, 4000);
+        if (!cleanId || !cleanBody.trim()) continue;
+        templateUpserts.push({ id: cleanId, title: cleanTitle, body: cleanBody, updated_at: nowIso });
+      }
+    } else if (body.templates && typeof body.templates === 'object') {
+      for (const def of DEFAULT_WHATSAPP_TEMPLATES) {
+        const rawVal = body.templates[def.key] ?? body.templates[def.dbId];
+        if (typeof rawVal === 'string' && rawVal.trim()) {
+          templateUpserts.push({
+            id: def.dbId,
+            title: def.title,
+            body: rawVal.slice(0, 4000),
+            updated_at: nowIso,
+          });
         }
       }
-      const serialized = JSON.stringify(sanitized);
-      if (isAdmin) {
-        rows.push({ key: WHATSAPP_TEMPLATES_SETTINGS_KEY, value: serialized, updated_at: nowIso });
+    }
+
+    if (templateUpserts.length > 0) {
+      const { data: upsertedData, error: upsertErr } = await serverSupabase
+        .from('whatsapp_templates')
+        .upsert(templateUpserts, { onConflict: 'id' })
+        .select('id, title, body, updated_at');
+
+      if (upsertErr) {
+        const tableMissing = isMissingTemplatesTableError(upsertErr);
+        return res.status(tableMissing ? 503 : 500).json({
+          success: false,
+          ok: false,
+          tableMissing,
+          error: tableMissing
+            ? 'Supabase table "whatsapp_templates" does not exist yet. Run the migration SQL to create it.'
+            : upsertErr.message || 'Failed to save templates to Supabase whatsapp_templates table.',
+        });
       }
-      rows.push({
-        key: `${WHATSAPP_TEMPLATES_SETTINGS_KEY}:${actorId}`,
-        value: serialized,
-        updated_at: nowIso,
-      });
+
+      savedRows = Array.isArray(upsertedData)
+        ? (upsertedData as Array<{ id: string; title: string; body: string; updated_at: string }>)
+        : templateUpserts;
+      baileysManager.invalidateSettingsCache();
     }
 
     if (body.teamGroup && typeof body.teamGroup === 'object') {
@@ -4001,22 +4079,42 @@ app.post('/api/whatsapp/templates', async (req: Request, res: Response) => {
         inviteLink: String(body.teamGroup.inviteLink || '').trim().slice(0, 260),
       };
       const serialized = JSON.stringify(cleanGroup);
+      const groupRows: Array<{ key: string; value: string; updated_at: string }> = [];
       if (isAdmin) {
-        rows.push({ key: WHATSAPP_TEAM_GROUP_SETTINGS_KEY, value: serialized, updated_at: nowIso });
+        groupRows.push({ key: WHATSAPP_TEAM_GROUP_SETTINGS_KEY, value: serialized, updated_at: nowIso });
       }
-      rows.push({
+      groupRows.push({
         key: `${WHATSAPP_TEAM_GROUP_SETTINGS_KEY}:${actorId}`,
         value: serialized,
         updated_at: nowIso,
       });
-    }
-
-    if (rows.length > 0) {
-      await serverSupabase.from('app_settings').upsert(rows, { onConflict: 'key' });
+      const { error: groupErr } = await serverSupabase
+        .from('app_settings')
+        .upsert(groupRows, { onConflict: 'key' });
+      if (groupErr) {
+        return res.status(500).json({
+          success: false,
+          ok: false,
+          error: groupErr.message || 'Failed to save Team Work Group settings in Supabase.',
+        });
+      }
       baileysManager.invalidateSettingsCache();
     }
 
-    return res.json({ success: true });
+    if (templateUpserts.length === 0 && !body.teamGroup) {
+      return res.status(400).json({
+        success: false,
+        ok: false,
+        error: 'No valid template data or team group settings supplied.',
+      });
+    }
+
+    return res.json({
+      success: true,
+      ok: true,
+      savedRows,
+      updatedAt: savedRows[0]?.updated_at || nowIso,
+    });
   } catch (err: any) {
     return res.status(500).json({
       success: false,
@@ -4185,6 +4283,294 @@ app.get('/api/whatsapp/logs', async (req: Request, res: Response) => {
     return res.json({ success: true, logs, tableMissing });
   } catch (err: any) {
     return res.status(500).json({ success: false, error: err?.message || 'Failed to load WhatsApp logs' });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Targeted Outage Broadcast Queue (Sequential 2-4s randomized backend delay)
+// ---------------------------------------------------------------------------
+app.post('/api/whatsapp/outage-broadcast/start', async (req: Request, res: Response) => {
+  try {
+    const ctx = await resolveWhatsAppGatewayActor(req);
+    if (!ctx.ok || !ctx.actor) {
+      return res.status(ctx.statusCode || 401).json({ ok: false, error: ctx.error });
+    }
+
+    const caller = ctx.actor;
+    const actorRole = String(caller.role || '').trim().toUpperCase();
+    const isClientRole = actorRole === 'CLIENT' || actorRole === 'USER' || actorRole === 'SUBSCRIBER';
+    if (isClientRole) {
+      return res.status(403).json({
+        ok: false,
+        error: 'Access Denied: Clients cannot send outage broadcasts.',
+      });
+    }
+
+    const isAdminTier =
+      ctx.effectiveTier === 'ADMIN' ||
+      actorRole === 'ADMIN' ||
+      actorRole === 'SUPER_ADMIN' ||
+      actorRole === 'OWNER' ||
+      actorRole === 'MANAGER';
+
+    if (!isAdminTier && ctx.effectiveTier !== 'DEALER' && ctx.effectiveTier !== 'SUB_DEALER') {
+      const perms = resolveStaffPermissions((caller as any)?.permissions, actorRole);
+      if (!perms.outage_broadcast) {
+        return res.status(403).json({
+          ok: false,
+          error: 'Access Denied: Outage Broadcast permission is required.',
+        });
+      }
+    }
+
+    const body = req.body || {};
+    const templateId = String(body.templateId || '').trim().toLowerCase();
+    const templateVars = body.templateVars && typeof body.templateVars === 'object'
+      ? {
+          areaOrGroup: String(body.templateVars.areaOrGroup || '').trim(),
+          eta: String(body.templateVars.eta || '').trim(),
+          startTime: String(body.templateVars.startTime || '').trim(),
+          endTime: String(body.templateVars.endTime || '').trim(),
+        }
+      : null;
+
+    let message = String(body.message || '').trim();
+    if (templateId && !body.messageEditedManually) {
+      const dbDef = getTemplateDefinition(templateId);
+      const dbBody = await baileysManager.fetchFreshTemplateBodyById(
+        serverSupabase,
+        dbDef ? dbDef.dbId : templateId
+      );
+      const sourceTemplate = dbBody || dbDef?.defaultBody || message;
+      if (sourceTemplate) {
+        message = renderOutageTemplate(sourceTemplate, {
+          areaOrGroup: templateVars?.areaOrGroup || 'your area',
+          eta: templateVars?.eta || '2 hours',
+          startTime: templateVars?.startTime || '12:00 AM',
+          endTime: templateVars?.endTime || '03:00 AM',
+        }).trim();
+      }
+    } else if (message && templateVars) {
+      message = renderOutageTemplate(message, templateVars).trim();
+    }
+
+    if (!message) {
+      return res.status(400).json({ ok: false, error: 'Broadcast message cannot be empty.' });
+    }
+    if (message.length > 3000) {
+      return res.status(400).json({ ok: false, error: 'Broadcast message exceeds 3000 character limit.' });
+    }
+
+    const allActiveClients = Boolean(body.allActiveClients);
+    const areas: string[] = Array.isArray(body.areas)
+      ? Array.from(new Set(body.areas.map((a: any) => String(a || '').trim()).filter(Boolean)))
+      : [];
+    const prefixes: string[] = Array.isArray(body.prefixes)
+      ? Array.from(new Set(body.prefixes.map((p: any) => normalizePrefixToken(p)).filter(Boolean)))
+      : [];
+
+    if (!allActiveClients && areas.length === 0 && prefixes.length === 0) {
+      return res.status(400).json({
+        ok: false,
+        error: 'Select at least one Area, Username Prefix, or All Active Clients.',
+      });
+    }
+
+    if (!serverSupabase) {
+      return res.status(503).json({
+        ok: false,
+        error: 'Server database client is unavailable. Cannot resolve outage recipients safely.',
+      });
+    }
+
+    // Fetch authoritative subscriber records server-side so targeting & tenant isolation cannot be spoofed
+    const { data: rawUsers, error: usersErr } = await serverSupabase
+      .from('portal_users')
+      .select('*');
+
+    if (usersErr) {
+      return res.status(500).json({
+        ok: false,
+        error: `Failed to load subscribers for outage broadcast: ${usersErr.message}`,
+      });
+    }
+
+    const allPortalUsers = (Array.isArray(rawUsers) ? rawUsers : []) as Array<
+      OutageTargetUserLike & { tier_level?: string | null }
+    >;
+
+    const fallbackAdminIds = allPortalUsers
+      .filter((u) => {
+        const r = String(u.role || '').toUpperCase();
+        const t = String(u.tier_level || '').toUpperCase();
+        return r === 'ADMIN' || r === 'SUPER_ADMIN' || r === 'OWNER' || t === 'MASTER' || t === 'ADMIN';
+      })
+      .map((u) => String(u.id || ''))
+      .filter(Boolean);
+
+    const scopedUsers = ctx.scope.isIsolated
+      ? allPortalUsers.filter((u) => {
+          const uname = String(u.username || '').trim().replace(/^@+/, '').toLowerCase();
+          if (ctx.scope.allowedSubscriberUsernames && uname && ctx.scope.allowedSubscriberUsernames.has(uname)) {
+            return true;
+          }
+          if (ctx.scope.tier === 'SUB_DEALER') {
+            return String(u.sub_dealer_id || '') === String(caller.id);
+          }
+          if (ctx.scope.tier === 'DEALER') {
+            return (
+              String(u.dealer_id || '') === String(caller.id) ||
+              (ctx.scope.allowedResellerIds &&
+                u.sub_dealer_id &&
+                ctx.scope.allowedResellerIds.has(String(u.sub_dealer_id)))
+            );
+          }
+          return false;
+        })
+      : allPortalUsers;
+
+    const audience = resolveOutageRecipients({
+      users: scopedUsers,
+      areas,
+      prefixes,
+      allActiveClients,
+    });
+
+    if (audience.uniquePhones === 0) {
+      return res.status(400).json({
+        ok: false,
+        error:
+          audience.totalClients === 0
+            ? 'No subscribers matched the selected Area / Prefix filter.'
+            : 'All matching subscribers were skipped due to missing or invalid WhatsApp phone numbers.',
+        preview: {
+          totalClients: audience.totalClients,
+          uniquePhones: 0,
+          skippedCount: audience.skippedCount,
+          duplicateCount: audience.duplicateCount,
+        },
+      });
+    }
+
+    const connectedIds = baileysManager.getConnectedPortalUserIds();
+    const hasAnyConnected =
+      connectedIds.has(String(caller.id)) ||
+      fallbackAdminIds.some((id) => connectedIds.has(id)) ||
+      connectedIds.size > 0;
+
+    if (!hasAnyConnected) {
+      return res.status(503).json({
+        ok: false,
+        error:
+          'No connected WhatsApp session found. Please pair WhatsApp in WhatsApp & Branding before starting an outage broadcast.',
+      });
+    }
+
+    const senderCompanyName =
+      String((caller as any)?.company_name || '').trim() ||
+      (isAdminTier ? DEFAULT_MASTER_COMPANY_NAME : String(caller.full_name || DEFAULT_MASTER_COMPANY_NAME).trim());
+
+    const result = startOutageBroadcastJob({
+      supabase: serverSupabase,
+      ownerUserId: String(caller.id),
+      targetLabel: audience.targetLabel,
+      areas,
+      prefixes,
+      allActiveClients,
+      message,
+      totalClients: audience.totalClients,
+      skippedCount: audience.skippedCount,
+      duplicateCount: audience.duplicateCount,
+      recipients: audience.recipients,
+      preferredSenderPortalUserId: String(caller.id),
+      senderCompanyName,
+      senderTier: ctx.effectiveTier || 'ADMIN',
+      fallbackAdminIds,
+    });
+
+    if (result.conflict) {
+      return res.status(409).json({
+        ok: false,
+        error: 'An outage broadcast is already running. Cancel it or wait for it to finish before starting another.',
+        job: result.job,
+      });
+    }
+
+    return res.status(202).json({ ok: true, job: result.job });
+  } catch (err: any) {
+    return res.status(500).json({
+      ok: false,
+      error: err?.message || 'Failed to start outage broadcast queue',
+    });
+  }
+});
+
+app.get('/api/whatsapp/outage-broadcast/status', async (req: Request, res: Response) => {
+  try {
+    const ctx = await resolveWhatsAppGatewayActor(req);
+    if (!ctx.ok || !ctx.actor) {
+      return res.status(ctx.statusCode || 401).json({ ok: false, error: ctx.error });
+    }
+
+    const callerId = String(ctx.actor.id);
+    const actorRole = String(ctx.actor.role || '').trim().toUpperCase();
+    const isAdmin =
+      ctx.effectiveTier === 'ADMIN' ||
+      actorRole === 'ADMIN' ||
+      actorRole === 'SUPER_ADMIN' ||
+      actorRole === 'OWNER' ||
+      actorRole === 'MANAGER';
+    const jobId = String(req.query.jobId || '').trim();
+
+    const job = jobId
+      ? getOutageBroadcastJobStatus(jobId, callerId, isAdmin)
+      : getLatestOutageBroadcastJobForOwner(callerId, isAdmin);
+
+    return res.json({ ok: true, job });
+  } catch (err: any) {
+    return res.status(500).json({
+      ok: false,
+      error: err?.message || 'Failed to read outage broadcast status',
+    });
+  }
+});
+
+app.post('/api/whatsapp/outage-broadcast/cancel', async (req: Request, res: Response) => {
+  try {
+    const ctx = await resolveWhatsAppGatewayActor(req);
+    if (!ctx.ok || !ctx.actor) {
+      return res.status(ctx.statusCode || 401).json({ ok: false, error: ctx.error });
+    }
+
+    const callerId = String(ctx.actor.id);
+    const actorRole = String(ctx.actor.role || '').trim().toUpperCase();
+    const isAdmin =
+      ctx.effectiveTier === 'ADMIN' ||
+      actorRole === 'ADMIN' ||
+      actorRole === 'SUPER_ADMIN' ||
+      actorRole === 'OWNER' ||
+      actorRole === 'MANAGER';
+    const jobId = String((req.body && req.body.jobId) || '').trim() || null;
+
+    const job = cancelOutageBroadcastJob({
+      jobId,
+      requesterUserId: callerId,
+      isAdmin,
+    });
+
+    if (!job) {
+      return res.status(404).json({
+        ok: false,
+        error: 'No active outage broadcast job found to cancel.',
+      });
+    }
+
+    return res.json({ ok: true, job });
+  } catch (err: any) {
+    return res.status(500).json({
+      ok: false,
+      error: err?.message || 'Failed to cancel outage broadcast job',
+    });
   }
 });
 

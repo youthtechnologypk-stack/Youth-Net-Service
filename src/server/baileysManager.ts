@@ -20,10 +20,13 @@ import {
   type SubscriberOwnershipRef,
 } from '../lib/whatsappRouting';
 import {
+  getTemplateKeyFromDbId,
+  isMissingTemplatesTableError,
   WHATSAPP_TEAM_GROUP_SETTINGS_KEY,
   WHATSAPP_TEMPLATES_SETTINGS_KEY,
   type EditableWhatsAppTemplateKey,
   type TeamWorkGroupConfig,
+  type WhatsAppTemplateRow,
 } from '../lib/whatsappTemplates';
 import { computeSubscriberPreviousArrears } from '../lib/billingArrears';
 
@@ -318,15 +321,92 @@ class MultiTenantBaileysManager {
     }
   }
 
+  /**
+   * Always fetches live rows directly from `public.whatsapp_templates` (no stale cache).
+   * Used before sending any automated billing, receipt, reminder, complaint, or outage message.
+   */
+  public async fetchFreshWhatsappTemplatesFromDb(
+    supabase: SupabaseClient | null
+  ): Promise<{
+    templates: Partial<Record<EditableWhatsAppTemplateKey, string>>;
+    rows: WhatsAppTemplateRow[];
+    tableMissing: boolean;
+    error: string | null;
+  }> {
+    if (!supabase) {
+      return {
+        templates: {},
+        rows: [],
+        tableMissing: false,
+        error: 'Database client unavailable',
+      };
+    }
+    try {
+      const { data, error } = await supabase
+        .from('whatsapp_templates')
+        .select('id, title, body, updated_at');
+
+      if (error) {
+        return {
+          templates: {},
+          rows: [],
+          tableMissing: isMissingTemplatesTableError(error),
+          error: error.message || 'Failed to read whatsapp_templates',
+        };
+      }
+
+      const rows = (Array.isArray(data) ? data : []) as WhatsAppTemplateRow[];
+      const templates: Partial<Record<EditableWhatsAppTemplateKey, string>> = {};
+      for (const row of rows) {
+        const key = getTemplateKeyFromDbId(row.id);
+        if (key && typeof row.body === 'string' && row.body.trim()) {
+          templates[key] = row.body;
+        }
+      }
+      return { templates, rows, tableMissing: false, error: null };
+    } catch (err: any) {
+      return {
+        templates: {},
+        rows: [],
+        tableMissing: isMissingTemplatesTableError(err),
+        error: err?.message || 'Failed to query whatsapp_templates',
+      };
+    }
+  }
+
+  public async fetchFreshTemplateBodyById(
+    supabase: SupabaseClient | null,
+    dbId: string
+  ): Promise<string | null> {
+    if (!supabase || !dbId) return null;
+    try {
+      const { data, error } = await supabase
+        .from('whatsapp_templates')
+        .select('body')
+        .eq('id', dbId)
+        .maybeSingle();
+      if (!error && data && typeof (data as any).body === 'string' && (data as any).body.trim()) {
+        return String((data as any).body);
+      }
+    } catch {
+      // fall back to caller default
+    }
+    return null;
+  }
+
   public async getTemplatesForUser(
     supabase: SupabaseClient | null,
     portalUserId?: string | null
   ): Promise<Partial<Record<EditableWhatsAppTemplateKey, string>>> {
-    await this.loadSettingsFromSupabase(supabase);
+    const [freshDb] = await Promise.all([
+      this.fetchFreshWhatsappTemplatesFromDb(supabase),
+      this.loadSettingsFromSupabase(supabase),
+    ]);
     const scoped = portalUserId ? this.settingsCache.scopedTemplates.get(String(portalUserId)) : undefined;
     return {
       ...this.settingsCache.globalTemplates,
       ...(scoped || {}),
+      ...freshDb.templates,
     };
   }
 
@@ -1058,7 +1138,11 @@ class MultiTenantBaileysManager {
 
   private async persistWhatsappLog(
     supabase: SupabaseClient | null,
-    entry: Omit<SupabaseWhatsappLog, 'id' | 'created_at'>
+    entry: Omit<SupabaseWhatsappLog, 'id' | 'created_at'> & {
+      message_type?: string | null;
+      target_filter?: string | null;
+      normalized_phone?: string | null;
+    }
   ): Promise<SupabaseWhatsappLog> {
     const localRecord: SupabaseWhatsappLog = {
       id: `local-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
@@ -1080,6 +1164,46 @@ class MultiTenantBaileysManager {
           .maybeSingle();
         if (!error && data) {
           return data as SupabaseWhatsappLog;
+        }
+        // Adaptive fallback if extended outage-broadcast columns have not been migrated yet
+        if (error) {
+          const msg = String(error.message || '').toLowerCase();
+          const code = String((error as any).code || '').toUpperCase();
+          const isMissingCol =
+            code === '42703' ||
+            code === 'PGRST204' ||
+            msg.includes('column') ||
+            msg.includes('schema cache');
+          if (
+            isMissingCol &&
+            (entry.message_type !== undefined ||
+              entry.target_filter !== undefined ||
+              entry.normalized_phone !== undefined)
+          ) {
+            const baseEntry = {
+              sender_portal_user_id: entry.sender_portal_user_id,
+              sender_company_name: entry.sender_company_name,
+              sender_phone: entry.sender_phone,
+              sender_tier: entry.sender_tier,
+              subscriber_id: entry.subscriber_id,
+              subscriber_username: entry.subscriber_username,
+              recipient_phone: entry.recipient_phone,
+              dealer_id: entry.dealer_id,
+              sub_dealer_id: entry.sub_dealer_id,
+              event_type: entry.event_type,
+              message_body: entry.message_body,
+              status: entry.status,
+              error_message: entry.error_message,
+            };
+            const retry = await supabase
+              .from('whatsapp_logs')
+              .insert([baseEntry])
+              .select('*')
+              .maybeSingle();
+            if (!retry.error && retry.data) {
+              return retry.data as SupabaseWhatsappLog;
+            }
+          }
         }
       } catch {
         // Table might not be migrated yet; in-memory ring buffer preserves delivery logs
@@ -1319,13 +1443,14 @@ class MultiTenantBaileysManager {
       };
     }
 
-    // Load saved custom templates & team group config for resolved sender
-    const [customTemplates, teamGroupConfig] = await Promise.all([
-      this.getTemplatesForUser(supabase, senderResolution.senderPortalUserId),
+    // Always load the latest saved templates directly from `whatsapp_templates` before sending
+    const [freshTemplates, teamGroupConfig] = await Promise.all([
+      this.fetchFreshWhatsappTemplatesFromDb(supabase),
       eventType === 'COMPLAINT_CREATED_GROUP'
         ? this.getTeamGroupForUser(supabase, senderResolution.senderPortalUserId)
         : Promise.resolve(null),
     ]);
+    const customTemplates = freshTemplates.templates;
 
     const recipientPhoneRaw = String(
       params.messageVars?.phone || resolvedSubscriber?.phone || ''
@@ -1579,6 +1704,111 @@ class MultiTenantBaileysManager {
         error: errMsg,
         log,
       };
+    }
+  }
+
+  /**
+   * Sends a single sequential outage broadcast message over an active Baileys session
+   * and logs the outcome into `whatsapp_logs` with `message_type = 'outage_broadcast'`.
+   */
+  public async sendOutageBroadcastMessage(params: {
+    supabase: SupabaseClient | null;
+    normalizedPhone: string;
+    messageBody: string;
+    targetLabel: string;
+    subscriberId?: string | null;
+    subscriberUsername?: string | null;
+    dealerId?: string | null;
+    subDealerId?: string | null;
+    preferredSenderPortalUserId?: string | null;
+    senderCompanyName?: string | null;
+    senderTier?: string | null;
+    fallbackAdminIds?: string[];
+  }): Promise<{
+    ok: boolean;
+    status: 'sent' | 'failed';
+    error?: string;
+    log: SupabaseWhatsappLog;
+  }> {
+    const cleanDigits = String(params.normalizedPhone || '').replace(/[^0-9]/g, '');
+    const companyName = String(params.senderCompanyName || DEFAULT_MASTER_COMPANY_NAME).trim();
+    const senderTier = String(params.senderTier || 'ADMIN').trim().toUpperCase();
+    const connectedIds = this.getConnectedPortalUserIds();
+
+    // Pick preferred connected sender, otherwise fall back to any connected admin/primary session
+    let resolvedSenderId: string | null = null;
+    if (params.preferredSenderPortalUserId && connectedIds.has(String(params.preferredSenderPortalUserId))) {
+      resolvedSenderId = String(params.preferredSenderPortalUserId);
+    }
+    if (!resolvedSenderId && Array.isArray(params.fallbackAdminIds)) {
+      for (const adminId of params.fallbackAdminIds) {
+        if (adminId && connectedIds.has(String(adminId))) {
+          resolvedSenderId = String(adminId);
+          break;
+        }
+      }
+    }
+    if (!resolvedSenderId && connectedIds.size > 0) {
+      resolvedSenderId = Array.from(connectedIds)[0];
+    }
+
+    const senderMeta = resolvedSenderId ? this.getSessionState(resolvedSenderId) : null;
+    const baseLogEntry = {
+      sender_portal_user_id: resolvedSenderId,
+      sender_company_name: companyName,
+      sender_phone: senderMeta?.phone || null,
+      sender_tier: senderTier,
+      subscriber_id: params.subscriberId || null,
+      subscriber_username: params.subscriberUsername || null,
+      recipient_phone: cleanDigits ? `+${cleanDigits}` : 'INVALID_PHONE',
+      normalized_phone: cleanDigits || null,
+      dealer_id: params.dealerId || null,
+      sub_dealer_id: params.subDealerId || null,
+      event_type: 'outage_broadcast',
+      message_type: 'outage_broadcast',
+      target_filter: params.targetLabel || null,
+      message_body: params.messageBody,
+    };
+
+    if (!cleanDigits || cleanDigits.length < 10 || cleanDigits.length > 15) {
+      const error = 'Invalid or missing normalized phone number';
+      const log = await this.persistWhatsappLog(params.supabase, {
+        ...baseLogEntry,
+        status: 'failed',
+        error_message: error,
+      });
+      return { ok: false, status: 'failed', error, log };
+    }
+
+    const sock = resolvedSenderId ? this.sessions.get(`session_${resolvedSenderId}`) : null;
+    if (!sock) {
+      const error =
+        'No connected WhatsApp session available (connect Master Admin WhatsApp via QR in WhatsApp & Branding).';
+      const log = await this.persistWhatsappLog(params.supabase, {
+        ...baseLogEntry,
+        status: 'failed',
+        error_message: error,
+      });
+      return { ok: false, status: 'failed', error, log };
+    }
+
+    const jid = `${cleanDigits}@s.whatsapp.net`;
+    try {
+      await sock.sendMessage(jid, { text: params.messageBody });
+      const log = await this.persistWhatsappLog(params.supabase, {
+        ...baseLogEntry,
+        status: 'sent',
+        error_message: null,
+      });
+      return { ok: true, status: 'sent', log };
+    } catch (err: any) {
+      const error = String(err?.message || 'Baileys sendMessage failed');
+      const log = await this.persistWhatsappLog(params.supabase, {
+        ...baseLogEntry,
+        status: 'failed',
+        error_message: error,
+      });
+      return { ok: false, status: 'failed', error, log };
     }
   }
 

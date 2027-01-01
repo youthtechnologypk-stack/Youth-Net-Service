@@ -25,6 +25,7 @@ import {
 import {
   buildPortalAuthHeaders,
   DEFAULT_MASTER_COMPANY_NAME,
+  emitGlobalToast,
   formatWhatsAppDisplayPhone,
   formatWhatsAppGroupJid,
   isValidWhatsAppPhone,
@@ -34,15 +35,21 @@ import {
 import {
   DEFAULT_TEMPLATE_MAP,
   DEFAULT_WHATSAPP_TEMPLATES,
+  formatTemplateSavedTime,
   getSampleTemplateValues,
+  getTemplateDefinition,
+  getTemplateKeyFromDbId,
   loadPersistedTeamWorkGroupConfig,
-  loadPersistedWhatsAppTemplates,
+  loadWhatsAppTemplatesFromDb,
   renderWhatsAppTemplate,
   savePersistedTeamWorkGroupConfig,
-  savePersistedWhatsAppTemplates,
+  upsertWhatsAppTemplateRowsDirect,
   WHATSAPP_TEMPLATE_PLACEHOLDERS,
+  WHATSAPP_TEMPLATES_MIGRATION_SQL,
   type EditableWhatsAppTemplateKey,
   type TeamWorkGroupConfig,
+  type WhatsAppTemplateMeta,
+  type WhatsAppTemplateRow,
 } from '../lib/whatsappTemplates';
 import { isVisibleToCurrentUser, resolveResellerScope } from '../lib/resellerEngine';
 import { computeSubscriberPreviousArrears } from '../lib/billingArrears';
@@ -96,16 +103,25 @@ export const WhatsAppTemplatesAndBroadcastPanel: React.FC<
     text: string;
   } | null>(null);
 
-  // --- 10 Editable Templates State ---
+  // --- Editable Templates State (persisted in Supabase `whatsapp_templates`) ---
   const [templates, setTemplates] = useState<Record<EditableWhatsAppTemplateKey, string>>({
     ...DEFAULT_TEMPLATE_MAP,
   });
+  const [templateMeta, setTemplateMeta] = useState<
+    Partial<Record<EditableWhatsAppTemplateKey, WhatsAppTemplateMeta>>
+  >({});
+  const [templatesTableMissing, setTemplatesTableMissing] = useState(false);
+  const [loadingTemplates, setLoadingTemplates] = useState(false);
   const [selectedTemplateKey, setSelectedTemplateKey] =
     useState<EditableWhatsAppTemplateKey>('INVOICE_GENERATED');
   const [templateCategoryFilter, setTemplateCategoryFilter] = useState<
-    'ALL' | 'ONBOARDING' | 'BILLING' | 'COMPLAINTS'
+    'ALL' | 'ONBOARDING' | 'BILLING' | 'COMPLAINTS' | 'OUTAGE'
   >('ALL');
+  const [savingSingleTemplate, setSavingSingleTemplate] = useState(false);
   const [savingTemplates, setSavingTemplates] = useState(false);
+  const [confirmingResetKey, setConfirmingResetKey] = useState<EditableWhatsAppTemplateKey | null>(
+    null
+  );
   const [templateBanner, setTemplateBanner] = useState<{
     type: 'success' | 'error';
     text: string;
@@ -150,31 +166,110 @@ export const WhatsAppTemplatesAndBroadcastPanel: React.FC<
     lastError?: string;
   } | null>(null);
 
-  // Load persisted templates & Team Work Group config on mount
-  const loadTemplatesAndGroup = useCallback(async () => {
-    const [loadedTemplates, loadedGroup] = await Promise.all([
-      loadPersistedWhatsAppTemplates(portalUserId),
-      loadPersistedTeamWorkGroupConfig(portalUserId),
-    ]);
-    setTemplates(loadedTemplates);
-    setTeamGroup(loadedGroup);
-
-    // Also pull from backend API in case another admin updated it on gateway server
-    const apiRes = await safeWhatsAppApiFetch<any>('/api/whatsapp/templates', {
-      method: 'GET',
-      headers: buildPortalAuthHeaders(),
+  // Apply returned Supabase `whatsapp_templates` rows into local state & timestamps
+  const applyTemplateRowsToState = useCallback((rows: WhatsAppTemplateRow[]) => {
+    if (!Array.isArray(rows) || rows.length === 0) return;
+    setTemplates((prev) => {
+      const next = { ...prev };
+      for (const row of rows) {
+        const key = getTemplateKeyFromDbId(row.id);
+        if (key && typeof row.body === 'string' && row.body.trim()) {
+          next[key] = row.body;
+        }
+      }
+      return next;
     });
-    if (apiRes.ok && apiRes.data?.success) {
-      if (apiRes.data.templates) {
-        setTemplates((prev) => ({ ...prev, ...apiRes.data.templates }));
+    setTemplateMeta((prev) => {
+      const next = { ...prev };
+      for (const row of rows) {
+        const def = getTemplateDefinition(row.id);
+        if (!def) continue;
+        next[def.key] = {
+          id: def.dbId,
+          title: row.title || def.title,
+          updated_at: row.updated_at || new Date().toISOString(),
+          isPersisted: true,
+        };
       }
-      if (apiRes.data.teamGroup && (apiRes.data.teamGroup.groupJid || apiRes.data.teamGroup.groupName)) {
-        setTeamGroup((prev) => ({
-          groupJid: apiRes.data.teamGroup.groupJid || prev.groupJid,
-          groupName: apiRes.data.teamGroup.groupName || prev.groupName,
-          inviteLink: apiRes.data.teamGroup.inviteLink || prev.inviteLink,
-        }));
+      return next;
+    });
+  }, []);
+
+  // Load persisted templates directly from `whatsapp_templates` & Team Work Group config on mount
+  const loadTemplatesAndGroup = useCallback(async () => {
+    setLoadingTemplates(true);
+    try {
+      const loadedGroup = await loadPersistedTeamWorkGroupConfig(portalUserId);
+      setTeamGroup(loadedGroup);
+
+      // Prefer backend API (uses serverSupabase against `whatsapp_templates`), fallback to direct Supabase client
+      const apiRes = await safeWhatsAppApiFetch<{
+        success?: boolean;
+        templates?: Partial<Record<EditableWhatsAppTemplateKey, string>>;
+        templateRows?: WhatsAppTemplateRow[];
+        tableMissing?: boolean;
+        dbError?: string | null;
+        teamGroup?: TeamWorkGroupConfig;
+      }>('/api/whatsapp/templates', {
+        method: 'GET',
+        headers: buildPortalAuthHeaders(),
+      });
+
+      if (apiRes.ok && apiRes.data?.success) {
+        if (apiRes.data.teamGroup && (apiRes.data.teamGroup.groupJid || apiRes.data.teamGroup.groupName)) {
+          setTeamGroup((prev) => ({
+            groupJid: apiRes.data?.teamGroup?.groupJid || prev.groupJid,
+            groupName: apiRes.data?.teamGroup?.groupName || prev.groupName,
+            inviteLink: apiRes.data?.teamGroup?.inviteLink || prev.inviteLink,
+          }));
+        }
+        if (apiRes.data.dbError) {
+          setTemplatesTableMissing(Boolean(apiRes.data.tableMissing));
+          setTemplateBanner({
+            type: 'error',
+            text: apiRes.data.tableMissing
+              ? 'Supabase table "whatsapp_templates" is missing. Copy and run the migration SQL below in Supabase SQL Editor.'
+              : `Could not read whatsapp_templates: ${apiRes.data.dbError}`,
+          });
+          setTemplates({ ...DEFAULT_TEMPLATE_MAP });
+          setTemplateMeta({});
+          return;
+        }
+        setTemplatesTableMissing(false);
+        const rows = Array.isArray(apiRes.data.templateRows) ? apiRes.data.templateRows : [];
+        const nextTemplates: Record<EditableWhatsAppTemplateKey, string> = { ...DEFAULT_TEMPLATE_MAP };
+        const nextMeta: Partial<Record<EditableWhatsAppTemplateKey, WhatsAppTemplateMeta>> = {};
+        for (const row of rows) {
+          const def = getTemplateDefinition(row.id);
+          if (!def || !row.body?.trim()) continue;
+          nextTemplates[def.key] = row.body;
+          nextMeta[def.key] = {
+            id: def.dbId,
+            title: row.title || def.title,
+            updated_at: row.updated_at || '',
+            isPersisted: true,
+          };
+        }
+        setTemplates(nextTemplates);
+        setTemplateMeta(nextMeta);
+        return;
       }
+
+      // Direct Supabase fallback if integrated backend API is unreachable
+      const dbRes = await loadWhatsAppTemplatesFromDb();
+      setTemplates(dbRes.templates);
+      setTemplateMeta(dbRes.meta);
+      setTemplatesTableMissing(dbRes.tableMissing);
+      if (dbRes.error) {
+        setTemplateBanner({
+          type: 'error',
+          text: dbRes.tableMissing
+            ? 'Supabase table "whatsapp_templates" is missing. Copy and run the migration SQL below in Supabase SQL Editor.'
+            : `Could not read whatsapp_templates: ${dbRes.error}`,
+        });
+      }
+    } finally {
+      setLoadingTemplates(false);
     }
   }, [portalUserId]);
 
@@ -342,12 +437,41 @@ export const WhatsAppTemplatesAndBroadcastPanel: React.FC<
         });
         return;
       }
-      const saved = await savePersistedTeamWorkGroupConfig(teamGroup, portalUserId, isMasterAdmin);
-      await safeWhatsAppApiFetch('/api/whatsapp/templates', {
-        method: 'POST',
-        headers: buildPortalAuthHeaders(),
-        body: JSON.stringify({ teamGroup: saved.config }),
-      });
+      const apiRes = await safeWhatsAppApiFetch<{ success?: boolean; ok?: boolean; error?: string }>(
+        '/api/whatsapp/templates',
+        {
+          method: 'POST',
+          headers: buildPortalAuthHeaders(),
+          body: JSON.stringify({
+            teamGroup: {
+              groupJid: trimmedJid,
+              groupName: teamGroup.groupName.trim(),
+              inviteLink: (teamGroup.inviteLink || '').trim(),
+            },
+          }),
+        }
+      );
+
+      if (!apiRes.isGatewayUnreachable && !apiRes.ok) {
+        setGroupBanner({
+          type: 'error',
+          text: apiRes.data?.error || apiRes.error || 'Failed to save Team Work Group in Supabase.',
+        });
+        return;
+      }
+
+      const saved = apiRes.isGatewayUnreachable
+        ? await savePersistedTeamWorkGroupConfig(teamGroup, portalUserId, isMasterAdmin)
+        : { ok: true, savedToSupabase: true, config: teamGroup, error: undefined };
+
+      if (!saved.ok) {
+        setGroupBanner({
+          type: 'error',
+          text: saved.error || 'Failed to save Team Work Group in Supabase.',
+        });
+        return;
+      }
+
       setTeamGroup(saved.config);
       setGroupBanner({
         type: 'success',
@@ -451,41 +575,146 @@ export const WhatsAppTemplatesAndBroadcastPanel: React.FC<
     });
   };
 
+  const persistRowsToSupabase = useCallback(
+    async (
+      entries: Array<{ id: string; title: string; body: string }>
+    ): Promise<{ ok: boolean; savedRows: WhatsAppTemplateRow[]; tableMissing: boolean; error: string | null }> => {
+      const apiRes = await safeWhatsAppApiFetch<{
+        success?: boolean;
+        ok?: boolean;
+        savedRows?: WhatsAppTemplateRow[];
+        tableMissing?: boolean;
+        error?: string;
+      }>('/api/whatsapp/templates', {
+        method: 'POST',
+        headers: buildPortalAuthHeaders(),
+        body: JSON.stringify(
+          entries.length === 1
+            ? { id: entries[0].id, title: entries[0].title, body: entries[0].body }
+            : { templates: entries }
+        ),
+      });
+
+      if (!apiRes.isGatewayUnreachable) {
+        if (!apiRes.ok || !apiRes.data?.ok) {
+          return {
+            ok: false,
+            savedRows: [],
+            tableMissing: Boolean(apiRes.data?.tableMissing),
+            error: apiRes.data?.error || apiRes.error || 'Failed to save templates in Supabase.',
+          };
+        }
+        return {
+          ok: true,
+          savedRows: Array.isArray(apiRes.data.savedRows) ? apiRes.data.savedRows : [],
+          tableMissing: false,
+          error: null,
+        };
+      }
+
+      // Direct authenticated Supabase client fallback if gateway API is unreachable
+      return upsertWhatsAppTemplateRowsDirect(entries);
+    },
+    []
+  );
+
+  const handleSaveSingleTemplate = async () => {
+    const def = selectedTemplateDef;
+    const body = String(templates[def.key] || '');
+    if (!body.trim()) {
+      setTemplateBanner({
+        type: 'error',
+        text: `Template "${def.shortTitle}" cannot be empty.`,
+      });
+      return;
+    }
+
+    setSavingSingleTemplate(true);
+    setTemplateBanner(null);
+    try {
+      const result = await persistRowsToSupabase([
+        { id: def.dbId, title: def.title, body },
+      ]);
+      if (!result.ok) {
+        setTemplatesTableMissing(result.tableMissing);
+        const msg = result.error || 'Failed to save template to Supabase whatsapp_templates table.';
+        setTemplateBanner({ type: 'error', text: msg });
+        emitGlobalToast(msg, 'error');
+        return;
+      }
+
+      setTemplatesTableMissing(false);
+      applyTemplateRowsToState(result.savedRows);
+      const savedTime = formatTemplateSavedTime(result.savedRows[0]?.updated_at || new Date().toISOString());
+      const badgeText = `Saved • Last updated ${savedTime}`;
+      setTemplateBanner({
+        type: 'success',
+        text: `${def.shortTitle} — ${badgeText}`,
+      });
+      emitGlobalToast(`${def.shortTitle} saved (${badgeText})`, 'success');
+    } catch (err: any) {
+      const msg = err?.message || 'Failed to save template.';
+      setTemplateBanner({ type: 'error', text: msg });
+      emitGlobalToast(msg, 'error');
+    } finally {
+      setSavingSingleTemplate(false);
+    }
+  };
+
   const handleSaveTemplates = async () => {
+    const entries: Array<{ id: string; title: string; body: string }> = [];
+    for (const def of DEFAULT_WHATSAPP_TEMPLATES) {
+      const val = String(templates[def.key] || '');
+      if (!val.trim()) {
+        setTemplateBanner({
+          type: 'error',
+          text: `Template "${def.shortTitle}" cannot be empty before saving all.`,
+        });
+        return;
+      }
+      entries.push({ id: def.dbId, title: def.title, body: val });
+    }
+
     setSavingTemplates(true);
     setTemplateBanner(null);
     try {
-      const saved = await savePersistedWhatsAppTemplates(templates, portalUserId, isMasterAdmin);
-      await safeWhatsAppApiFetch('/api/whatsapp/templates', {
-        method: 'POST',
-        headers: buildPortalAuthHeaders(),
-        body: JSON.stringify({ templates: saved.templates }),
-      });
-      setTemplates(saved.templates);
+      const result = await persistRowsToSupabase(entries);
+      if (!result.ok) {
+        setTemplatesTableMissing(result.tableMissing);
+        const msg = result.error || 'Failed to save templates to Supabase whatsapp_templates table.';
+        setTemplateBanner({ type: 'error', text: msg });
+        emitGlobalToast(msg, 'error');
+        return;
+      }
+
+      setTemplatesTableMissing(false);
+      applyTemplateRowsToState(result.savedRows);
+      const savedTime = formatTemplateSavedTime(result.savedRows[0]?.updated_at || new Date().toISOString());
+      const badgeText = `Saved • Last updated ${savedTime}`;
       setTemplateBanner({
         type: 'success',
-        text: saved.savedToSupabase
-          ? 'All WhatsApp message templates saved to PostgreSQL & synced to Baileys Gateway!'
-          : 'Templates saved locally & synced to Baileys Gateway.',
+        text: `All ${result.savedRows.length} templates persisted in Supabase — ${badgeText}`,
       });
+      emitGlobalToast(`All WhatsApp templates saved (${badgeText})`, 'success');
     } catch (err: any) {
-      setTemplateBanner({
-        type: 'error',
-        text: err?.message || 'Failed to save message templates.',
-      });
+      const msg = err?.message || 'Failed to save message templates.';
+      setTemplateBanner({ type: 'error', text: msg });
+      emitGlobalToast(msg, 'error');
     } finally {
       setSavingTemplates(false);
     }
   };
 
-  const handleResetSelectedTemplate = () => {
+  const handleConfirmResetSelectedTemplate = async () => {
+    const def = selectedTemplateDef;
+    setConfirmingResetKey(null);
     setTemplates((prev) => ({
       ...prev,
-      [selectedTemplateKey]: DEFAULT_TEMPLATE_MAP[selectedTemplateKey],
+      [def.key]: DEFAULT_TEMPLATE_MAP[def.key],
     }));
     setTemplateBanner({
       type: 'success',
-      text: `Reset "${selectedTemplateDef.shortTitle}" to default text. Click "Save Templates" to persist.`,
+      text: `Restored "${def.shortTitle}" to default text. Click "Save Template" to persist it in Supabase.`,
     });
   };
 
@@ -843,7 +1072,7 @@ export const WhatsAppTemplatesAndBroadcastPanel: React.FC<
                 WhatsApp Message Templates &amp; Custom Broadcast
               </h3>
               <p className="text-xs text-slate-400">
-                Edit all 10 automated Baileys templates with dynamic placeholders or compose custom new broadcasts.
+                Edit all {DEFAULT_WHATSAPP_TEMPLATES.length} billing, receipt, reminder, complaint &amp; outage templates stored permanently in Supabase.
               </p>
             </div>
           </div>
@@ -859,7 +1088,7 @@ export const WhatsAppTemplatesAndBroadcastPanel: React.FC<
               }`}
             >
               <Edit3 className="w-3.5 h-3.5" />
-              10 Auto Templates
+              Templates ({DEFAULT_WHATSAPP_TEMPLATES.length})
             </button>
             <button
               type="button"
@@ -876,23 +1105,46 @@ export const WhatsAppTemplatesAndBroadcastPanel: React.FC<
           </div>
         </div>
 
-        {/* SUB-TAB 1: 10 EDITABLE AUTOMATED TEMPLATES */}
+        {/* SUB-TAB 1: EDITABLE SUPABASE-PERSISTED TEMPLATES */}
         {activeSubTab === 'TEMPLATES' && (
           <div className="p-4 sm:p-5 space-y-4">
             {templateBanner && (
               <div
-                className={`px-3.5 py-2.5 rounded-xl border text-xs flex items-center gap-2 ${
+                className={`px-3.5 py-2.5 rounded-xl border text-xs flex flex-col gap-2 ${
                   templateBanner.type === 'success'
                     ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-200'
                     : 'bg-rose-500/10 border-rose-500/30 text-rose-200'
                 }`}
               >
-                {templateBanner.type === 'success' ? (
-                  <CheckCircle2 className="w-4 h-4 shrink-0" />
-                ) : (
-                  <XCircle className="w-4 h-4 shrink-0" />
+                <div className="flex items-center gap-2">
+                  {templateBanner.type === 'success' ? (
+                    <CheckCircle2 className="w-4 h-4 shrink-0" />
+                  ) : (
+                    <XCircle className="w-4 h-4 shrink-0" />
+                  )}
+                  <span>{templateBanner.text}</span>
+                </div>
+                {templatesTableMissing && (
+                  <div className="flex flex-wrap items-center gap-2 pt-1">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void navigator.clipboard?.writeText(WHATSAPP_TEMPLATES_MIGRATION_SQL);
+                        emitGlobalToast('Copied whatsapp_templates SQL migration to clipboard.', 'success');
+                      }}
+                      className="px-2.5 py-1 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 border border-rose-500/40 text-rose-100 text-[11px] font-semibold cursor-pointer"
+                    >
+                      Copy Migration SQL
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void loadTemplatesAndGroup()}
+                      className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-[11px] font-semibold cursor-pointer"
+                    >
+                      Retry Load
+                    </button>
+                  </div>
                 )}
-                <span>{templateBanner.text}</span>
               </div>
             )}
 
@@ -900,7 +1152,7 @@ export const WhatsAppTemplatesAndBroadcastPanel: React.FC<
               {/* Template List Sidebar */}
               <div className="xl:col-span-4 space-y-2.5">
                 <div className="flex flex-wrap items-center gap-1.5">
-                  {(['ALL', 'ONBOARDING', 'BILLING', 'COMPLAINTS'] as const).map((cat) => (
+                  {(['ALL', 'ONBOARDING', 'BILLING', 'COMPLAINTS', 'OUTAGE'] as const).map((cat) => (
                     <button
                       key={cat}
                       type="button"
@@ -914,18 +1166,25 @@ export const WhatsAppTemplatesAndBroadcastPanel: React.FC<
                       {cat}
                     </button>
                   ))}
+                  {loadingTemplates && (
+                    <Loader2 className="w-3.5 h-3.5 text-cyan-400 animate-spin ml-1" />
+                  )}
                 </div>
 
                 <div className="space-y-1.5 max-h-[540px] overflow-y-auto pr-1">
                   {visibleTemplates.map((tpl) => {
                     const isSelected = tpl.key === selectedTemplateKey;
+                    const meta = templateMeta[tpl.key];
                     const isCustomized =
                       (templates[tpl.key] || '').trim() !== tpl.defaultBody.trim();
                     return (
                       <button
                         key={tpl.key}
                         type="button"
-                        onClick={() => setSelectedTemplateKey(tpl.key)}
+                        onClick={() => {
+                          setSelectedTemplateKey(tpl.key);
+                          setConfirmingResetKey(null);
+                        }}
                         className={`w-full text-left p-3 rounded-xl border transition ${
                           isSelected
                             ? 'bg-emerald-500/10 border-emerald-500/50 shadow-sm'
@@ -940,15 +1199,26 @@ export const WhatsAppTemplatesAndBroadcastPanel: React.FC<
                           >
                             {tpl.title}
                           </span>
-                          {isCustomized && (
-                            <span className="px-1.5 py-0.5 rounded bg-cyan-500/15 text-cyan-300 text-[9px] font-bold shrink-0">
-                              Edited
+                          {meta?.isPersisted ? (
+                            <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 text-[9px] font-bold shrink-0">
+                              Saved
+                            </span>
+                          ) : isCustomized ? (
+                            <span className="px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 text-[9px] font-bold shrink-0">
+                              Unsaved
+                            </span>
+                          ) : null}
+                        </div>
+                        <div className="flex items-center justify-between gap-2 mt-1">
+                          <p className="text-[10px] text-slate-400 truncate">
+                            Key: <span className="font-mono text-slate-300">{tpl.dbId}</span>
+                          </p>
+                          {meta?.updated_at && (
+                            <span className="text-[9px] text-slate-500 font-mono shrink-0">
+                              {formatTemplateSavedTime(meta.updated_at)}
                             </span>
                           )}
                         </div>
-                        <p className="text-[10px] text-slate-400 mt-1">
-                          Recipient: <span className="text-slate-300">{tpl.recipientLabel}</span>
-                        </p>
                       </button>
                     );
                   })}
@@ -958,39 +1228,91 @@ export const WhatsAppTemplatesAndBroadcastPanel: React.FC<
               {/* Template Editor + Live Preview */}
               <div className="xl:col-span-8 space-y-4">
                 <div className="bg-slate-900/50 border border-slate-800 rounded-xl p-4 space-y-3">
-                  <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+                  <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-2.5">
                     <div>
-                      <h4 className="text-sm font-bold text-slate-100">
-                        {selectedTemplateDef.title}
-                      </h4>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <h4 className="text-sm font-bold text-slate-100">
+                          {selectedTemplateDef.title}
+                        </h4>
+                        <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 border border-slate-700">
+                          id: {selectedTemplateDef.dbId}
+                        </span>
+                      </div>
                       <p className="text-[11px] text-slate-400 mt-0.5">
                         {selectedTemplateDef.description}
                       </p>
+                      {templateMeta[selectedTemplateKey]?.isPersisted && (
+                        <p className="text-[11px] text-emerald-300 font-medium mt-1 flex items-center gap-1">
+                          <CheckCircle2 className="w-3.5 h-3.5" />
+                          <span>
+                            Saved &bull; Last updated{' '}
+                            {formatTemplateSavedTime(templateMeta[selectedTemplateKey]?.updated_at) || 'just now'}
+                          </span>
+                        </p>
+                      )}
                     </div>
-                    <div className="flex items-center gap-2 shrink-0">
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
                       <button
                         type="button"
-                        onClick={handleResetSelectedTemplate}
-                        className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300 text-xs font-semibold flex items-center gap-1.5 transition"
+                        onClick={() => setConfirmingResetKey(selectedTemplateKey)}
+                        className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300 text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer"
                       >
                         <RotateCcw className="w-3.5 h-3.5" />
-                        Reset Default
+                        Reset to Default
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleSaveSingleTemplate}
+                        disabled={savingSingleTemplate || savingTemplates}
+                        className="px-3.5 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs font-bold flex items-center gap-1.5 transition disabled:opacity-50 cursor-pointer"
+                      >
+                        {savingSingleTemplate ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Save className="w-3.5 h-3.5" />
+                        )}
+                        Save Template
                       </button>
                       <button
                         type="button"
                         onClick={handleSaveTemplates}
-                        disabled={savingTemplates}
-                        className="px-3.5 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs font-bold flex items-center gap-1.5 transition disabled:opacity-50"
+                        disabled={savingTemplates || savingSingleTemplate}
+                        className="px-3 py-1.5 rounded-lg bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-500/40 text-cyan-200 text-xs font-bold flex items-center gap-1.5 transition disabled:opacity-50 cursor-pointer"
                       >
                         {savingTemplates ? (
                           <Loader2 className="w-3.5 h-3.5 animate-spin" />
                         ) : (
                           <Save className="w-3.5 h-3.5" />
                         )}
-                        Save Templates
+                        Save All
                       </button>
                     </div>
                   </div>
+
+                  {/* Inline Reset to Default Confirmation */}
+                  {confirmingResetKey === selectedTemplateKey && (
+                    <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-200">
+                      <span>
+                        Restore <strong>{selectedTemplateDef.shortTitle}</strong> to its original default text?
+                      </span>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setConfirmingResetKey(null)}
+                          className="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] font-semibold cursor-pointer"
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleConfirmResetSelectedTemplate()}
+                          className="px-2.5 py-1 rounded bg-amber-500 hover:bg-amber-400 text-slate-950 text-[11px] font-bold cursor-pointer"
+                        >
+                          Confirm Reset
+                        </button>
+                      </div>
+                    </div>
+                  )}
 
                   {/* Clickable Dynamic Placeholder Chips */}
                   <div>

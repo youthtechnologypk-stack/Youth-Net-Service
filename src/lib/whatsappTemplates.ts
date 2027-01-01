@@ -11,15 +11,48 @@ export type EditableWhatsAppTemplateKey =
   | 'AGENT_PAYMENT_RECEIPT'
   | 'COMPLAINT_CREATED_CLIENT'
   | 'COMPLAINT_CREATED_GROUP'
-  | 'COMPLAINT_RESOLVED_CLIENT';
+  | 'COMPLAINT_RESOLVED_CLIENT'
+  | 'OUTAGE_BROADCAST'
+  | 'MAINTENANCE_NOTICE'
+  | 'SERVICE_RESTORED';
+
+export type WhatsAppTemplateDbId =
+  | 'welcome_credentials'
+  | 'billing_invoice'
+  | 'expiry_reminder'
+  | 'grace_period_notice'
+  | 'auto_suspension'
+  | 'payment_receipt'
+  | 'agent_payment_receipt'
+  | 'complaint_created_client'
+  | 'complaint_created_group'
+  | 'complaint_resolved_client'
+  | 'outage_broadcast'
+  | 'maintenance'
+  | 'service_restored';
+
+export interface WhatsAppTemplateRow {
+  id: string;
+  title: string;
+  body: string;
+  updated_at: string;
+}
+
+export interface WhatsAppTemplateMeta {
+  id: WhatsAppTemplateDbId;
+  title: string;
+  updated_at: string;
+  isPersisted: boolean;
+}
 
 export interface WhatsAppTemplateDefinition {
   key: EditableWhatsAppTemplateKey;
+  dbId: WhatsAppTemplateDbId;
   index: number;
   title: string;
   shortTitle: string;
   recipientLabel: string;
-  category: 'ONBOARDING' | 'BILLING' | 'COMPLAINTS';
+  category: 'ONBOARDING' | 'BILLING' | 'COMPLAINTS' | 'OUTAGE';
   eventTypes: WhatsAppEventType[];
   defaultBody: string;
   description: string;
@@ -36,13 +69,31 @@ export const WHATSAPP_TEAM_GROUP_STORAGE_KEY = 'youthnet_whatsapp_team_group_v1'
 export const WHATSAPP_TEMPLATES_SETTINGS_KEY = 'whatsapp_message_templates';
 export const WHATSAPP_TEAM_GROUP_SETTINGS_KEY = 'whatsapp_team_group_config';
 
+export const WHATSAPP_TEMPLATES_MIGRATION_SQL = `CREATE TABLE IF NOT EXISTS public.whatsapp_templates (
+  id TEXT PRIMARY KEY,
+  title TEXT NOT NULL,
+  body TEXT NOT NULL,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+ALTER TABLE public.whatsapp_templates ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS "allow_read_whatsapp_templates" ON public.whatsapp_templates;
+CREATE POLICY "allow_read_whatsapp_templates" ON public.whatsapp_templates FOR SELECT TO anon, authenticated USING (true);
+DROP POLICY IF EXISTS "allow_write_whatsapp_templates" ON public.whatsapp_templates;
+CREATE POLICY "allow_write_whatsapp_templates" ON public.whatsapp_templates FOR INSERT TO anon, authenticated WITH CHECK (true);
+DROP POLICY IF EXISTS "allow_update_whatsapp_templates" ON public.whatsapp_templates;
+CREATE POLICY "allow_update_whatsapp_templates" ON public.whatsapp_templates FOR UPDATE TO anon, authenticated USING (true) WITH CHECK (true);
+GRANT ALL ON public.whatsapp_templates TO anon, authenticated, service_role;
+NOTIFY pgrst, 'reload schema';`;
+
 export const WHATSAPP_TEMPLATE_PLACEHOLDERS: Array<{
   token: string;
   label: string;
   sample: string;
 }> = [
-  { token: '{client_name}', label: 'Client Name', sample: 'Bilal Ahmed' },
-  { token: '{username}', label: 'Username', sample: 'bilal_fiber' },
+  { token: '{name}', label: 'Client Name', sample: 'Bilal Ahmed' },
+  { token: '{client_name}', label: 'Client Name (Alias)', sample: 'Bilal Ahmed' },
+  { token: '{pppoe_username}', label: 'PPPoE Username', sample: 'bilal_fiber' },
+  { token: '{username}', label: 'Username (Alias)', sample: 'bilal_fiber' },
   { token: '{password}', label: 'Password', sample: 'Yn@4821' },
   { token: '{package}', label: 'Package', sample: '20Mbps-Fiber' },
   { token: '{amount}', label: 'Total Payable Amount (Rs.)', sample: 'Rs. 2,500' },
@@ -57,6 +108,10 @@ export const WHATSAPP_TEMPLATE_PLACEHOLDERS: Array<{
   { token: '{due_date}', label: 'Due Date', sample: '2026-11-28' },
   { token: '{grace_date}', label: 'Grace End Date', sample: '2026-12-01' },
   { token: '{expiry_date}', label: 'Validity / Expiry', sample: '2026-12-26' },
+  { token: '{area_or_group}', label: 'Area / Sector / Group', sample: 'Baza Mohallah' },
+  { token: '{ETA}', label: 'Estimated Restoration (ETA)', sample: '2 hours' },
+  { token: '{start_time}', label: 'Maintenance Start Time', sample: '12:00 AM' },
+  { token: '{end_time}', label: 'Maintenance End Time', sample: '03:00 AM' },
   { token: '{ticket_id}', label: 'Ticket ID', sample: 'TKT-8842' },
   { token: '{issue}', label: 'Complaint Issue', sample: 'LOS Red Light on ONT' },
   { token: '{agent_name}', label: 'Recovery Agent', sample: 'Kamran Ali' },
@@ -73,6 +128,7 @@ export const WHATSAPP_TEMPLATE_PLACEHOLDERS: Array<{
 export const DEFAULT_WHATSAPP_TEMPLATES: WhatsAppTemplateDefinition[] = [
   {
     key: 'WELCOME_CREDENTIALS',
+    dbId: 'welcome_credentials',
     index: 1,
     title: '1. Welcome Account & Credentials',
     shortTitle: 'Welcome & Credentials',
@@ -97,6 +153,7 @@ Support Helpline: {helpline}`,
   },
   {
     key: 'INVOICE_GENERATED',
+    dbId: 'billing_invoice',
     index: 2,
     title: '2. Monthly Invoice Generated (Pre-Expiry Bill)',
     shortTitle: 'Monthly Invoice (DUE)',
@@ -121,6 +178,7 @@ Support Helpline: {helpline}`,
   },
   {
     key: 'PRE_EXPIRY_3D',
+    dbId: 'expiry_reminder',
     index: 3,
     title: '3. 3-Day Pre-Expiry Reminder',
     shortTitle: '3-Day Pre-Expiry',
@@ -142,6 +200,7 @@ Support Helpline: {helpline}`,
   },
   {
     key: 'GRACE_PERIOD_3D',
+    dbId: 'grace_period_notice',
     index: 4,
     title: '4. Post-Due 3-Day Grace Period Notice',
     shortTitle: '3-Day Grace Period',
@@ -165,6 +224,7 @@ Support Helpline: {helpline}`,
   },
   {
     key: 'AUTO_SUSPENSION',
+    dbId: 'auto_suspension',
     index: 5,
     title: '5. Auto-Suspension Notice',
     shortTitle: 'Auto-Suspension',
@@ -186,6 +246,7 @@ Support Helpline: {helpline}`,
   },
   {
     key: 'PAYMENT_RECEIPT_CLIENT',
+    dbId: 'payment_receipt',
     index: 6,
     title: '6. Paid Receipt & Monthly Recharge Confirmation (Client)',
     shortTitle: 'Paid Receipt (+1 Month)',
@@ -211,6 +272,7 @@ Support Helpline: {helpline}`,
   },
   {
     key: 'AGENT_PAYMENT_RECEIPT',
+    dbId: 'agent_payment_receipt',
     index: 7,
     title: '7. Agent Cash Collection Confirmation (Recovery Agent)',
     shortTitle: 'Agent Cash Confirmation',
@@ -233,6 +295,7 @@ Your payment collection has been recorded in the billing ledger.
   },
   {
     key: 'COMPLAINT_CREATED_CLIENT',
+    dbId: 'complaint_created_client',
     index: 8,
     title: '8. New Complaint Confirmation (Client)',
     shortTitle: 'Complaint Created (Client)',
@@ -255,6 +318,7 @@ Support Helpline: {helpline}`,
   },
   {
     key: 'COMPLAINT_CREATED_GROUP',
+    dbId: 'complaint_created_group',
     index: 9,
     title: '9. New Complaint Dispatch Alert (Team Work Group)',
     shortTitle: 'Complaint Alert (Team Group)',
@@ -277,6 +341,7 @@ Please attend urgently and mark Solved in the Field Portal once fixed.
   },
   {
     key: 'COMPLAINT_RESOLVED_CLIENT',
+    dbId: 'complaint_resolved_client',
     index: 10,
     title: '10. Complaint Resolved Notice (Client)',
     shortTitle: 'Complaint Solved (Client)',
@@ -297,6 +362,45 @@ If you still experience any issue, please reply or call our support helpline.
 — *{company_name}*
 Support Helpline: {helpline}`,
   },
+  {
+    key: 'OUTAGE_BROADCAST',
+    dbId: 'outage_broadcast',
+    index: 11,
+    title: '11. Fiber Cut / Outage Broadcast',
+    shortTitle: 'Fiber Cut / Outage',
+    recipientLabel: 'Affected Subscribers (Broadcast)',
+    category: 'OUTAGE',
+    eventTypes: [],
+    description: 'Used in Outage Broadcast for fiber cuts and unplanned outages. Supports {area_or_group} and {ETA}.',
+    defaultBody:
+      'Dear Customer, there is currently a fiber cut / outage affecting {area_or_group}. Our technical team is working to restore service as soon as possible. Estimated restoration: {ETA}. Thank you for your patience. — Youth Net Service',
+  },
+  {
+    key: 'MAINTENANCE_NOTICE',
+    dbId: 'maintenance',
+    index: 12,
+    title: '12. Scheduled Maintenance Broadcast',
+    shortTitle: 'Scheduled Maintenance',
+    recipientLabel: 'Affected Subscribers (Broadcast)',
+    category: 'OUTAGE',
+    eventTypes: [],
+    description: 'Used in Outage Broadcast for planned maintenance windows. Supports {area_or_group}, {start_time}, and {end_time}.',
+    defaultBody:
+      'Dear Customer, scheduled maintenance work will take place in {area_or_group} from {start_time} to {end_time}. Internet service may be temporarily interrupted. — Youth Net Service',
+  },
+  {
+    key: 'SERVICE_RESTORED',
+    dbId: 'service_restored',
+    index: 13,
+    title: '13. Service Restored Broadcast',
+    shortTitle: 'Service Restored',
+    recipientLabel: 'Affected Subscribers (Broadcast)',
+    category: 'OUTAGE',
+    eventTypes: [],
+    description: 'Used in Outage Broadcast after an outage or maintenance window is resolved. Supports {area_or_group}.',
+    defaultBody:
+      'Dear Customer, the issue in {area_or_group} has been resolved and services are now restored. Please restart your router if needed. — Youth Net Service',
+  },
 ];
 
 export const DEFAULT_TEMPLATE_MAP: Record<EditableWhatsAppTemplateKey, string> =
@@ -304,6 +408,71 @@ export const DEFAULT_TEMPLATE_MAP: Record<EditableWhatsAppTemplateKey, string> =
     acc[def.key] = def.defaultBody;
     return acc;
   }, {} as Record<EditableWhatsAppTemplateKey, string>);
+
+export const TEMPLATE_KEY_TO_DB_ID: Record<EditableWhatsAppTemplateKey, WhatsAppTemplateDbId> =
+  DEFAULT_WHATSAPP_TEMPLATES.reduce((acc, def) => {
+    acc[def.key] = def.dbId;
+    return acc;
+  }, {} as Record<EditableWhatsAppTemplateKey, WhatsAppTemplateDbId>);
+
+export const DB_ID_TO_TEMPLATE_KEY: Record<WhatsAppTemplateDbId, EditableWhatsAppTemplateKey> =
+  DEFAULT_WHATSAPP_TEMPLATES.reduce((acc, def) => {
+    acc[def.dbId] = def.key;
+    return acc;
+  }, {} as Record<WhatsAppTemplateDbId, EditableWhatsAppTemplateKey>);
+
+export function getTemplateDefinition(
+  keyOrDbId: string
+): WhatsAppTemplateDefinition | null {
+  const clean = String(keyOrDbId || '').trim();
+  if (!clean) return null;
+  const lower = clean.toLowerCase();
+  const upper = clean.toUpperCase();
+  return (
+    DEFAULT_WHATSAPP_TEMPLATES.find(
+      (d) => d.key === upper || d.dbId === lower
+    ) || null
+  );
+}
+
+export function getTemplateDbId(keyOrDbId: string): WhatsAppTemplateDbId | null {
+  return getTemplateDefinition(keyOrDbId)?.dbId || null;
+}
+
+export function getTemplateKeyFromDbId(
+  idOrKey: string
+): EditableWhatsAppTemplateKey | null {
+  return getTemplateDefinition(idOrKey)?.key || null;
+}
+
+export function isMissingTemplatesTableError(err: any): boolean {
+  if (!err) return false;
+  const code = String(err.code || '').toUpperCase();
+  const msg = String(err.message || err.details || err || '').toLowerCase();
+  return (
+    code === '42P01' ||
+    code === 'PGRST205' ||
+    msg.includes('does not exist') ||
+    msg.includes('could not find the table') ||
+    (msg.includes('whatsapp_templates') && msg.includes('schema cache'))
+  );
+}
+
+export function formatTemplateSavedTime(iso?: string | null): string {
+  if (!iso) return '';
+  const dt = new Date(iso);
+  if (Number.isNaN(dt.getTime())) return '';
+  try {
+    return dt.toLocaleString(undefined, {
+      month: 'short',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+  } catch {
+    return dt.toISOString().slice(0, 16).replace('T', ' ');
+  }
+}
 
 export function mapEventTypeToTemplateKey(
   eventType: WhatsAppEventType | string
@@ -336,7 +505,9 @@ export function mapEventTypeToTemplateKey(
 }
 
 export interface TemplateRenderValues {
+  name?: string | null;
   client_name?: string | null;
+  pppoe_username?: string | null;
   username?: string | null;
   password?: string | null;
   package?: string | null;
@@ -353,6 +524,10 @@ export interface TemplateRenderValues {
   due_date?: string | null;
   grace_date?: string | null;
   expiry_date?: string | null;
+  area_or_group?: string | null;
+  eta?: string | null;
+  start_time?: string | null;
+  end_time?: string | null;
   ticket_id?: string | null;
   issue?: string | null;
   agent_name?: string | null;
@@ -382,15 +557,28 @@ function formatMoneyValue(val?: string | number | null): string {
 
 /**
  * Safely renders `{placeholder}` tokens without eval or dynamic RegExp compilation.
+ * Supports both legacy aliases (`{client_name}`, `{username}`) and canonical aliases (`{name}`, `{pppoe_username}`, `{area_or_group}`, `{ETA}`).
  */
 export function renderWhatsAppTemplate(
   templateText: string,
   values: TemplateRenderValues
 ): string {
   const tenant = getActiveTenantProfile();
+  const resolvedClientName = String(
+    values.client_name || values.name || values.username || values.pppoe_username || 'Valued Subscriber'
+  ).trim();
+  const resolvedUsername = String(
+    values.pppoe_username || values.username || 'N/A'
+  ).trim();
+  const resolvedArea = String(
+    values.area_or_group || values.area || 'Main Service Area'
+  ).trim();
+
   const lookup: Record<string, string> = {
-    client_name: String(values.client_name || values.username || 'Valued Subscriber').trim(),
-    username: String(values.username || 'N/A').trim(),
+    name: resolvedClientName,
+    client_name: resolvedClientName,
+    pppoe_username: resolvedUsername,
+    username: resolvedUsername,
     password: String(values.password || 'As configured').trim(),
     package: String(values.package || 'Fiber Broadband').trim(),
     amount: formatMoneyValue(values.amount ?? values.total_due ?? values.bill_amount ?? values.net_amount),
@@ -406,13 +594,17 @@ export function renderWhatsAppTemplate(
     due_date: String(values.due_date || values.expiry_date || 'N/A').trim(),
     grace_date: String(values.grace_date || 'N/A').trim(),
     expiry_date: String(values.expiry_date || values.due_date || 'N/A').trim(),
+    area_or_group: resolvedArea,
+    eta: String(values.eta || '2 hours').trim(),
+    start_time: String(values.start_time || '12:00 AM').trim(),
+    end_time: String(values.end_time || '03:00 AM').trim(),
     ticket_id: String(values.ticket_id || 'TKT-NEW').trim(),
     issue: String(values.issue || 'Connectivity / Service Support').trim(),
     agent_name: String(values.agent_name || 'Field Support Team').trim(),
     company_name: String(values.company_name || tenant.company_name || 'Youth Net Service').trim(),
     helpline: String(values.helpline || tenant.helpline_phone || '+923234193599').trim(),
     invoice_no: String(values.invoice_no || 'N/A').trim(),
-    area: String(values.area || 'Main Service Area').trim(),
+    area: resolvedArea,
     phone: String(values.phone || 'N/A').trim(),
     address: String(values.address || 'On file').trim(),
     agent_balance: formatMoneyValue(values.agent_balance),
@@ -430,7 +622,9 @@ export function renderWhatsAppTemplate(
 export function getSampleTemplateValues(overrides?: Partial<TemplateRenderValues>): TemplateRenderValues {
   const tenant = getActiveTenantProfile();
   return {
+    name: 'Bilal Ahmed',
     client_name: 'Bilal Ahmed',
+    pppoe_username: 'bilal_fiber',
     username: 'bilal_fiber',
     password: 'Yn@4821',
     package: '20Mbps-Fiber',
@@ -444,6 +638,10 @@ export function getSampleTemplateValues(overrides?: Partial<TemplateRenderValues
     due_date: '2026-11-28',
     grace_date: '2026-12-01',
     expiry_date: '2026-12-26',
+    area_or_group: 'Baza Mohallah',
+    eta: '2 hours',
+    start_time: '12:00 AM',
+    end_time: '03:00 AM',
     ticket_id: 'TKT-8842',
     issue: 'LOS Red Light on ONT Router',
     agent_name: 'Kamran Ali',
@@ -493,111 +691,197 @@ export function getCachedWhatsAppTemplates(
   return merged;
 }
 
-export async function loadPersistedWhatsAppTemplates(
-  portalUserId?: string | null
-): Promise<Record<EditableWhatsAppTemplateKey, string>> {
-  const merged = getCachedWhatsAppTemplates(portalUserId);
+export interface LoadWhatsAppTemplatesResult {
+  templates: Record<EditableWhatsAppTemplateKey, string>;
+  meta: Partial<Record<EditableWhatsAppTemplateKey, WhatsAppTemplateMeta>>;
+  rows: WhatsAppTemplateRow[];
+  loadedFromDb: boolean;
+  tableMissing: boolean;
+  error: string | null;
+}
+
+/**
+ * Loads templates directly from Supabase `whatsapp_templates` table (keyed by `id`).
+ * Only falls back to hardcoded default text for keys with no row in `whatsapp_templates` yet.
+ */
+export async function loadWhatsAppTemplatesFromDb(): Promise<LoadWhatsAppTemplatesResult> {
+  const merged: Record<EditableWhatsAppTemplateKey, string> = { ...DEFAULT_TEMPLATE_MAP };
+  const meta: Partial<Record<EditableWhatsAppTemplateKey, WhatsAppTemplateMeta>> = {};
+
   try {
-    const keys = [WHATSAPP_TEMPLATES_SETTINGS_KEY];
-    if (portalUserId) {
-      keys.push(`${WHATSAPP_TEMPLATES_SETTINGS_KEY}:${portalUserId}`);
-    }
     const { data, error } = await supabase
-      .from('app_settings')
-      .select('key, value')
-      .in('key', keys);
+      .from('whatsapp_templates')
+      .select('id, title, body, updated_at');
 
-    if (!error && Array.isArray(data)) {
-      // Apply global first, then tenant-specific override
-      const globalRow = data.find((r: any) => r.key === WHATSAPP_TEMPLATES_SETTINGS_KEY);
-      const scopedRow = portalUserId
-        ? data.find((r: any) => r.key === `${WHATSAPP_TEMPLATES_SETTINGS_KEY}:${portalUserId}`)
-        : null;
+    if (error) {
+      return {
+        templates: merged,
+        meta,
+        rows: [],
+        loadedFromDb: false,
+        tableMissing: isMissingTemplatesTableError(error),
+        error: error.message || 'Failed to load templates from whatsapp_templates table.',
+      };
+    }
 
-      for (const row of [globalRow, scopedRow]) {
-        if (!row?.value) continue;
-        try {
-          const parsed = typeof row.value === 'string' ? JSON.parse(row.value) : row.value;
-          if (parsed && typeof parsed === 'object') {
-            for (const def of DEFAULT_WHATSAPP_TEMPLATES) {
-              if (typeof parsed[def.key] === 'string' && parsed[def.key].trim()) {
-                merged[def.key] = parsed[def.key];
-              }
-            }
-          }
-        } catch {
-          // ignore malformed JSON
-        }
-      }
-
-      if (typeof window !== 'undefined') {
-        try {
-          window.localStorage.setItem(
-            getScopedStorageKey(WHATSAPP_TEMPLATES_STORAGE_KEY, portalUserId),
-            JSON.stringify(merged)
-          );
-        } catch {
-          // ignore
-        }
+    const rows = (Array.isArray(data) ? data : []) as WhatsAppTemplateRow[];
+    for (const row of rows) {
+      const def = getTemplateDefinition(row.id);
+      if (!def) continue;
+      if (typeof row.body === 'string' && row.body.trim()) {
+        merged[def.key] = row.body;
+        meta[def.key] = {
+          id: def.dbId,
+          title: row.title || def.title,
+          updated_at: row.updated_at || '',
+          isPersisted: true,
+        };
       }
     }
-  } catch {
-    // Graceful fallback to localStorage + defaults
+
+    return {
+      templates: merged,
+      meta,
+      rows,
+      loadedFromDb: true,
+      tableMissing: false,
+      error: null,
+    };
+  } catch (err: any) {
+    return {
+      templates: merged,
+      meta,
+      rows: [],
+      loadedFromDb: false,
+      tableMissing: isMissingTemplatesTableError(err),
+      error: err?.message || 'Unable to query whatsapp_templates from Supabase.',
+    };
   }
-  return merged;
+}
+
+export async function loadPersistedWhatsAppTemplates(
+  _portalUserId?: string | null
+): Promise<Record<EditableWhatsAppTemplateKey, string>> {
+  const res = await loadWhatsAppTemplatesFromDb();
+  return res.templates;
+}
+
+export interface SaveTemplateRowsResult {
+  ok: boolean;
+  savedRows: WhatsAppTemplateRow[];
+  tableMissing: boolean;
+  error: string | null;
+}
+
+/**
+ * Directly upserts one or more template rows into Supabase `whatsapp_templates` (`onConflict: 'id'`).
+ * Never fakes success: returns `{ ok: false, error }` whenever Supabase rejects or fails the upsert.
+ */
+export async function upsertWhatsAppTemplateRowsDirect(
+  entries: Array<{ id: string; title: string; body: string }>
+): Promise<SaveTemplateRowsResult> {
+  if (!entries.length) {
+    return { ok: false, savedRows: [], tableMissing: false, error: 'No templates provided to save.' };
+  }
+
+  const nowIso = new Date().toISOString();
+  const payload = entries.map((e) => ({
+    id: String(e.id).trim(),
+    title: String(e.title || e.id).trim().slice(0, 200),
+    body: String(e.body || '').slice(0, 4000),
+    updated_at: nowIso,
+  }));
+
+  for (const row of payload) {
+    if (!row.id) {
+      return { ok: false, savedRows: [], tableMissing: false, error: 'Template id is required.' };
+    }
+    if (!row.body.trim()) {
+      return {
+        ok: false,
+        savedRows: [],
+        tableMissing: false,
+        error: `Template "${row.title}" cannot be empty.`,
+      };
+    }
+  }
+
+  try {
+    const { data, error } = await supabase
+      .from('whatsapp_templates')
+      .upsert(payload, { onConflict: 'id' })
+      .select('id, title, body, updated_at');
+
+    if (error) {
+      return {
+        ok: false,
+        savedRows: [],
+        tableMissing: isMissingTemplatesTableError(error),
+        error: error.message || 'Supabase upsert into whatsapp_templates failed.',
+      };
+    }
+
+    const savedRows = (Array.isArray(data) ? data : payload) as WhatsAppTemplateRow[];
+    return { ok: true, savedRows, tableMissing: false, error: null };
+  } catch (err: any) {
+    return {
+      ok: false,
+      savedRows: [],
+      tableMissing: isMissingTemplatesTableError(err),
+      error: err?.message || 'Unexpected error saving to whatsapp_templates.',
+    };
+  }
 }
 
 export async function savePersistedWhatsAppTemplates(
   templates: Partial<Record<EditableWhatsAppTemplateKey, string>>,
-  portalUserId?: string | null,
-  isMasterAdmin = false
-): Promise<{ ok: boolean; savedToSupabase: boolean; templates: Record<EditableWhatsAppTemplateKey, string> }> {
-  const current = getCachedWhatsAppTemplates(portalUserId);
-  const next: Record<EditableWhatsAppTemplateKey, string> = { ...current };
+  _portalUserId?: string | null,
+  _isMasterAdmin = false
+): Promise<{
+  ok: boolean;
+  savedToSupabase: boolean;
+  savedRows: WhatsAppTemplateRow[];
+  templates: Record<EditableWhatsAppTemplateKey, string>;
+  tableMissing: boolean;
+  error: string | null;
+}> {
+  const entries: Array<{ id: string; title: string; body: string }> = [];
+  const next: Record<EditableWhatsAppTemplateKey, string> = { ...DEFAULT_TEMPLATE_MAP };
+
   for (const def of DEFAULT_WHATSAPP_TEMPLATES) {
     const val = templates[def.key];
     if (typeof val === 'string' && val.trim()) {
-      next[def.key] = val.slice(0, 3000);
+      const clean = val.slice(0, 4000);
+      next[def.key] = clean;
+      entries.push({ id: def.dbId, title: def.title, body: clean });
     }
   }
 
-  if (typeof window !== 'undefined') {
-    try {
-      const serialized = JSON.stringify(next);
-      window.localStorage.setItem(
-        getScopedStorageKey(WHATSAPP_TEMPLATES_STORAGE_KEY, portalUserId),
-        serialized
-      );
-      if (isMasterAdmin || !portalUserId) {
-        window.localStorage.setItem(WHATSAPP_TEMPLATES_STORAGE_KEY, serialized);
-      }
-    } catch {
-      // ignore storage errors
-    }
+  const res = await upsertWhatsAppTemplateRowsDirect(entries);
+  if (!res.ok) {
+    return {
+      ok: false,
+      savedToSupabase: false,
+      savedRows: [],
+      templates: next,
+      tableMissing: res.tableMissing,
+      error: res.error,
+    };
   }
 
-  let savedToSupabase = false;
-  try {
-    const rows: Array<{ key: string; value: string; updated_at: string }> = [];
-    const nowIso = new Date().toISOString();
-    const serialized = JSON.stringify(next);
-    if (isMasterAdmin || !portalUserId) {
-      rows.push({ key: WHATSAPP_TEMPLATES_SETTINGS_KEY, value: serialized, updated_at: nowIso });
-    }
-    if (portalUserId) {
-      rows.push({
-        key: `${WHATSAPP_TEMPLATES_SETTINGS_KEY}:${portalUserId}`,
-        value: serialized,
-        updated_at: nowIso,
-      });
-    }
-    const { error } = await supabase.from('app_settings').upsert(rows, { onConflict: 'key' });
-    if (!error) savedToSupabase = true;
-  } catch {
-    // fallback already saved in localStorage
+  for (const row of res.savedRows) {
+    const key = getTemplateKeyFromDbId(row.id);
+    if (key) next[key] = row.body;
   }
 
-  return { ok: true, savedToSupabase, templates: next };
+  return {
+    ok: true,
+    savedToSupabase: true,
+    savedRows: res.savedRows,
+    templates: next,
+    tableMissing: false,
+    error: null,
+  };
 }
 
 export function getCachedTeamWorkGroupConfig(portalUserId?: string | null): TeamWorkGroupConfig {
@@ -682,7 +966,7 @@ export async function savePersistedTeamWorkGroupConfig(
   config: TeamWorkGroupConfig,
   portalUserId?: string | null,
   isMasterAdmin = false
-): Promise<{ ok: boolean; savedToSupabase: boolean; config: TeamWorkGroupConfig }> {
+): Promise<{ ok: boolean; savedToSupabase: boolean; config: TeamWorkGroupConfig; error?: string }> {
   const clean: TeamWorkGroupConfig = {
     groupJid: String(config.groupJid || '').trim().slice(0, 120),
     groupName: String(config.groupName || '').trim().slice(0, 140),
@@ -705,6 +989,7 @@ export async function savePersistedTeamWorkGroupConfig(
   }
 
   let savedToSupabase = false;
+  let errorMsg: string | undefined;
   try {
     const rows: Array<{ key: string; value: string; updated_at: string }> = [];
     const nowIso = new Date().toISOString();
@@ -720,10 +1005,14 @@ export async function savePersistedTeamWorkGroupConfig(
       });
     }
     const { error } = await supabase.from('app_settings').upsert(rows, { onConflict: 'key' });
-    if (!error) savedToSupabase = true;
-  } catch {
-    // localStorage fallback already persisted
+    if (!error) {
+      savedToSupabase = true;
+    } else {
+      errorMsg = error.message;
+    }
+  } catch (err: any) {
+    errorMsg = err?.message;
   }
 
-  return { ok: true, savedToSupabase, config: clean };
+  return { ok: savedToSupabase, savedToSupabase, config: clean, error: errorMsg };
 }
