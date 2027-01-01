@@ -773,9 +773,20 @@ export interface SaveTemplateRowsResult {
   error: string | null;
 }
 
+export function formatExactSupabaseError(err: any, fallback = 'Supabase request failed'): string {
+  if (!err) return fallback;
+  if (typeof err === 'string') return err;
+  const parts: string[] = [];
+  if (err.message) parts.push(String(err.message));
+  if (err.code) parts.push(`code=${String(err.code)}`);
+  if (err.details) parts.push(`details=${String(err.details)}`);
+  if (err.hint) parts.push(`hint=${String(err.hint)}`);
+  return parts.length > 0 ? parts.join(' | ') : fallback;
+}
+
 /**
  * Directly upserts one or more template rows into Supabase `whatsapp_templates` (`onConflict: 'id'`).
- * Never fakes success: returns `{ ok: false, error }` whenever Supabase rejects or fails the upsert.
+ * Never fakes success: logs and returns the exact Supabase error whenever the upsert fails.
  */
 export async function upsertWhatsAppTemplateRowsDirect(
   entries: Array<{ id: string; title: string; body: string }>
@@ -785,7 +796,7 @@ export async function upsertWhatsAppTemplateRowsDirect(
   }
 
   const nowIso = new Date().toISOString();
-  const payload = entries.map((e) => ({
+  const payload: WhatsAppTemplateRow[] = entries.map((e) => ({
     id: String(e.id).trim(),
     title: String(e.title || e.id).trim().slice(0, 200),
     body: String(e.body || '').slice(0, 4000),
@@ -809,26 +820,38 @@ export async function upsertWhatsAppTemplateRowsDirect(
   try {
     const { data, error } = await supabase
       .from('whatsapp_templates')
-      .upsert(payload, { onConflict: 'id' })
+      .upsert(
+        payload.map(({ id, title, body, updated_at }) => ({
+          id,
+          title,
+          body,
+          updated_at,
+        })),
+        { onConflict: 'id' }
+      )
       .select('id, title, body, updated_at');
 
     if (error) {
+      const exactError = formatExactSupabaseError(error, 'Supabase upsert into whatsapp_templates failed.');
+      console.error('[whatsapp_templates] Direct upsert failed:', exactError, error);
       return {
         ok: false,
         savedRows: [],
         tableMissing: isMissingTemplatesTableError(error),
-        error: error.message || 'Supabase upsert into whatsapp_templates failed.',
+        error: exactError,
       };
     }
 
     const savedRows = (Array.isArray(data) ? data : payload) as WhatsAppTemplateRow[];
     return { ok: true, savedRows, tableMissing: false, error: null };
   } catch (err: any) {
+    const exactError = formatExactSupabaseError(err, 'Unexpected error saving to whatsapp_templates.');
+    console.error('[whatsapp_templates] Direct upsert threw:', exactError, err);
     return {
       ok: false,
       savedRows: [],
       tableMissing: isMissingTemplatesTableError(err),
-      error: err?.message || 'Unexpected error saving to whatsapp_templates.',
+      error: exactError,
     };
   }
 }

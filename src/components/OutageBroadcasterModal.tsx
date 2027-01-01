@@ -411,9 +411,16 @@ export const OutageBroadcasterModal: React.FC<OutageBroadcasterModalProps> = ({
       let savedRow: WhatsAppTemplateRow | null = null;
       if (!apiRes.isGatewayUnreachable) {
         if (!apiRes.ok || !apiRes.data?.ok) {
-          const errMsg = apiRes.data?.error || apiRes.error || 'Failed to save template in Supabase.';
-          setTemplateStatusBanner({ type: 'error', text: errMsg });
-          emitGlobalToast(errMsg, 'error');
+          const errMsg =
+            apiRes.data?.error ||
+            apiRes.error ||
+            `HTTP ${apiRes.httpStatus}: Failed to save template in Supabase.`;
+          console.error(`[OutageBroadcaster] Failed saving template "${dbId}":`, errMsg, {
+            httpStatus: apiRes.httpStatus,
+            response: apiRes.data,
+          });
+          setTemplateStatusBanner({ type: 'error', text: `Save failed: ${errMsg}` });
+          emitGlobalToast(`Save failed: ${errMsg}`, 'error');
           return;
         }
         savedRow = apiRes.data.savedRows?.[0] || {
@@ -428,8 +435,9 @@ export const OutageBroadcasterModal: React.FC<OutageBroadcasterModalProps> = ({
         ]);
         if (!directRes.ok) {
           const errMsg = directRes.error || 'Failed to save template in Supabase.';
-          setTemplateStatusBanner({ type: 'error', text: errMsg });
-          emitGlobalToast(errMsg, 'error');
+          console.error(`[OutageBroadcaster] Direct upsert failed for "${dbId}":`, errMsg);
+          setTemplateStatusBanner({ type: 'error', text: `Save failed: ${errMsg}` });
+          emitGlobalToast(`Save failed: ${errMsg}`, 'error');
           return;
         }
         savedRow = directRes.savedRows[0];

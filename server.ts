@@ -4049,26 +4049,45 @@ app.post('/api/whatsapp/templates', async (req: Request, res: Response) => {
     }
 
     if (templateUpserts.length > 0) {
+      const strictPayload = templateUpserts.map(({ id, title, body, updated_at }) => ({
+        id,
+        title,
+        body,
+        updated_at,
+      }));
       const { data: upsertedData, error: upsertErr } = await serverSupabase
         .from('whatsapp_templates')
-        .upsert(templateUpserts, { onConflict: 'id' })
+        .upsert(strictPayload, { onConflict: 'id' })
         .select('id, title, body, updated_at');
 
       if (upsertErr) {
         const tableMissing = isMissingTemplatesTableError(upsertErr);
+        const errParts = [
+          upsertErr.message,
+          (upsertErr as any).code ? `code=${(upsertErr as any).code}` : '',
+          (upsertErr as any).details ? `details=${(upsertErr as any).details}` : '',
+          (upsertErr as any).hint ? `hint=${(upsertErr as any).hint}` : '',
+        ].filter(Boolean);
+        const exactError =
+          errParts.join(' | ') || 'Failed to save templates to Supabase whatsapp_templates table.';
+        console.error('[POST /api/whatsapp/templates] Supabase upsert failed:', exactError, upsertErr);
         return res.status(tableMissing ? 503 : 500).json({
           success: false,
           ok: false,
           tableMissing,
-          error: tableMissing
-            ? 'Supabase table "whatsapp_templates" does not exist yet. Run the migration SQL to create it.'
-            : upsertErr.message || 'Failed to save templates to Supabase whatsapp_templates table.',
+          error: exactError,
+          supabaseError: {
+            message: upsertErr.message || null,
+            code: (upsertErr as any).code || null,
+            details: (upsertErr as any).details || null,
+            hint: (upsertErr as any).hint || null,
+          },
         });
       }
 
       savedRows = Array.isArray(upsertedData)
         ? (upsertedData as Array<{ id: string; title: string; body: string; updated_at: string }>)
-        : templateUpserts;
+        : strictPayload;
       baileysManager.invalidateSettingsCache();
     }
 

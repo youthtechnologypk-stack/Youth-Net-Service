@@ -597,11 +597,20 @@ export const WhatsAppTemplatesAndBroadcastPanel: React.FC<
 
       if (!apiRes.isGatewayUnreachable) {
         if (!apiRes.ok || !apiRes.data?.ok) {
+          const exactErr =
+            apiRes.data?.error ||
+            apiRes.error ||
+            `HTTP ${apiRes.httpStatus}: Failed to save templates in Supabase.`;
+          console.error('[WhatsAppTemplates] API save failed:', exactErr, {
+            httpStatus: apiRes.httpStatus,
+            response: apiRes.data,
+            ids: entries.map((e) => e.id),
+          });
           return {
             ok: false,
             savedRows: [],
             tableMissing: Boolean(apiRes.data?.tableMissing),
-            error: apiRes.data?.error || apiRes.error || 'Failed to save templates in Supabase.',
+            error: exactErr,
           };
         }
         return {
@@ -638,8 +647,9 @@ export const WhatsAppTemplatesAndBroadcastPanel: React.FC<
       if (!result.ok) {
         setTemplatesTableMissing(result.tableMissing);
         const msg = result.error || 'Failed to save template to Supabase whatsapp_templates table.';
-        setTemplateBanner({ type: 'error', text: msg });
-        emitGlobalToast(msg, 'error');
+        console.error(`[WhatsAppTemplates] Failed saving "${def.dbId}":`, msg);
+        setTemplateBanner({ type: 'error', text: `Save failed: ${msg}` });
+        emitGlobalToast(`Save failed: ${msg}`, 'error');
         return;
       }
 
@@ -653,9 +663,10 @@ export const WhatsAppTemplatesAndBroadcastPanel: React.FC<
       });
       emitGlobalToast(`${def.shortTitle} saved (${badgeText})`, 'success');
     } catch (err: any) {
-      const msg = err?.message || 'Failed to save template.';
-      setTemplateBanner({ type: 'error', text: msg });
-      emitGlobalToast(msg, 'error');
+      const msg = err?.message || String(err) || 'Failed to save template.';
+      console.error(`[WhatsAppTemplates] Exception saving "${def.dbId}":`, err);
+      setTemplateBanner({ type: 'error', text: `Save failed: ${msg}` });
+      emitGlobalToast(`Save failed: ${msg}`, 'error');
     } finally {
       setSavingSingleTemplate(false);
     }
@@ -682,8 +693,9 @@ export const WhatsAppTemplatesAndBroadcastPanel: React.FC<
       if (!result.ok) {
         setTemplatesTableMissing(result.tableMissing);
         const msg = result.error || 'Failed to save templates to Supabase whatsapp_templates table.';
-        setTemplateBanner({ type: 'error', text: msg });
-        emitGlobalToast(msg, 'error');
+        console.error('[WhatsAppTemplates] Failed saving all templates:', msg);
+        setTemplateBanner({ type: 'error', text: `Save failed: ${msg}` });
+        emitGlobalToast(`Save failed: ${msg}`, 'error');
         return;
       }
 
